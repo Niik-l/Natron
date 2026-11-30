@@ -274,6 +274,14 @@ target_compile_definitions(NatronEngine
         $<$<BOOL:${NATRON_HAVE_ALEMBIC}>:NATRON_HAVE_ALEMBIC>
         NATRON_HAVE_UFBX
         NATRON_HAVE_CGLTF
+        $<$<BOOL:${NATRON_HAVE_USD}>:NATRON_HAVE_USD>
 )
 # ufbx (FBX) and cgltf (glTF/GLB) — vendored static libs under libs/, always on.
 target_link_libraries(NatronEngine PRIVATE ufbx cgltf)
+if(NATRON_HAVE_USD)
+    # tinyusdz (USD reader) — vendored static lib; headers are not installed on
+    # its target, so add the source include dir explicitly.
+    target_include_directories(NatronEngine SYSTEM PRIVATE
+        ${PROJECT_SOURCE_DIR}/libs/tinyusdz/src)
+    target_link_libraries(NatronEngine PRIVATE tinyusdz_static)
+endif()

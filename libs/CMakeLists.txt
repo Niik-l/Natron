@@ -25,6 +25,47 @@ add_subdirectory(hoedown)
 add_subdirectory(libtess)
 add_subdirectory(ufbx)
 add_subdirectory(cgltf)
+if(NATRON_HAVE_USD)
+    # Vendored tinyusdz (Apache-2.0). Read-only USD support for ReadGeo:
+    # enable the USDA + USDC readers and disable every optional feature,
+    # converter, image/audio codec, tool and test. (At this pin the writer
+    # translation units sit in an unconditional source list, so the options
+    # only gate their compile definitions; unused objects are not linked.)
+    # Result: a dependency-free static lib.
+    set(TINYUSDZ_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    # Vendored code is not warning-clean under MinGW GCC; keep its warnings
+    # non-fatal (the project's own -Werror policy does not apply here).
+    set(TINYUSDZ_NO_WERROR ON CACHE BOOL "" FORCE)
+    # tinyusdz disables C++ exceptions by default on non-MSVC, but its Win32
+    # I/O path throws std::runtime_error -> enable exceptions under MinGW.
+    set(TINYUSDZ_CXX_EXCEPTIONS ON CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_MODULE_USDA_READER ON CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_MODULE_USDC_READER ON CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_MODULE_USDA_WRITER OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_MODULE_USDC_WRITER OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_BUILTIN_IMAGE_LOADER OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_TYDRA OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_USDMTLX OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_USD_TO_GLTF OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_USDOBJ OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_USDFBX OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_USDVOX OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_OPENSUBDIV OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_EXR OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_COLORIO OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_AUDIO OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_ALAC_AUDIO OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_JSON OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_C_API OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_PXR_COMPAT_API OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_PYTHON OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_WITH_TIFF OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+    set(TINYUSDZ_USE_CCACHE OFF CACHE BOOL "" FORCE)
+    add_subdirectory(tinyusdz)
+endif()
 if(NOT Ceres_FOUND)
     add_subdirectory(ceres)
 endif()

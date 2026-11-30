@@ -35,6 +35,7 @@ option(NATRON_SYSTEM_LIBS "use system versions of dependencies instead of bundle
 option(NATRON_BUILD_TESTS "build the Natron test suite" ON)
 option(NATRON_CYCLES "Enable Cycles renderer integration" OFF)
 option(NATRON_FASTVOLUME "Enable FastVolumeRender GPU volume node (wgpu-native)" OFF)
+option(NATRON_HAVE_USD "Enable read-only USD (.usd/.usda/.usdc/.usdz) import via vendored tinyusdz" ON)
 option(BUILD_GLSL_TESTBED "Build the standalone GLSL 3.3 + MRT feasibility tester (opt-in dev tool)" OFF)
 set(NATRON_CYCLES_DIR "" CACHE PATH "Path to Cycles source directory")
 set(NATRON_WGPU_DIR "" CACHE PATH "Dir containing webgpu.h, wgpu.h, wgpu_native.dll (FastVolumeRender)")
