@@ -139,18 +139,28 @@ public:
     // VectorShapeProvider: the traced shapes, already in canonical space.
     virtual VectorMask::VectorDocument getShapeDocument(double time) const OVERRIDE FINAL;
 
-    /// Trace `time` synchronously when the published doc doesn't cover it.
-    /// Main thread: fetch + trace (gated). Render threads: NEVER fetch on
-    /// the calling thread (a nested render inside a foreign render action
-    /// corrupts the caller's render TLS) - run the trace on a dedicated
-    /// one-shot thread instead; the consumer picks the result up when the
-    /// call returns.
+    /// Make sure the snapshot for `time` matches the current input + trace
+    /// parameters. This NEVER traces inline: the GUI thread kicks the async
+    /// trace and returns; a background consumer runs a single-flight prep on
+    /// a dedicated one-shot thread (pristine TLS) and waits (abort-aware).
     void ensureTraced(double time) const;
 
-    /// ensureTraced body: RoD query + gated fetch + trace + publish. Runs
-    /// on the dedicated worker thread.
-    void ensureTracedInternal(const NodePtr& input, double time, int channelIdx,
-                              float threshold, bool invert, int precision) const;
+    /// ensureTraced body: gated fetch + trace + publish. Runs on the
+    /// dedicated worker thread.
+    void ensureTracedInternal(const NodePtr& input, double time, const RectD& inputRod,
+                              int channelIdx, float threshold, bool invert, int precision) const;
+
+    /// Start the single-flight prep worker (callable from any thread). The
+    /// worker clears traceRunning and wakes waiters on its OWN thread, so the
+    /// flag does not depend on a Qt event loop (headless -t renders have none).
+    /// Returns true when a worker was started, false if one is already in flight.
+    bool startPrepWorker(const NodePtr& input, double time, const RectD& inputRod,
+                         int channelIdx, float threshold, bool invert, int precision) const;
+
+    /// True when no TraceMask is directly downstream (through routing nodes).
+    /// Only the tail of an immediate TraceMask chain exposes a 3D mesh; the
+    /// intermediate links remain pure 2D nodes.
+    bool isChainTerminal() const;
 
 private Q_SLOTS:
 
@@ -165,6 +175,7 @@ private Q_SLOTS:
 
     /// The input node may have changed (knobsAgeChanged hook).
     void onInputMayHaveChanged();
+    void onHashPoll();
 
     /// 0ms deferred input check (knobsAgeChanged fires before the input's
     /// hash is recomputed - tracing here would fetch the pre-edit image).
@@ -188,8 +199,10 @@ private:
     /// Custom all four).
     void updatePenLineSecrets();
 
-    /// Kick an async trace job (coalesced; main thread).
-    void trace(double time);
+    /// Kick an async trace job (coalesced; main thread). Automatic (timer)
+    /// requests skip intermediate chain links; explicit requests (a vector
+    /// consumer) may trace any link.
+    void trace(double time, bool explicitRequest = false);
 
     /// Worker body: fetch + border trace + hole detection + publish.
     void traceInternal(double time, const RectD& inputRod, int channelIdx, float threshold, bool invert, int precision);
@@ -222,8 +235,11 @@ private:
                            VectorMask::VectorDocument* doc,
                            int precision) const;
 
-    /// Publish doc + mesh under the state mutex.
-    void publish(const VectorMask::VectorDocument& doc, const MeshDataPtr& mesh, double time);
+    /// Publish an immutable doc + mesh snapshot under the state mutex. The
+    /// trace parameters and the source mipmap level are part of the key so a
+    /// knob edit or a finer/coarser render re-traces.
+    void publish(const VectorMask::VectorDocument& doc, const MeshDataPtr& mesh, double time,
+                 int channelIdx, float threshold, bool invert, int precision, int mipmapLevel);
 
     /// Mesh build from the published canonical doc (MaskMeshBuilder; same
     /// normalization as MaskToGeo).
@@ -237,6 +253,8 @@ private:
 
     /// Main-thread post-publish: info line + hash bump + viewer re-render.
     void refreshAfterTrace(bool updateInfo);
+    void queueInfoRefresh();
+    void recordInputHash(const NodePtr& input);
 
     void updateHooks();
 

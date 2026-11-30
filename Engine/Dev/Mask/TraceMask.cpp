@@ -31,12 +31,18 @@
 #include <cmath>
 #include <list>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <utility>
 #include <vector>
 
 #include <QDateTime>
 #include <QFutureWatcher>
+#include <QMetaObject>
+#include <QThread>
 #include <QTimer>
+#include <QWaitCondition>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include "Engine/AppInstance.h"
@@ -52,12 +58,48 @@
 #include "Engine/ViewerInstance.h"
 #include "Global/Enums.h"
 
+#include "Dev/DotUtils.h"
 #include "Dev/Mask/PlaneFetch.h"
 #include "Dev/Mask/VectorDocument.h"
 #include "Dev/Scene3D/MaskMeshBuilder.h"
 #include "Dev/Scene3D/MeshData.h"
 
 NATRON_NAMESPACE_ENTER
+
+// One TraceMask render/prep at a time across every instance. A prep renders
+// the whole upstream chain; if a 2D render of that same chain runs on another
+// thread at the same time, the two nested renders can deadlock in the image
+// cache entry locks. The node is already declared eRenderSafetyUnsafe, so a
+// single recursive gate is coherent with its contract. Recursive because the
+// prep thread's nested chain render re-enters render() on the same thread.
+static QRecursiveMutex g_traceRenderMutex;
+
+// Immutable per-frame trace result. Published atomically under
+// TraceMaskPrivate::stateMutex; readers take a shared_ptr so a concurrent
+// trace/render can never mutate the snapshot they are using.
+struct TraceSnapshot
+{
+    VectorMask::VectorDocument doc;   // canonical (project format) space
+    MeshDataPtr mesh;                 // built from doc + shading knobs
+    double time;                      // frame this snapshot was traced for
+    U64 inputHash;                    // hash of input 0 when traced
+    int channelIdx;                   // Map Channel used
+    float threshold;                  // Threshold used
+    bool invert;                      // Invert used
+    int precision;                    // Curve Precision used
+    int mipmapLevel;                  // source image level (0 = full-res)
+
+    TraceSnapshot()
+        : time(-1.0)
+        , inputHash(0)
+        , channelIdx(4)               // ePlaneChannelLuminance
+        , threshold(0.5f)
+        , invert(false)
+        , precision(8)
+        , mipmapLevel(0)
+    {
+    }
+};
 
 struct TraceMaskPrivate
 {
@@ -102,11 +144,12 @@ struct TraceMaskPrivate
     KnobDoubleWPtr uniformScale;
 
     // ---- Published state (guarded by stateMutex) ----
+    // Single source of truth: an immutable snapshot swapped by the 2D render
+    // path (and by the background prep worker). The 3D/vector getters are
+    // read-only projections of it and NEVER mutate it.
     mutable QMutex stateMutex;
-    VectorMask::VectorDocument doc;   // canonical (project format) space
-    bool hasDoc;
-    MeshDataPtr mesh;
-    double docTime;
+    QWaitCondition stateCond;
+    std::shared_ptr<const TraceSnapshot> snapshot;
 
     // ---- Trace job state ----
     mutable QMutex renderGate;    // serializes the worker's fetch with renders
@@ -118,20 +161,25 @@ struct TraceMaskPrivate
     double lastDegenerateTraceTime; // throttle for not-ready-input retries
     U64 lastTracedInputAge;
     bool hasLastTracedInputAge;
+    U64 lastTracedInputHash;
+    bool hasLastTracedInputHash;
     RectI lastTracedBounds;
     bool hasLastTracedBounds;
     QTimer* inputCheckTimer;
+    QTimer* hashPollTimer;        // always-on upstream hash poll (2+ nodes up)
     QFutureWatcher<void>* watcher;
+    QThread* ensureWorker;        // one-shot ensureTraced thread (tracked for teardown)
     NodeWPtr hookedInput;
 
     // ---- Mesh rebuild job (3D knob edits; off the main thread) ----
     std::atomic<bool> meshBusy;
     bool meshDirty;               // guarded by stateMutex
 
+    // Coalesces the queued info-line refresh after an inline (render-path) trace.
+    std::atomic<bool> infoRefreshQueued;
+
     TraceMaskPrivate()
-        : hasDoc(false)
-        , docTime(-1.0)
-        , traceRunning(false)
+        : traceRunning(false)
         , traceDirty(false)
         , inputDirty(false)
         , knobDirty(false)
@@ -139,11 +187,16 @@ struct TraceMaskPrivate
         , lastDegenerateTraceTime(-1e9)
         , lastTracedInputAge(0)
         , hasLastTracedInputAge(false)
+        , lastTracedInputHash(0)
+        , hasLastTracedInputHash(false)
         , hasLastTracedBounds(false)
         , inputCheckTimer(0)
+        , hashPollTimer(0)
         , watcher(0)
+        , ensureWorker(0)
         , meshBusy(false)
         , meshDirty(false)
+        , infoRefreshQueued(false)
     {
     }
 };
@@ -157,6 +210,9 @@ TraceMask::TraceMask(NodePtr node)
 
 TraceMask::~TraceMask()
 {
+    if (_imp->hashPollTimer) {
+        _imp->hashPollTimer->stop();
+    }
     // Join a running trace job before the members it touches go away: the
     // CLI renderer tears the project down right after the render, and the
     // worker (spawned by the auto-trace timer) may still be running.
@@ -168,6 +224,12 @@ TraceMask::~TraceMask()
     // fully out of this object's state.
     while (_imp->meshBusy.load()) {
         QThread::msleep(10);
+    }
+    // A one-shot ensureTraced worker holds a raw this: join it before the
+    // members go away (deleting a node with a running ensure used to leave a
+    // worker writing into freed state, and the next node showed nothing).
+    if (_imp->ensureWorker) {
+        _imp->ensureWorker->wait();
     }
 }
 
@@ -594,16 +656,20 @@ TraceMask::initializeData()
     _imp->inputCheckTimer->setSingleShot(true);
     QObject::connect(_imp->inputCheckTimer, SIGNAL(timeout()), this, SLOT(onInputCheckTimeout()));
 
+    // Upstream changes and timeline scrubs are NOT polled/auto-traced:
+    // the 2D render path (inline trace) and the 3D getters (on-demand prep)
+    // already keep the snapshot current. A timer-driven trace at another frame
+    // races a 2D render of the same chain and deadlocks on framework resources
+    // (observed on a 10-link chain during a brush/pen sweep).
+    _imp->hashPollTimer = new QTimer(this);
+    _imp->hashPollTimer->setInterval(250);
+    QObject::connect(_imp->hashPollTimer, SIGNAL(timeout()), this, SLOT(onHashPoll()));
+    // Intentionally not started (see above).
+
     _imp->watcher = new QFutureWatcher<void>(this);
     QObject::connect(_imp->watcher, SIGNAL(finished()), this, SLOT(onTraceFinished()));
 
-    // Timeline scrub: re-trace the input frame by frame (always-on here:
-    // this node is always in auto mode).
-    const TimeLinePtr timeline = getApp() ? getApp()->getTimeLine() : TimeLinePtr();
-    if (timeline) {
-        QObject::connect( timeline.get(), SIGNAL(frameChanged(SequenceTime,int)), this, SLOT(scheduleTrace()) );
-    }
-
+    // Timeline scrubbing is render-driven too; no auto-trace connection.
     updateHooks();
 }
 
@@ -661,7 +727,10 @@ void
 TraceMask::onInputChanged(int /*inputNo*/)
 {
     updateHooks();
-    _imp->inlineTraced = false;
+    {
+        QMutexLocker l(&_imp->stateMutex);
+        _imp->inlineTraced = false;
+    }
     _imp->inputDirty = true;
     if (_imp->inputCheckTimer && !_imp->inputCheckTimer->isActive()) {
         _imp->inputCheckTimer->start(0);
@@ -672,7 +741,10 @@ void
 TraceMask::onInputMayHaveChanged()
 {
     updateHooks();
-    _imp->inlineTraced = false;
+    {
+        QMutexLocker l(&_imp->stateMutex);
+        _imp->inlineTraced = false;
+    }
     _imp->inputDirty = true;
     if (_imp->inputCheckTimer && !_imp->inputCheckTimer->isActive()) {
         _imp->inputCheckTimer->start(0);
@@ -680,48 +752,44 @@ TraceMask::onInputMayHaveChanged()
 }
 
 void
-TraceMask::onInputCheckTimeout()
+TraceMask::onHashPoll()
 {
-    _imp->inputDirty = false;
-    if (_imp->knobDirty) {
-        // A trace knob changed: retrace regardless of the input state (the
-        // change detection below only tracks the INPUT).
-        _imp->knobDirty = false;
-        trace(getApp()->getTimeLine()->currentFrame());
+    if (_imp->traceRunning.load() || _imp->meshBusy.load()) {
         return;
     }
-
-    NodePtr input = getNode() ? getNode()->getInput(0) : NodePtr();
+    if (getApp() && getApp()->getProject() && getApp()->getProject()->isLoadingProject()) {
+        return;
+    }
+    const NodePtr input = getNode() ? getNode()->getInput(0) : NodePtr();
     if (!input || !input->getEffectInstance()) {
-        clearPublished();
-        refreshAfterTrace(true);
         return;
     }
-
-    // Change detection, cheapest first: any upstream edit retraces (the
-    // shapes follow the image - this node is always in auto mode).
-    bool changed = false;
-    if (!_imp->hasLastTracedInputAge) {
-        // Never traced: the first trace happens right away.
-        changed = true;
-    } else if (input->getKnobsAge() != _imp->lastTracedInputAge) {
-        changed = true;
-    } else if (_imp->hasLastTracedBounds) {
-        RectD rod;
-        bool isProjectFormat = false;
-        const StatusEnum st = input->getEffectInstance()->getRegionOfDefinition_public(
-            input->getHashValue(), getApp()->getTimeLine()->currentFrame(),
-            RenderScale::identity, ViewIdx(0), &rod, &isProjectFormat);
-        if (st == eStatusOK) {
-            const RectI b((int)std::floor(rod.x1), (int)std::floor(rod.y1),
-                          (int)std::ceil(rod.x2), (int)std::ceil(rod.y2));
-            changed = !(b == _imp->lastTracedBounds);
+    // The direct input's knobs age is unchanged by an upstream edit; its hash
+    // is not. Schedule the coalesced check (never trace from the poll itself).
+    bool hasLast = false;
+    U64 lastHash = 0;
+    {
+        QMutexLocker l(&_imp->stateMutex);
+        hasLast = _imp->hasLastTracedInputHash;
+        lastHash = _imp->lastTracedInputHash;
+    }
+    if (hasLast && input->getHashValue() != lastHash) {
+        _imp->inputDirty = true;
+        if (_imp->inputCheckTimer && !_imp->inputCheckTimer->isActive()) {
+            _imp->inputCheckTimer->start(0);
         }
     }
-    if (!changed) {
-        return;
-    }
-    trace(getApp()->getTimeLine()->currentFrame());
+}
+
+void
+TraceMask::onInputCheckTimeout()
+{
+    // Timer-driven traces are disabled: a trace at a different frame races a
+    // 2D render of the same chain and deadlocks on framework resources. The
+    // render path traces inline and the 3D/vector getters prep on demand, so
+    // just clear the deferred-change flags.
+    _imp->inputDirty = false;
+    _imp->knobDirty = false;
 }
 
 void
@@ -754,14 +822,76 @@ TraceMask::scheduleTrace()
 // Tracing
 // ---------------------------------------------------------------------------
 
+bool
+TraceMask::startPrepWorker(const NodePtr& input, double time, const RectD& inputRod,
+                           int channelIdx, float threshold, bool invert, int precision) const
+{
+    QMutexLocker l(&_imp->stateMutex);
+    if (_imp->traceRunning.load()) {
+        return false; // single-flight
+    }
+    if (_imp->ensureWorker) {
+        // A previous worker may have finished without its queued `finished`
+        // handler running (headless -t has no event loop): reap it here.
+        if (!_imp->ensureWorker->isFinished()) {
+            return false;
+        }
+        _imp->ensureWorker->deleteLater();
+        _imp->ensureWorker = 0;
+    }
+    _imp->inlineTraced = false;
+    _imp->traceRunning.store(true);
+    QThread* worker = QThread::create([this, input, time, inputRod, channelIdx, threshold, invert, precision]() {
+        std::lock_guard<QRecursiveMutex> renderLock(g_traceRenderMutex);
+        ensureTracedInternal(input, time, inputRod, channelIdx, threshold, invert, precision);
+        // Clear the flag HERE (not in the finished signal): headless -t has no
+        // event loop, so a queued finished handler would never run and every
+        // waiter would hang. This is the worker's last use of `this`.
+        {
+            QMutexLocker l(&_imp->stateMutex);
+            _imp->traceRunning.store(false);
+            _imp->stateCond.wakeAll();
+        }
+    });
+    _imp->ensureWorker = worker;
+    QObject::connect(worker, &QThread::finished, worker, [this, worker]() {
+        {
+            QMutexLocker l(&_imp->stateMutex);
+            if (_imp->ensureWorker == worker) {
+                _imp->ensureWorker = 0;
+            }
+            _imp->traceRunning.store(false);
+            _imp->stateCond.wakeAll();
+        }
+        worker->deleteLater();
+        TraceMask* self = const_cast<TraceMask*>(this);
+        QMetaObject::invokeMethod(self, [self]() {
+            self->refreshAfterTrace(true);
+            if (self->_imp->traceDirty) {
+                self->_imp->traceDirty = false;
+                self->trace(self->getApp()->getTimeLine()->currentFrame());
+            }
+        }, Qt::QueuedConnection);
+    });
+    worker->start();
+    return true;
+}
+
 void
-TraceMask::trace(double time)
+TraceMask::trace(double time, bool explicitRequest)
 {
     assert( QThread::currentThread() == qApp->thread() );
     NodePtr input = getNode() ? getNode()->getInput(0) : NodePtr();
     if (!input || !input->getEffectInstance()) {
         clearPublished();
         refreshAfterTrace(true);
+        return;
+    }
+    // Automatic (timer/timeline) tracing of an intermediate chain link is
+    // wasted work: its 3D output is suppressed and its 2D output is produced
+    // by the render path. Tracing it here would race the tail's prep render of
+    // the same upstream chain. Only the tail auto-traces.
+    if (!explicitRequest && !isChainTerminal()) {
         return;
     }
     if (_imp->traceRunning.load()) {
@@ -783,9 +913,6 @@ TraceMask::trace(double time)
         }
     }
 
-    _imp->inlineTraced = false;
-    _imp->traceRunning.store(true);
-
     // Knob values are read HERE on the main thread and passed to the worker:
     // the worker must not race the knob evaluation that triggered it.
     const KnobChoicePtr channelKnob = _imp->mapChannel.lock();
@@ -797,10 +924,9 @@ TraceMask::trace(double time)
     const KnobIntPtr precKnob = _imp->curvePrecision.lock();
     const int precision = precKnob ? std::max(1, precKnob->getValue()) : 8;
 
-    const double t = time;
-    _imp->watcher->setFuture(QtConcurrent::run([this, t, inputRod, channelIdx, threshold, invert, precision]() {
-        traceInternal(t, inputRod, channelIdx, threshold, invert, precision);
-    }));
+    if (!startPrepWorker(input, time, inputRod, channelIdx, threshold, invert, precision)) {
+        _imp->traceDirty = true;
+    }
 }
 
 void
@@ -826,16 +952,13 @@ TraceMask::traceInternal(double time, const RectD& inputRod, int channelIdx, flo
         return;
     }
     traceFromImage(img, time, channelIdx, threshold, invert, precision);
-    {
-        QMutexLocker l(&_imp->stateMutex);
-    }
+    recordInputHash(input);
 }
 
 // Moore-neighbor boundary trace of one labeled region (component or
 // enclosed hole region), starting at the region's first pixel in scan
 // order. Terminates when the walk re-enters the start pixel (the boundary
 // loop is closed).
-static bool
 traceMooreBoundary(const std::vector<int>& id, int pw, int ph, int regionId,
                    int sx, int sy, std::vector<std::pair<int, int> >* out)
 {
@@ -1223,9 +1346,18 @@ TraceMask::buildCanonicalDoc(const std::vector<std::vector<std::pair<double, dou
     }
 
     // Buffer coordinates (bx, by) are relative to the bounds with by growing
-    // UPWARDS (row 0 = image bottom, Natron buffer order). Canonical mapping
-    // is therefore a plain translation + pixel-aspect scale on x.
+    // UPWARDS (row 0 = image bottom, Natron buffer order). getBounds() is
+    // getRoD().mipmapLevel(level) with x additionally divided by the pixel
+    // aspect, so the inverse mapping is exact for full-res and proxy images:
+    //   canonical_x = (bounds.x1 + bx) * par * 2^level
+    //   canonical_y = (bounds.y1 + by) * 2^level
     const double par = srcImg->getPixelAspectRatio();
+    const unsigned int level = srcImg->getMipmapLevel();
+    const double invScale = (double)(1u << level);
+    const double pixToCanonX = par * invScale;
+    const double pixToCanonY = invScale;
+    const double originX = bounds.x1 * pixToCanonX;
+    const double originY = bounds.y1 * pixToCanonY;
     const RectD rod = srcImg->getRoD();
 
     // Simplify (Curve Precision) + filter degenerate contours.
@@ -1266,12 +1398,16 @@ TraceMask::buildCanonicalDoc(const std::vector<std::vector<std::pair<double, dou
         // stroke ribbon would all bulge past the bitmap). Any smoothing is
         // already applied by simplifyContour (Curve Precision).
 
-        // Doc (buffer) space -> canonical: x scaled by the pixel aspect.
+        // Doc (buffer) space -> canonical: exact inverse of the mipmap pixel
+        // window mapping (full-res and proxy both land in canonical space).
         for (std::size_t j = 0; j < n; ++j) {
             VectorMask::ShapeVertex& v = shape.vertices[j];
-            v.center = VectorMask::Point2D(rod.x1 + v.center.x * par, rod.y1 + v.center.y);
-            v.leftTangent = VectorMask::Point2D(v.leftTangent.x * par, v.leftTangent.y);
-            v.rightTangent = VectorMask::Point2D(v.rightTangent.x * par, v.rightTangent.y);
+            v.center = VectorMask::Point2D(originX + v.center.x * pixToCanonX,
+                                           originY + v.center.y * pixToCanonY);
+            v.leftTangent = VectorMask::Point2D(v.leftTangent.x * pixToCanonX,
+                                                v.leftTangent.y * pixToCanonY);
+            v.rightTangent = VectorMask::Point2D(v.rightTangent.x * pixToCanonX,
+                                                 v.rightTangent.y * pixToCanonY);
         }
 
         doc->shapes.push_back(shape);
@@ -1291,6 +1427,7 @@ TraceMask::traceFromImage(const ImagePtr& img, double time, int channelIdx, floa
     if (w < 2 || h < 2) {
         return;
     }
+    const int mipmapLevel = (int)img->getMipmapLevel();
 
     std::vector<float> values;
     int fw = w, fh = h;
@@ -1333,12 +1470,26 @@ TraceMask::traceFromImage(const ImagePtr& img, double time, int channelIdx, floa
         // reported slowdown). Half a second keeps recovery quick and stops
         // the hammering.
         const double now = (double)QDateTime::currentMSecsSinceEpoch() / 1000.0;
-        QMutexLocker l(&_imp->stateMutex);
-        if (now - _imp->lastDegenerateTraceTime >= 0.5) {
-            _imp->lastDegenerateTraceTime = now;
-            _imp->inlineTraced = false; // retry on a later render
-        } else {
-            _imp->inlineTraced = true; // stand down until the throttle expires
+        bool scheduleRetry = false;
+        {
+            QMutexLocker l(&_imp->stateMutex);
+            if (now - _imp->lastDegenerateTraceTime >= 0.5) {
+                _imp->lastDegenerateTraceTime = now;
+                _imp->inlineTraced = false; // retry on a later render
+                scheduleRetry = true;
+            } else {
+                _imp->inlineTraced = true; // stand down until the throttle expires
+            }
+        }
+        if (scheduleRetry) {
+            // The reader may finish decoding after this render; ask the viewers
+            // to repaint once the throttle window passes so the trace retries.
+            QTimer::singleShot(500, const_cast<TraceMask*>(this), [this]() {
+                AppInstancePtr app = getApp();
+                if (app) {
+                    app->redrawAllViewers();
+                }
+            });
         }
         return;
     }
@@ -1346,20 +1497,11 @@ TraceMask::traceFromImage(const ImagePtr& img, double time, int channelIdx, floa
     TraceResult result = doTraceBinary(values, fw, fh, threshold, invert);
     if (result.contours.empty()) {
         // Real "nothing above threshold" (the plane has content): publish an
-        // empty document so the node shows "0 shapes" instead of re-tracing
-        // on every render. The inline-trace guard is reset so a later render
-        // retries once if the input state changes underneath; the traced
-        // input age is recorded so the async retrace check knows this empty
-        // doc already saw the current input.
+        // empty snapshot so the node shows "0 shapes" instead of re-tracing on
+        // every render. The snapshot key (time + input hash + params) makes a
+        // later change re-trace.
         VectorMask::VectorDocument emptyDoc;
-        {
-            QMutexLocker l(&_imp->stateMutex);
-            _imp->doc = emptyDoc;
-            _imp->hasDoc = true;
-            _imp->mesh.reset();
-            _imp->docTime = time;
-            _imp->inlineTraced = false;
-        }
+        publish(emptyDoc, MeshDataPtr(), time, channelIdx, threshold, invert, precision, mipmapLevel);
         NodePtr input = getNode() ? getNode()->getInput(0) : NodePtr();
         if (input) {
             QMutexLocker l(&_imp->stateMutex);
@@ -1373,28 +1515,38 @@ TraceMask::traceFromImage(const ImagePtr& img, double time, int channelIdx, floa
     if (!buildCanonicalDoc(result.contours, result.depths, img, &doc, precision)) {
         return;
     }
-    const MeshDataPtr mesh = buildMeshFromDoc(doc, time);
-    publish(doc, mesh, time);
+    // The mesh is only meaningful at full resolution; a proxy render still
+    // publishes the (canonical-space) doc for the 2D viewer, and the 3D getter
+    // will prep a full-res snapshot when it needs geometry.
+    const MeshDataPtr mesh = (mipmapLevel == 0) ? buildMeshFromDoc(doc, time) : MeshDataPtr();
+    publish(doc, mesh, time, channelIdx, threshold, invert, precision, mipmapLevel);
 }
 
 void
-TraceMask::publish(const VectorMask::VectorDocument& doc, const MeshDataPtr& mesh, double time)
+TraceMask::publish(const VectorMask::VectorDocument& doc, const MeshDataPtr& mesh, double time,
+                   int channelIdx, float threshold, bool invert, int precision, int mipmapLevel)
 {
+    std::shared_ptr<TraceSnapshot> snap(new TraceSnapshot());
+    snap->doc = doc;
+    snap->mesh = mesh;
+    snap->time = time;
+    snap->channelIdx = channelIdx;
+    snap->threshold = threshold;
+    snap->invert = invert;
+    snap->precision = precision;
+    snap->mipmapLevel = mipmapLevel;
+    const NodePtr input = getNode() ? getNode()->getInput(0) : NodePtr();
+    snap->inputHash = (input && input->getEffectInstance()) ? input->getHashValue() : 0;
+
     QMutexLocker l(&_imp->stateMutex);
-    _imp->doc = doc;
-    _imp->hasDoc = true;
-    _imp->mesh = mesh;
-    _imp->docTime = time;
+    _imp->snapshot = snap;
 }
 
 void
 TraceMask::clearPublished()
 {
     QMutexLocker l(&_imp->stateMutex);
-    _imp->hasDoc = false;
-    _imp->doc.shapes.clear();
-    _imp->mesh.reset();
-    _imp->docTime = -1.0;
+    _imp->snapshot.reset();
 }
 
 void
@@ -1402,21 +1554,27 @@ TraceMask::onTraceFinished()
 {
     // Main thread: the async job just completed.
     _imp->traceRunning.store(false);
+    _imp->stateCond.wakeAll();
 
     NodePtr input = getNode() ? getNode()->getInput(0) : NodePtr();
     if (input && input->getEffectInstance()) {
-        _imp->lastTracedInputAge = input->getKnobsAge();
-        _imp->hasLastTracedInputAge = true;
+        const U64 age = input->getKnobsAge();
         RectD rod;
         bool isProjectFormat = false;
         const StatusEnum st = input->getEffectInstance()->getRegionOfDefinition_public(
             input->getHashValue(), getApp()->getTimeLine()->currentFrame(),
             RenderScale::identity, ViewIdx(0), &rod, &isProjectFormat);
-        if (st == eStatusOK) {
-            _imp->lastTracedBounds = RectI((int)std::floor(rod.x1), (int)std::floor(rod.y1),
-                                           (int)std::ceil(rod.x2), (int)std::ceil(rod.y2));
-            _imp->hasLastTracedBounds = true;
+        {
+            QMutexLocker l(&_imp->stateMutex);
+            _imp->lastTracedInputAge = age;
+            _imp->hasLastTracedInputAge = true;
+            if (st == eStatusOK) {
+                _imp->lastTracedBounds = RectI((int)std::floor(rod.x1), (int)std::floor(rod.y1),
+                                               (int)std::ceil(rod.x2), (int)std::ceil(rod.y2));
+                _imp->hasLastTracedBounds = true;
+            }
         }
+        recordInputHash(input);
     }
 
     refreshAfterTrace(true);
@@ -1440,11 +1598,13 @@ TraceMask::refreshAfterTrace(bool updateInfo)
     bool hasMesh = false;
     {
         QMutexLocker l(&_imp->stateMutex);
-        shapeCount = _imp->doc.shapes.size();
-        if (_imp->mesh) {
-            vertCount = _imp->mesh->numVertices;
-            faceCount = _imp->mesh->numFaces;
-            hasMesh = true;
+        if (_imp->snapshot) {
+            shapeCount = _imp->snapshot->doc.shapes.size();
+            if (_imp->snapshot->mesh) {
+                vertCount = _imp->snapshot->mesh->numVertices;
+                faceCount = _imp->snapshot->mesh->numFaces;
+                hasMesh = true;
+            }
         }
     }
 
@@ -1460,24 +1620,45 @@ TraceMask::refreshAfterTrace(bool updateInfo)
     }
 
     // Invalidate: the knobs age feeds the node hash, so downstream consumers
-    // (MaskToGeo, ScanlineRender, Cycles) rebuild, and connected viewers
-    // re-render with the new shapes.
+    // (MaskToGeo, ScanlineRender, Cycles) rebuild. Do NOT call
+    // renderCurrentFrame on connected viewers here: in a stacked chain that
+    // is re-entrant (A's refresh renders B, B's refresh renders A) and hangs
+    // the whole app. The 2D viewer repaints from the knob age on its own.
     if (getNode()) {
         getNode()->incrementKnobsAge();
-        std::list<ViewerInstance*> viewers;
-        getNode()->hasViewersConnected(&viewers);
-        for (std::list<ViewerInstance*>::iterator it = viewers.begin(); it != viewers.end(); ++it) {
-            (*it)->renderCurrentFrame(true);
-        }
-        // The 3D viewports render on demand: without a repaint request here the
-        // mesh/shading change lands in the published state AFTER the paint the
-        // knob edit scheduled (the rebuild runs off-thread), and the viewport
-        // shows the previous geometry until the next unrelated event.
+        // The 3D viewports render on demand: request a repaint (not a render)
+        // so the new mesh shows; this does not re-enter the render graph.
         AppInstancePtr app = getApp();
         if (app) {
             app->redrawAllViewers();
         }
     }
+}
+
+void
+TraceMask::recordInputHash(const NodePtr& input)
+{
+    if (input && input->getEffectInstance()) {
+        const U64 h = input->getHashValue();
+        QMutexLocker l(&_imp->stateMutex);
+        _imp->lastTracedInputHash = h;
+        _imp->hasLastTracedInputHash = true;
+    }
+}
+
+void
+TraceMask::queueInfoRefresh()
+{
+    // render() runs off the main thread, but refreshAfterTrace() is main-thread
+    // only (it touches knobs and viewer state). Coalesce one queued call so a
+    // tiled render does not post a refresh per tile/frame.
+    if (_imp->infoRefreshQueued.exchange(true)) {
+        return;
+    }
+    QMetaObject::invokeMethod(this, [this]() {
+        _imp->infoRefreshQueued.store(false);
+        refreshAfterTrace(true);
+    }, Qt::QueuedConnection);
 }
 
 void
@@ -1503,16 +1684,22 @@ TraceMask::rebuildMesh(double time)
             bool hasDoc = false;
             {
                 QMutexLocker l(&_imp->stateMutex);
-                hasDoc = _imp->hasDoc;
+                // Only a full-res snapshot owns a mesh; a proxy doc is for the
+                // 2D viewer and must not drive geometry.
+                hasDoc = (_imp->snapshot != nullptr && _imp->snapshot->mipmapLevel == 0);
                 _imp->meshDirty = false;
                 if (hasDoc) {
-                    doc = _imp->doc;
+                    doc = _imp->snapshot->doc;
                 }
             }
             mesh = hasDoc ? buildMeshFromDoc(doc, t) : MeshDataPtr();
             {
                 QMutexLocker l(&_imp->stateMutex);
-                _imp->mesh = mesh;
+                if (_imp->snapshot && _imp->snapshot->mipmapLevel == 0) {
+                    std::shared_ptr<TraceSnapshot> snap(new TraceSnapshot(*_imp->snapshot));
+                    snap->mesh = mesh;
+                    _imp->snapshot = snap;
+                }
                 again = _imp->meshDirty;
             }
         }
@@ -1535,21 +1722,21 @@ TraceMask::rebuildMesh(double time)
 MeshDataPtr
 TraceMask::getMeshData(double time) const
 {
-    {
-        QMutexLocker l(&_imp->stateMutex);
-        if (_imp->hasDoc && _imp->mesh && _imp->docTime == time) {
-            return _imp->mesh;
-        }
+    // 3D belongs to the last node of an immediate TraceMask chain only. An
+    // intermediate link is a pure 2D node and exposes no mesh, so whole-
+    // project scene scans (FastVolume / SplatRender) stay cheap and cannot
+    // trigger a nested trace once per link.
+    if (!isChainTerminal()) {
+        return MeshDataPtr();
     }
-    // Stale or missing doc: trace this frame synchronously (render threads:
-    // the 3D consumer needs the mesh NOW - e.g. a headless ScanlineRender /
-    // Cycles render has no main-loop trace queue to lean on). A running
-    // async trace makes this a no-op and the stale mesh is returned below
-    // (mid-scrub); it is replaced as soon as the async publishes.
+    // Always validate the full key (time + input hash + trace params): a
+    // same-frame upstream/knob edit must re-trace, not return the stale mesh
+    // just because the frame number matches.
     ensureTraced(time);
     QMutexLocker l(&_imp->stateMutex);
-    if (_imp->hasDoc && _imp->mesh) {
-        return _imp->mesh;
+    if (_imp->snapshot && _imp->snapshot->time == time
+        && _imp->snapshot->mipmapLevel == 0 && _imp->snapshot->mesh) {
+        return _imp->snapshot->mesh;
     }
     return MeshDataPtr();
 }
@@ -1557,90 +1744,146 @@ TraceMask::getMeshData(double time) const
 VectorMask::VectorDocument
 TraceMask::getShapeDocument(double time) const
 {
-    {
-        QMutexLocker l(&_imp->stateMutex);
-        if (_imp->hasDoc && _imp->docTime == time) {
-            return _imp->doc;
-        }
-    }
     ensureTraced(time);
     QMutexLocker l(&_imp->stateMutex);
-    if (_imp->hasDoc) {
-        return _imp->doc;
+    // Geometry consumers (MaskToGeo) need the full-res trace, never a proxy.
+    if (_imp->snapshot && _imp->snapshot->mipmapLevel == 0) {
+        return _imp->snapshot->doc;
     }
     return VectorMask::VectorDocument();
+}
+
+bool
+TraceMask::isChainTerminal() const
+{
+    const NodePtr self = getNode();
+    if (!self) {
+        return true;
+    }
+    // Walk downstream outputs, seeing through routing nodes. If a TraceMask is
+    // reachable, this node is an intermediate chain link: its 3D output is
+    // suppressed and the tail owns the geometry.
+    std::set<const Node*> visited;
+    std::vector<NodePtr> todo;
+    {
+        NodesWList outs;
+        self->getOutputs_mt_safe(outs);
+        for (NodesWList::const_iterator it = outs.begin(); it != outs.end(); ++it) {
+            NodePtr n = it->lock();
+            if (n) {
+                todo.push_back(n);
+            }
+        }
+    }
+    while (!todo.empty()) {
+        NodePtr n = todo.back();
+        todo.pop_back();
+        if (!n || !visited.insert(n.get()).second) {
+            continue;
+        }
+        EffectInstancePtr effect = n->getEffectInstance();
+        if (!effect) {
+            continue;
+        }
+        if (isGraphPassthrough(effect->getPluginID())) {
+            NodesWList next;
+            n->getOutputs_mt_safe(next);
+            for (NodesWList::const_iterator it = next.begin(); it != next.end(); ++it) {
+                NodePtr m = it->lock();
+                if (m) {
+                    todo.push_back(m);
+                }
+            }
+            continue;
+        }
+        if (dynamic_cast<TraceMask*>(effect.get())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void
 TraceMask::ensureTraced(double time) const
 {
-    NodePtr input = getNode() ? getNode()->getInput(0) : NodePtr();
+    const NodePtr input = getNode() ? getNode()->getInput(0) : NodePtr();
     if (!input || !input->getEffectInstance()) {
         return;
     }
-    if (_imp->traceRunning.load()) {
+
+    // Current trace parameters. The GUI main thread and render actions are
+    // sanctioned knob-read contexts.
+    const KnobChoicePtr channelKnob = _imp->mapChannel.lock();
+    const int channelIdx = channelKnob ? channelKnob->getValue() : (int)VectorMask::ePlaneChannelLuminance;
+    const KnobDoublePtr thresholdKnob = _imp->threshold.lock();
+    const float threshold = thresholdKnob ? (float)thresholdKnob->getValue() : 0.5f;
+    const KnobBoolPtr invertKnob = _imp->invert.lock();
+    const bool invert = invertKnob ? invertKnob->getValue() : false;
+    const KnobIntPtr precKnob = _imp->curvePrecision.lock();
+    const int precision = precKnob ? std::max(1, precKnob->getValue()) : 8;
+
+    const U64 inputHash = input->getHashValue();
+
+    {
+        QMutexLocker l(&_imp->stateMutex);
+        if (_imp->snapshot
+            && _imp->snapshot->time == time
+            && _imp->snapshot->inputHash == inputHash
+            && _imp->snapshot->channelIdx == channelIdx
+            && _imp->snapshot->threshold == threshold
+            && _imp->snapshot->invert == invert
+            && _imp->snapshot->precision == precision
+            && _imp->snapshot->mipmapLevel == 0) {
+            return; // up to date full-res snapshot
+        }
+    }
+
+    if (QThread::currentThread() == qApp->thread()) {
+        // Never block the GUI: the async trace publishes and invalidates.
+        const_cast<TraceMask*>(this)->trace(time, true);
         return;
     }
 
-    // NEVER fetch on the calling render thread itself (a nested render
-    // inside a foreign render action, on a thread carrying framework render
-    // TLS, trips the TLS spawn/copy bookkeeping - observed: the caller's
-    // EffectTLSData vanished mid-action). Trace on a DEDICATED one-shot
-    // thread instead: pristine TLS, and no shared state with the pool
-    // threads the framework recycles.
-    // The published doc is also refreshed by this node's own image render
-    // (the input-image dependency pass runs TraceMask::render first, whose
-    // bootstrap traces inline from the already-fetched input image).
-    {
-        const KnobChoicePtr channelKnob = _imp->mapChannel.lock();
-        const int channelIdx = channelKnob ? channelKnob->getValue() : (int)VectorMask::ePlaneChannelLuminance;
-        const KnobDoublePtr thresholdKnob = _imp->threshold.lock();
-        const float threshold = thresholdKnob ? (float)thresholdKnob->getValue() : 0.5f;
-        const KnobBoolPtr invertKnob = _imp->invert.lock();
-        const bool invert = invertKnob ? invertKnob->getValue() : false;
-        const KnobIntPtr precKnob = _imp->curvePrecision.lock();
-        const int precision = precKnob ? std::max(1, precKnob->getValue()) : 8;
-        const NodePtr in = input;
-        const double t = time;
-        QThread* worker = QThread::create([this, in, t, channelIdx, threshold, invert, precision]() {
-            ensureTracedInternal(in, t, channelIdx, threshold, invert, precision);
-        });
-        QObject::connect(worker, &QThread::finished, worker, &QThread::deleteLater);
-        worker->start();
-        worker->wait();
+    // Background consumer: the prep must run on a pristine thread. Fetching on
+    // this (render) thread would overwrite its framework render TLS.
+    RectD inputRod;
+    bool isProjectFormat = false;
+    if (input->getEffectInstance()->getRegionOfDefinition_public(
+            inputHash, time, RenderScale::identity, ViewIdx(0), &inputRod, &isProjectFormat) != eStatusOK
+        || inputRod.isNull()) {
+        return;
+    }
+
+    startPrepWorker(input, time, inputRod, channelIdx, threshold, invert, precision);
+
+    // Abort-aware wait: no fixed timeout = no chain-length cap. The worker
+    // publishes and clears traceRunning on its own thread, then wakes us; a
+    // cancelled render stops waiting.
+    QMutexLocker l(&_imp->stateMutex);
+    while (_imp->traceRunning.load() && !aborted()) {
+        _imp->stateCond.wait(&_imp->stateMutex, 10);
     }
 }
 
 void
-TraceMask::ensureTracedInternal(const NodePtr& input, double time, int channelIdx, float threshold, bool invert, int precision) const
+TraceMask::ensureTracedInternal(const NodePtr& input, double time, const RectD& inputRod,
+                                int channelIdx, float threshold, bool invert, int precision) const
 {
-    RectD inputRod;
-    bool isProjectFormat = false;
-    if (input->getEffectInstance()->getRegionOfDefinition_public(
-            input->getHashValue(), time, RenderScale::identity, ViewIdx(0),
-            &inputRod, &isProjectFormat) != eStatusOK || inputRod.isNull()) {
-        return;
-    }
-
-    // Serialize with the worker's fetch and this node's own renders (the
-    // fetch renders the input - see traceInternal).
+    // Serialize with this node's own renders (both publish the snapshot) and
+    // with the input fetch (the fetch renders the input - see traceInternal).
     QMutexLocker gate(&_imp->renderGate);
     {
         QMutexLocker l(&_imp->stateMutex);
-        // An EMPTY published doc is not an up-to-date state: it is either a
-        // legit "nothing above threshold" or the residue of a not-ready
-        // input. Retrace once more when the input has changed since the
-        // empty trace (decode completed) - guarded by the input age so a
-        // genuinely empty trace does not loop forever.
-        const bool docStale = !_imp->hasDoc
-                              || _imp->docTime != time
-                              || _imp->doc.shapes.empty();
-        if ( ( _imp->hasDoc && !docStale ) || _imp->traceRunning.load() ) {
-            return; // traced meanwhile, or an async trace owns the state
-        }
-        if (_imp->hasDoc && _imp->doc.shapes.empty() && _imp->hasLastTracedInputAge
-            && input->getKnobsAge() == _imp->lastTracedInputAge) {
-            return; // the empty trace already saw this exact input
+        const U64 inputHash = input->getHashValue();
+        if (_imp->snapshot
+            && _imp->snapshot->time == time
+            && _imp->snapshot->inputHash == inputHash
+            && _imp->snapshot->channelIdx == channelIdx
+            && _imp->snapshot->threshold == threshold
+            && _imp->snapshot->invert == invert
+            && _imp->snapshot->precision == precision
+            && _imp->snapshot->mipmapLevel == 0) {
+            return; // traced meanwhile (e.g. by a full-res 2D render)
         }
     }
 
@@ -1650,6 +1893,7 @@ TraceMask::ensureTracedInternal(const NodePtr& input, double time, int channelId
     const ImagePtr img = VectorMask::fetchInputPlane(input, const_cast<TraceMask*>(this), time, inputRod, reqComps);
     if (img) {
         const_cast<TraceMask*>(this)->traceFromImage(img, time, channelIdx, threshold, invert, precision);
+        const_cast<TraceMask*>(this)->recordInputHash(input);
     }
 }
 
@@ -2202,7 +2446,6 @@ ringJoin(const std::vector<std::pair<double, double> >& pts,
 /// Closed stroke band as ONE polygon: outer ring forward, inner ring
 /// backward, cut once at vertex 0 (the cut edges are radial segments at the
 /// same vertex, so the band stays closed).
-static bool
 strokeBandContour(const std::vector<std::pair<double, double> >& pts,
                   const std::vector<double>& halfW,
                   int outerSide, int joinType,
@@ -2254,7 +2497,6 @@ strokeBandContour(const std::vector<std::pair<double, double> >& pts,
 
 /// Extract the open sub-polyline covering arc fractions [u0, u1] of a closed
 /// polyline (WriteOn reveal for the 2D stroke).
-static bool
 arcSubPolyline(const std::vector<RPoint>& pts, double u0, double u1,
                std::vector<RPoint>* out)
 {
@@ -2692,8 +2934,20 @@ TraceMask::buildMeshFromDoc(const VectorMask::VectorDocument& doc, double time) 
 StatusEnum
 TraceMask::render(const RenderActionArgs& args)
 {
-    // Serialize with the worker's fetch (see traceInternal).
-    QMutexLocker gate(&_imp->renderGate);
+    // Try (never block) on the process-wide gate: a prep may be rendering the
+    // upstream chain on another thread. Blocking here while this render holds
+    // the framework's upstream locks is an ABBA deadlock, so if the gate is
+    // busy we simply rasterize the current snapshot and let the next paint
+    // pick up the prep's result.
+    std::unique_lock<QRecursiveMutex> renderLock(g_traceRenderMutex, std::try_to_lock);
+    const bool haveRenderLock = renderLock.owns_lock();
+    // Only take the per-node render gate when we own the global gate: when a
+    // prep owns the global gate it also owns this node's renderGate, and
+    // waiting on it here would reintroduce the deadlock.
+    std::unique_lock<QMutex> gate(_imp->renderGate, std::defer_lock);
+    if (haveRenderLock) {
+        gate.lock();
+    }
     // The planes arrive uninitialised and several paths below draw nothing
     // (no shapes, Brush and Pen both off): start from transparent black.
     for (std::list<std::pair<ImagePlaneDesc, ImagePtr> >::const_iterator it = args.outputPlanes.begin();
@@ -2703,57 +2957,112 @@ TraceMask::render(const RenderActionArgs& args)
         }
     }
     VectorMask::VectorDocument doc;
-    bool hasDoc = false;
-    double docTime = -1.0;
     {
         QMutexLocker l(&_imp->stateMutex);
-        hasDoc = _imp->hasDoc;
-        docTime = _imp->docTime;
-        if (hasDoc) {
-            doc = _imp->doc;
+        if (_imp->snapshot) {
+            doc = _imp->snapshot->doc;
         }
     }
 
-    // Inline trace, three cases: nothing traced yet (bootstrap), an EMPTY
-    // published doc (an early trace of an input that was not ready yet - the
-    // shapes would otherwise be stuck blank until an unrelated event), or a
-    // render for a frame the published doc doesn't cover (sequences: the
-    // shapes follow the input frame by frame even without a timeline event,
-    // e.g. in the CLI renderer). The input image is already at hand in this
-    // render - pure math, no nested render. Input/knob changes re-trace
-    // through the async path.
-    const bool bootstrap = !hasDoc || doc.shapes.empty();
-    const bool mayInline = bootstrap
-                           ? !_imp->inlineTraced && !_imp->traceRunning.load()
-                           : (docTime != args.time && !_imp->traceRunning.load());
-    auto it = mayInline ? args.inputImages.find(0) : args.inputImages.end();
-    // Only trace from a scale-1 input image: a proxy render passes a
-    // downscaled image whose buffer coordinates would trace into a
-    // half-size document (the async path always fetches at scale 1).
-    if (mayInline && it != args.inputImages.end() && !it->second.empty()
-        && it->second.front() && it->second.front()->getMipmapLevel() == 0) {
-        if (bootstrap) {
-            _imp->inlineTraced = true;
+    // Trace parameters: a render action is a sanctioned knob-read context.
+    const KnobChoicePtr channelKnob = _imp->mapChannel.lock();
+    const int channelIdx = channelKnob ? channelKnob->getValue() : (int)VectorMask::ePlaneChannelLuminance;
+    const KnobDoublePtr thresholdKnob = _imp->threshold.lock();
+    const float threshold = thresholdKnob ? (float)thresholdKnob->getValue() : 0.5f;
+    const KnobBoolPtr invertKnob = _imp->invert.lock();
+    const bool invert = invertKnob ? invertKnob->getValue() : false;
+    const KnobIntPtr precKnob = _imp->curvePrecision.lock();
+    const int precision = precKnob ? std::max(1, precKnob->getValue()) : 8;
+
+    U64 inputHash = 0;
+    {
+        const NodePtr in = getNode() ? getNode()->getInput(0) : NodePtr();
+        if (in && in->getEffectInstance()) {
+            inputHash = in->getHashValue();
         }
-        // Inline bootstrap: read the trace knobs here (a render action is
-        // a sanctioned knob-read context, unlike the raw worker thread).
-        const KnobChoicePtr channelKnob = _imp->mapChannel.lock();
-        const int channelIdx = channelKnob ? channelKnob->getValue() : (int)VectorMask::ePlaneChannelLuminance;
-        const KnobDoublePtr thresholdKnob = _imp->threshold.lock();
-        const float threshold = thresholdKnob ? (float)thresholdKnob->getValue() : 0.5f;
-        const KnobBoolPtr invertKnob = _imp->invert.lock();
-        const bool invert = invertKnob ? invertKnob->getValue() : false;
-        const KnobIntPtr precKnob = _imp->curvePrecision.lock();
-        const int precision = precKnob ? std::max(1, precKnob->getValue()) : 8;
-        traceFromImage(it->second.front(), args.time, channelIdx, threshold, invert, precision);
+    }
+
+    // The render path is authoritative. It traces inline from the input image
+    // the framework already fetched - full-res OR proxy; the doc is scaled to
+    // canonical space either way. A full-res snapshot is reused for proxy
+    // renders; a proxy snapshot is re-traced when a finer render arrives.
+    auto it = args.inputImages.find(0);
+    const bool haveInput = (it != args.inputImages.end() && !it->second.empty()
+                            && it->second.front());
+    const int renderMip = haveInput ? (int)it->second.front()->getMipmapLevel() : 0;
+
+    bool upToDate = false;
+    {
         QMutexLocker l(&_imp->stateMutex);
-        hasDoc = _imp->hasDoc;
-        if (hasDoc) {
-            doc = _imp->doc;
+        if (_imp->snapshot) {
+            const bool keyMatches = _imp->snapshot->time == args.time
+                                    && _imp->snapshot->inputHash == inputHash
+                                    && _imp->snapshot->channelIdx == channelIdx
+                                    && _imp->snapshot->threshold == threshold
+                                    && _imp->snapshot->invert == invert
+                                    && _imp->snapshot->precision == precision;
+            // Reuse any snapshot at least as fine as this render.
+            upToDate = keyMatches
+                       && (!haveInput || _imp->snapshot->mipmapLevel <= renderMip);
         }
     }
 
-    if (hasDoc && !doc.shapes.empty()) {
+    bool inlineTracedNow = false;
+    if (!upToDate && haveInput && haveRenderLock) {
+        traceFromImage(it->second.front(), args.time, channelIdx, threshold, invert, precision);
+        inlineTracedNow = true;
+        QMutexLocker l(&_imp->stateMutex);
+        if (_imp->snapshot) {
+            doc = _imp->snapshot->doc;
+        }
+    } else if (!upToDate && !haveInput) {
+        // The framework has no input image for us yet (reader still opening /
+        // decoding). Ask for a repaint shortly so the trace retries once the
+        // image is available; without this a first render can stay black.
+        const NodePtr in = getNode() ? getNode()->getInput(0) : NodePtr();
+        if (in) {
+            QTimer::singleShot(500, const_cast<TraceMask*>(this), [this]() {
+                AppInstancePtr app = getApp();
+                if (app) {
+                    app->redrawAllViewers();
+                }
+            });
+        }
+    }
+    if (inlineTracedNow) {
+        // The inline trace just published a snapshot; record the input hash so
+        // the async change detection can tell an upstream edit from an
+        // unchanged input. Do NOT call incrementKnobsAge() from render(): in a
+        // stacked chain that re-enters the render graph (A invalidates B, B
+        // invalidates C). The async completion (onTraceFinished) handles the
+        // main-thread invalidation.
+        recordInputHash(getNode() ? getNode()->getInput(0) : NodePtr());
+        if (QThread::currentThread() == qApp->thread()) {
+            std::size_t shapeCount = 0, vertCount = 0, faceCount = 0;
+            bool hasMesh = false;
+            {
+                QMutexLocker l(&_imp->stateMutex);
+                if (_imp->snapshot) {
+                    shapeCount = _imp->snapshot->doc.shapes.size();
+                    if (_imp->snapshot->mesh) {
+                        vertCount = _imp->snapshot->mesh->numVertices;
+                        faceCount = _imp->snapshot->mesh->numFaces;
+                        hasMesh = true;
+                    }
+                }
+            }
+            if (KnobStringPtr info = _imp->info.lock()) {
+                std::ostringstream ss;
+                ss << shapeCount << " shapes";
+                if (hasMesh) {
+                    ss << ", " << vertCount << " vertices, " << faceCount << " faces";
+                }
+                info->setValue(ss.str());
+            }
+        }
+    }
+
+    if (!doc.shapes.empty()) {
         rasterize(doc, args);
     }
     return eStatusOK;
