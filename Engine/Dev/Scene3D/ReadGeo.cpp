@@ -787,19 +787,23 @@ ReadGeo::getPluginDescription() const
 {
     return tr(
 #ifdef NATRON_HAVE_ALEMBIC
-       "Import geometry from .glb/.gltf (glTF), .fbx, .abc (Alembic) or .obj "
-       "(Wavefront) files. The parser dispatches on the file extension.\n\n"
+       "Import geometry from .glb/.gltf (glTF), .fbx, .usd/.usda/.usdc/.usdz "
+       "(USD), .abc (Alembic) or .obj (Wavefront) files. The parser dispatches "
+       "on the file extension.\n\n"
        "Alembic: PolyMesh, SubD, and Points objects. Object dropdown picks "
        "which entry from a multi-mesh archive to load.\n\n"
 #else
-       "Import geometry from .glb/.gltf (glTF), .fbx, or .obj (Wavefront) "
-       "files. The parser dispatches on the file extension.\n\n"
+       "Import geometry from .glb/.gltf (glTF), .fbx, .usd/.usda/.usdc/.usdz "
+       "(USD), or .obj (Wavefront) files. The parser dispatches on the file "
+       "extension.\n\n"
        "Alembic (.abc) support is not built into this binary — rebuild with "
        "Alembic to enable it.\n\n"
 #endif
-       "glTF/FBX: the Object dropdown lists \"All parts (merged)\" (the whole "
-       "asset, each part's file transform baked in) plus one entry per part. "
-       "Animated glTF/FBX files play on the timeline: node transforms and "
+       "glTF/FBX/USD: the Object dropdown lists \"All parts (merged)\" (the "
+       "whole asset, each part's file transform baked in) plus one entry per "
+       "part. USD phase 1 is static (mesh / hierarchy / UsdPreviewSurface "
+       "color factors only). Animated glTF/FBX files play on the timeline: "
+       "node transforms and "
        "skinned vertices are evaluated per frame (rigid transforms interpolate "
        "for motion blur). Freeze at Frame pins the evaluation to a fixed frame "
        "— the static-snapshot mode. The file's PBR material (base color, "
@@ -816,9 +820,9 @@ ReadGeo::getPluginDescription() const
         "otherwise the file loads as a single mesh.\n\n"
         "Output Single Mesh (Object page): ON (default) — the classic single "
         "merged mesh above. OFF — object-hierarchy mode: every mesh part "
-        "emits as its own 3D object (the glTF/FBX/OBJ tree, filterable and "
-        "[parentable]), and the Rebuild Materials button copies the file's "
-        "materials into standalone Material3D nodes. glTF/FBX/OBJ support "
+        "emits as its own 3D object (the glTF/FBX/USD/OBJ tree, filterable "
+        "and [parentable]), and the Rebuild Materials button copies the file's "
+        "materials into standalone Material3D nodes. glTF/FBX/USD/OBJ support "
         "both modes; Alembic currently keeps the single-mesh mode only."
     ).toStdString();
 }
@@ -867,7 +871,7 @@ ReadGeo::initializeKnobs()
         KnobFilePtr fp = AppManager::createKnob<KnobFile>(this, tr("File"));
         fp->setName("filename");
         fp->setAsInputImage(); // file dialog: the Sequence:/File: combo groups one-file-per-frame geo caches
-        fp->setHintToolTip(tr("Path to a .glb/.gltf (glTF), .fbx, .abc (Alembic) or .obj (Wavefront) geometry file.\n\n"
+        fp->setHintToolTip(tr("Path to a .glb/.gltf (glTF), .fbx, .usd/.usda/.usdc/.usdz (USD), .abc (Alembic) or .obj (Wavefront) geometry file.\n\n"
                               "In the file picker, Sequence: mode gathers a one-file-per-frame "
                               "series (e.g. liquid_00002.abc, liquid_00003.abc, ...) — the node "
                               "then plays it on the timeline: frame N evaluates the file numbered "
@@ -891,9 +895,10 @@ ReadGeo::initializeKnobs()
                              "merged or selected mesh on its output.\n\n"
                              "OFF: the file's full node hierarchy is exposed to the SceneGraph, "
                              "one entry per node/mesh with parent-child relationships preserved "
-                             "(the archive/emitter behavior). glTF (.gltf/.glb), FBX, and OBJ "
-                             "files support the hierarchy mode (OBJ: one entry per group, "
-                             "flat); .abc files keep the single-mesh pipeline for now. Turning "
+                             "(the archive/emitter behavior). glTF (.gltf/.glb), FBX, "
+                             "USD (.usd/.usda/.usdc/.usdz), and OBJ files support the "
+                             "hierarchy mode (OBJ: one entry per group, flat); .abc files "
+                             "keep the single-mesh pipeline for now. Turning "
                              "the knob off reveals the archive "
                              "controls and hides the single-mesh ones (Object dropdown, Freeze "
                              "at Frame, Material/Texture pages)."));
@@ -1091,7 +1096,7 @@ ReadGeo::initializeKnobs()
         infoKnob->setAnimationEnabled(false);
         infoKnob->setEvaluateOnChange(false);
         infoKnob->setIsPersistent(false);
-        infoKnob->setDefaultValue("Set file path to a .glb/.gltf, .fbx, .abc or .obj file.");
+        infoKnob->setDefaultValue("Set file path to a .glb/.gltf, .fbx, .usd/.usda/.usdc/.usdz, .abc or .obj file.");
         page->addKnob(infoKnob);
         _imp->info = infoKnob;
     }
@@ -1567,9 +1572,10 @@ ReadGeo::loadGeoFromFile(const std::string& path)
     const bool multiEmit = isMultiEmit();
     if (multiEmit) {
         // Object-hierarchy mode: the formats the GeoArchiveRuntime parse
-        // covers (phase 1) plus OBJ groups (phase 2). Alembic hierarchy
-        // support lands in phase 3 — keep the message explicit.
-        if (e == ".gltf" || e == ".glb" || e == ".fbx") {
+        // covers (glTF/FBX + static USD) plus OBJ groups (phase 2). Alembic
+        // hierarchy support lands in phase 3 — keep the message explicit.
+        if (e == ".gltf" || e == ".glb" || e == ".fbx" ||
+            e == ".usd" || e == ".usda" || e == ".usdc" || e == ".usdz") {
             loadArchiveGeo(path);
         } else if (e == ".obj") {
             loadObjArchiveGeo(path);
@@ -1586,17 +1592,20 @@ ReadGeo::loadGeoFromFile(const std::string& path)
             "Alembic support not built into this Natron binary. "
             "Use a .obj file, or rebuild Natron with Alembic.");
 #endif
-    } else if (e == ".gltf" || e == ".glb" || e == ".fbx") {
+    } else if (e == ".gltf" || e == ".glb" || e == ".fbx" ||
+               e == ".usd" || e == ".usda" || e == ".usdc" || e == ".usdz") {
         loadSceneGeo(loadPath);
     } else {
         setPersistentMessage(eMessageTypeError,
-            "Unsupported file extension. Use .glb/.gltf, .fbx, .abc (Alembic) or .obj (Wavefront).");
+            "Unsupported file extension. Use .glb/.gltf, .fbx, .usd/.usda/.usdc/.usdz, "
+            ".abc (Alembic) or .obj (Wavefront).");
     }
 
     // Non-scene formats carry no morph targets: drop any weight knobs left
     // over from a previous scene-format file (the runtime is not touched
     // here — loadSceneGeo manages it for the scene formats).
-    if (!(e == ".gltf" || e == ".glb" || e == ".fbx")) {
+    if (!(e == ".gltf" || e == ".glb" || e == ".fbx" ||
+          e == ".usd" || e == ".usda" || e == ".usdc" || e == ".usdz")) {
         std::vector<GeoMorphTargetRef> none;
         if (syncMorphWeightKnobs(none)) {
             recreateKnobs(true);
@@ -1628,7 +1637,8 @@ ReadGeo::loadGeoFromFile(const std::string& path)
     // knobs (obj/abc carry no file materials) — a swapped file must not
     // inherit the previous file's material/texture (scène formats reset in
     // loadSceneGeo). Same file (Reload / filter re-run) keeps user settings.
-    if (!multiEmit && fileChanged && e != ".gltf" && e != ".glb" && e != ".fbx") {
+    if (!multiEmit && fileChanged && e != ".gltf" && e != ".glb" && e != ".fbx" &&
+        e != ".usd" && e != ".usda" && e != ".usdc" && e != ".usdz") {
         resetMaterialKnobs();
     }
 
@@ -3332,7 +3342,8 @@ geoBuildSceneMeshCore(const GeoArchiveRuntime& rt,
     // empty scene and is invisible in the counts alone.
     if (std::getenv("NATRON_DEBUG_GEOIO")) {
         std::ostringstream dbg;
-        dbg << "[GEOIO] fmt=" << (rt.isFbx ? "FBX" : "glTF")
+        dbg << "[GEOIO] fmt="
+            << (rt.isFbx ? "FBX" : (rt.isUsd ? "USD" : "glTF"))
             << " frame=" << (key + 1) << " sel=" << chosenLabel
             << " bake=" << (bake ? 1 : 0)
             << " verts=" << mesh->numVertices
@@ -3411,7 +3422,11 @@ ReadGeo::loadSceneGeo(const std::string& path)
                    [](unsigned char c) { return (char)std::tolower(c); });
     const bool isFbx = (ext == ".fbx");
     const bool isGlb = (ext == ".glb");
-    const char* fmtName = isFbx ? "FBX" : (isGlb ? "GLB" : "glTF");
+    const bool isUsd = (ext == ".usd" || ext == ".usda" || ext == ".usdc" ||
+                        ext == ".usdz");
+    const char* fmtName = isFbx ? "FBX"
+                             : isUsd ? "USD"
+                             : (isGlb ? "GLB" : "glTF");
 
     // Reset the scene-format state: the runtime re-parses from scratch and
     // the built-mesh cache is invalidated with it (freezes/bakes/selections
@@ -3526,6 +3541,8 @@ ReadGeo::loadSceneGeo(const std::string& path)
        << (mesh ? mesh->numFaces : 0) << " faces";
     if (_imp->rt.isFbx) {
         ss << " | FBX";
+    } else if (_imp->rt.isUsd) {
+        ss << " | USD";
     } else {
         ss << " | glTF";
     }
@@ -4037,6 +4054,8 @@ ReadGeo::finishArchiveGeo(const std::string& path)
        << " mesh), " << _imp->visible.size() << " shown";
     if (_imp->rt.isFbx) {
         ss << " | FBX";
+    } else if (_imp->rt.isUsd) {
+        ss << " | USD";
     }
     {
         std::set<const GeoMorphSet*> seen;
@@ -5399,7 +5418,9 @@ ReadGeo::getMeshDataAtSeqFrame(double time) const
             mesh.reset();
         }
     } else if (_imp->seq.extension == ".gltf" || _imp->seq.extension == ".glb" ||
-               _imp->seq.extension == ".fbx") {
+               _imp->seq.extension == ".fbx" ||
+               _imp->seq.extension == ".usd" || _imp->seq.extension == ".usda" ||
+               _imp->seq.extension == ".usdc" || _imp->seq.extension == ".usdz") {
         mesh = buildSceneSeqFrame(frame, &err);
     } else {
         err = "format not handled: " + _imp->seq.extension;

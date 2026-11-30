@@ -326,6 +326,7 @@ GeoArchiveRuntime::clear()
         fbxScene = NULL;
     }
     isFbx = false;
+    isUsd = false;
     hasAnimation = false;
     animTimeBegin = 0.0;
     animTimeEnd = 0.0;
@@ -433,6 +434,9 @@ GeoArchiveRuntime::ensureFrameState(double fps, int key) const
                 st->deformed[m] = data.meshes[m].mesh;
             }
         }
+    } else if (isUsd) {
+        // Static phase 1: rest-pose locals + rest meshes every frame.
+        evaluateUsdArchiveFrame(data, srcTime, *st, &ovr);
     } else {
         evaluateGltfArchiveFrame(data, srcTime, *st, &ovr);
     }
@@ -578,8 +582,12 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
     } else if (ext == ".fbx") {
         isFbx = true;
         data = loadFbxArchiveImport(path, &fbxScene);
+    } else if (ext == ".usd" || ext == ".usda" || ext == ".usdc" || ext == ".usdz") {
+        isUsd = true;
+        data = loadUsdArchiveImport(path);
     } else {
-        err = "Unsupported file extension for the scene-format reader. Use .glb, .gltf or .fbx.";
+        err = "Unsupported file extension for the scene-format reader. "
+              "Use .glb, .gltf, .fbx, .usd, .usda, .usdc or .usdz.";
         return false;
     }
 
@@ -621,7 +629,8 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
         std::fprintf(stderr,
                      "[GEOIO] runtime load fmt=%s nodes=%d meshes=%d anims=%d "
                      "rootMatrix=%s\n",
-                     isFbx ? "FBX" : "glTF", (int)data.nodes.size(),
+                     isFbx ? "FBX" : (isUsd ? "USD" : "glTF"),
+                     (int)data.nodes.size(),
                      (int)data.meshes.size(), (int)data.anims.size(),
                      data.rootMatrix.size() == 16
                          ? "present"

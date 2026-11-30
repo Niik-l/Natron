@@ -3,6 +3,13 @@
 Carry-over document for the ReadGeo uber-node effort. Read this before touching
 `ReadGeo.*`, the consumers, or the batteries.
 
+> UPDATE 2026-11-30: ReadGeo also reads `.usd/.usda/.usdc/.usdz` (static
+> Phase 1) through the same `GeoArchiveRuntime` contract. The USD reader lives
+> in the NEW file `Engine/Dev/Scene3D/ReadGeoArchiveUsd.cpp`, gated by
+> `NATRON_HAVE_USD`; the "no new .cpp files" note below applied only to the
+> 2026-10 universal-node merge. See `Engine/Dev/TODO.md` (USD entry) and
+> `libs/tinyusdz/LOCAL_PATCHES.md`.
+
 ## Objective
 One format-agnostic geometry reader node (ReadGeo): "Output Single Mesh" knob
 (default ON) switches between classic single-mesh emission (MeshProvider) and

@@ -307,6 +307,25 @@ bool evaluateFbxArchiveFrame(void* scene,
  *  ReadGeoArchiveFbx.cpp (keeps ufbx.h out of this header). */
 void freeFbxArchiveScene(void* scene);
 
+/** USD (.usd / .usda / .usdc / .usdz) archive import via the vendored
+ *  tinyusdz reader. Implemented in ReadGeoArchiveUsd.cpp.
+ *
+ *  Phase 1 is READ-ONLY and STATIC: the prim hierarchy is walked once into
+ *  GeoArchiveResult (node entries + one mesh child per GeomMesh, bound
+ *  UsdPreviewSurface factors) and the Stage is released immediately — no
+ *  animation, skinning, morphs or retained USD scene. When Natron is built
+ *  without NATRON_HAVE_USD the implementation returns ok=false with an
+ *  explanatory error. */
+GeoArchiveResult loadUsdArchiveImport(const std::string& path);
+
+/** Evaluate one frame of the USD archive. Phase 1 is static: this replays
+ *  each node's rest local matrix and aliases the rest meshes (srcTime and the
+ *  morph override are ignored). Thread-safe (reads only `data`). */
+void evaluateUsdArchiveFrame(const GeoArchiveResult& data,
+                             double srcTime,
+                             GeoArchiveFrameEval& out,
+                             const GeoArchiveMorphOverride* morphOverride = NULL);
+
 // --- shared per-frame runtime (GeoArchiveRuntime, ReadGeoImport.cpp) -------
 //
 // Both ReadGeo and ReadGeoArchive embed one: the parsed archive, the live
@@ -325,6 +344,7 @@ struct GeoArchiveRuntime
     GeoArchiveResult data;
     void* fbxScene = NULL;    // live ufbx_scene when the file is .fbx (owned)
     bool isFbx = false;
+    bool isUsd = false;       // file is .usd/.usda/.usdc/.usdz (static phase 1)
     bool hasAnimation = false;
     double animTimeBegin = 0.0;
     double animTimeEnd = 0.0;
