@@ -132,6 +132,36 @@ lwOff.connectInput(1, rBg)
 setp(lwOff, "wrapAmount", 0.0)
 render(writer(lwOff, "lightwrap_off"), "lightwrap_off")
 
+# ---- 7. ChromaticAberration VR: sphere-correct seam + rotation
+rSine = reader("sine_seam.png")
+
+
+def ca_node(**knobs):
+    n = a.createNode("fr.inria.built-in.VRChromaticAberration")
+    n.connectInput(0, rSine)
+    defaults = {"centerX": 0.5, "centerY": 0.5, "aberration": 12.0,
+                "falloffStart": 0.0, "falloffEnd": 1.0,
+                "redMult": 1.0, "greenMult": 0.0, "blueMult": -1.0,
+                "shiftX": 0.0, "shiftY": 0.0, "rotation": 0.0,
+                "latitudeComp": True, "mix": 1.0}
+    defaults.update(knobs)
+    for k, v in defaults.items():
+        setp(n, k, v)
+    return n
+
+
+ca = ca_node()
+render(writer(ca, "ca_seam"), "ca_seam")
+
+caRot = ca_node(rotation=8.0)
+render(writer(caRot, "ca_seam_rot"), "ca_seam_rot")
+
+caId = ca_node(aberration=0.0)
+render(writer(caId, "ca_identity"), "ca_identity")
+
+# Reference: the same reader through a writer (identical colour pipeline).
+render(writer(rSine, "sine_ref"), "sine_ref")
+
 for name, w in renders:
     log("render", name)
     a.render(w, 1, 1)

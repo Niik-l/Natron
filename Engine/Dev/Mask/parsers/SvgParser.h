@@ -26,6 +26,7 @@
 #include <Python.h>
 // ***** END PYTHON BLOCK *****
 
+#include <cstddef>
 #include <map>
 #include <utility>
 #include <vector>
@@ -122,9 +123,21 @@ private:
                            const std::map<QString, QString>& styles, const QString& layerName,
                            bool isPolygon);
 
+    /// Applies fill/stroke/opacity styles. Returns false when the element
+    /// contributes no paint (fill="none" / fully transparent).
+    bool makeStyledShape(const VectorShape& shape, const std::map<QString, QString>& styles,
+                         VectorShape* out) const;
     void applyStylesAndAppend(const VectorShape& shape, const std::map<QString, QString>& styles);
 
     VectorDocument* _doc;
+
+    // <use> expansion is bounded in depth (cycle + kMaxUseDepth) AND in total
+    // work: a document can fan out exponentially within the depth limit, so
+    // cap the number of replayed <use> subtrees (the effective guard) and the
+    // total emitted shapes (a high safety net; the main document is not
+    // capped by the replay budget).
+    std::size_t _shapeBudget;
+    std::size_t _useReplayBudget;
 };
 
 /**

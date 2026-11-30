@@ -24,7 +24,7 @@ cmax() { oiiotool "$1" --crop "$2" --printstats 2>/dev/null | grep "Stats Max" |
 close() { awk -v a="$1" -v b="$2" -v t="$3" 'BEGIN{d=a-b; if(d<0)d=-d; exit !(d<=t)}'; }
 have() { [ -n "$1" ]; }
 
-for f in blur_seam blur_mid blur_seam_flat sharpen glow expoglow depthblur lightwrap lightwrap_off; do
+for f in blur_seam blur_mid blur_seam_flat sharpen glow expoglow depthblur lightwrap lightwrap_off ca_seam ca_seam_rot ca_identity sine_ref; do
   [ -s "$O/$f.exr" ] || bad "missing output $f.exr"
 done
 [ $fail = 1 ] && { echo "VRCHECK FAILED (renders missing)"; exit 1; }
@@ -93,6 +93,18 @@ else
   bad "stats empty for light-wrap edge check"
 fi
 close "$wd" "$wo2" 0.02 && ok "light wrap confined to the edge band (deep-inside $wd ~ $wo2)" || bad "light wrap leaked deep inside the fg ($wd vs $wo2)"
+
+# 9. ChromaticAberration VR: identity is a passthrough, and the seam columns
+#    stay continuous with and without Rotation.
+d=$(oiiotool "$O/ca_identity.exr" "$O/sine_ref.exr" --diff 2>/dev/null | grep -c PASS)
+[ "${d:-0}" -ge 1 ] && ok "CA identity is a passthrough" || bad "CA identity changed the image"
+
+for tag in ca_seam ca_seam_rot; do
+  l=$(cavg "$O/$tag.exr" "1x${H}+0+0")
+  r=$(cavg "$O/$tag.exr" "1x${H}+$((W-1))+0")
+  have "$l" && have "$r" || { bad "stats empty for $tag seam check"; continue; }
+  close "$l" "$r" 0.02 && ok "$tag seam columns continuous ($l ~ $r)" || bad "$tag seam torn: left $l vs right $r"
+done
 
 if [ $fail = 1 ]; then
   echo "VRCHECK FAILED"
