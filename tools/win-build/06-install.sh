@@ -100,7 +100,10 @@ install_ofx CImg "$NATRON_ROOT/openfx-misc/build/CImg.ofx"
 install_ofx IO   "$NATRON_ROOT/openfx-io/build/IO.ofx"
 install_ofx Arena "$NATRON_ROOT/openfx-arena/build/Arena.ofx"
 install_ofx NikKit "$NATRON_ROOT/nik-kit-natron/build/NikKit.ofx"
-for p in GridWrap UVGen SharpenZ TimeWarp ZDefocusZ; do install_ofx "$p" "$NATRON_ROOT/ofxlab-build/$p.ofx"; done
+for p in GridWrap UVGen SharpenZ TimeWarp ZDefocusZ; do
+  src="$NATRON_ROOT/ofxlab-build/$p.ofx"
+  if [ -f "$src" ]; then install_ofx "$p" "$src"; else log "SKIP optional ofxlab plugin $p (not built)"; fi
+done
 # Arena needs ImageMagick's config files (delegates, colors, policy) at runtime;
 # the DLLs come with the DLL sweep above; MSYS2 ImageMagick resolves <dll dir>/../etc.
 if [ -d "$MINGW/etc/ImageMagick-7" ]; then
