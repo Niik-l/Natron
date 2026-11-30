@@ -162,9 +162,14 @@ KnobGuiFile::open_file()
     std::vector<std::string> filters;
     KnobFilePtr knob = _knob.lock();
 
-    if ( knob->isVectorFile() ) {
-        // Vector importer (ReadMask): SVG only for now. The dialog's filter
-        // convention is BARE extensions (setDefaultFilter builds "*.%1").
+    const std::vector<std::string>& customFilters = knob->getFileExtensions();
+    if ( !customFilters.empty() ) {
+        // Node-supplied filters (e.g. ReadGeo geometry extensions). The
+        // dialog's filter convention is BARE extensions (setDefaultFilter
+        // builds "*.%1"); "*.*" is still offered for All Files.
+        filters = customFilters;
+    } else if ( knob->isVectorFile() ) {
+        // Vector importer (ReadMask): SVG only for now.
         filters.push_back( "svg" );
     } else if ( !knob->isInputImageFile() ) {
         filters.push_back("*");

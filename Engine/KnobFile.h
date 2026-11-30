@@ -93,6 +93,21 @@ public:
         return _isVectorFile;
     }
 
+    /// Optional file-dialog filters for this knob, as BARE extensions
+    /// ("obj", "usdz", ...). When non-empty, KnobGuiFile uses this list
+    /// instead of the generic input-image filter set. Geometry/scene readers
+    /// populate it in initializeKnobs() so the selector only offers formats
+    /// the node actually loads.
+    void setFileExtensions(const std::vector<std::string>& extensions)
+    {
+        _fileExtensions = extensions;
+    }
+
+    const std::vector<std::string>& getFileExtensions() const
+    {
+        return _fileExtensions;
+    }
+
     void open_file()
     {
         Q_EMIT openFile();
@@ -122,6 +137,7 @@ private:
     static const std::string _typeNameStr;
     int _isInputImage;
     int _isVectorFile = 0;
+    std::vector<std::string> _fileExtensions;
 };
 
 /******************************KnobOutputFile**************************************/

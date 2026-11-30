@@ -65,6 +65,29 @@
 
 NATRON_NAMESPACE_ENTER
 
+// Extensions ReadGeo can really load, used as the File knob's dialog filters.
+// Keep in sync with loadGeoFromFile() + GeoArchiveRuntime::loadFile() (and the
+// optional-format compile gates). Bare suffixes: the dialog builds "*.%1".
+static std::vector<std::string>
+readGeoInputFileExtensions()
+{
+    std::vector<std::string> exts;
+    exts.push_back("obj");
+    exts.push_back("fbx");
+    exts.push_back("glb");
+    exts.push_back("gltf");
+#ifdef NATRON_HAVE_USD
+    exts.push_back("usd");
+    exts.push_back("usda");
+    exts.push_back("usdc");
+    exts.push_back("usdz");
+#endif
+#ifdef NATRON_HAVE_ALEMBIC
+    exts.push_back("abc");
+#endif
+    return exts;
+}
+
 #ifdef NATRON_HAVE_ALEMBIC
 /**
  * @brief Recursively find all PolyMesh, SubD, and Points objects in the Alembic hierarchy.
@@ -871,6 +894,7 @@ ReadGeo::initializeKnobs()
         KnobFilePtr fp = AppManager::createKnob<KnobFile>(this, tr("File"));
         fp->setName("filename");
         fp->setAsInputImage(); // file dialog: the Sequence:/File: combo groups one-file-per-frame geo caches
+        fp->setFileExtensions(readGeoInputFileExtensions()); // only offer formats this node loads
         fp->setHintToolTip(tr("Path to a .glb/.gltf (glTF), .fbx, .usd/.usda/.usdc/.usdz (USD), .abc (Alembic) or .obj (Wavefront) geometry file.\n\n"
                               "In the file picker, Sequence: mode gathers a one-file-per-frame "
                               "series (e.g. liquid_00002.abc, liquid_00003.abc, ...) — the node "
