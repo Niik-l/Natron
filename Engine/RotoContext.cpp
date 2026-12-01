@@ -926,6 +926,13 @@ bool
 RotoContext::isRotoPaintTreeConcatenatableInternal(const std::list<RotoDrawableItemPtr>& items,
                                                    int* blendingMode)
 {
+    // The stock Merge plugin has at most 64 A inputs (kMaximumAInputs).
+    // Concatenating more than that silently drops the tail (black alpha after
+    // shape #65), so use the per-item merge path above the limit.
+    if (items.size() > 64) {
+        return false;
+    }
+
     bool operatorSet = false;
     int comp_i = -1;
 
@@ -950,6 +957,12 @@ RotoContext::isRotoPaintTreeConcatenatableInternal(const std::list<RotoDrawableI
         }
     }
     if (operatorSet) {
+        // Minus/From/Difference are not associative: concatenating them into
+        // one global merge loses the "first item is the base" rule and turns
+        // a hole into an empty frame. Force the per-item path for those.
+        if ( (comp_i == eMergeMinus) || (comp_i == eMergeFrom) || (comp_i == eMergeDifference) ) {
+            return false;
+        }
         *blendingMode = comp_i;
 
         return true;

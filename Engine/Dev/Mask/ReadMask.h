@@ -146,11 +146,20 @@ private:
     void importFile(double time);
     void removeImportedItems();
 
+    /// Records the identity (script names) of the imported tree in a hidden
+    /// knob so a reloaded project can still remove exactly what it imported.
+    void persistImportedIdentity();
+
+    /// Rebuilds importedItems/importedShapes from the persisted identity after
+    /// a project load (lazy: the roto tree may restore after the knobs).
+    void ensureImportedItemsAdopted();
+
     /// Bake Sequence core: parse the resolved per-frame files over [start,
     /// end] and key them into the imported curves (same occurrence-keying as
     /// the import; topology mismatches keep their previous keys). Logs per
     /// the Bake button semantics.
-    void bakeSequenceInternal(int start, int end, bool disableAutoRebuild);
+    bool bakeSequenceInternal(int start, int end, bool disableAutoRebuild,
+                              bool unlockAtEnd = true, bool quiet = false);
 
     std::unique_ptr<ReadMaskPrivate> _imp;
 };

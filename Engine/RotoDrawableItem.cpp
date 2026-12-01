@@ -68,6 +68,27 @@
 #define kTimeOffsetParamOffset "timeOffset"
 #define kFrameHoldParamFirstFrame "firstFrame"
 
+namespace {
+
+/// Maps a Roto item's compositing operator to the internal Merge operation.
+/// The Roto "Minus" is a hole cutter. The stock Merge plugin has no B-A
+/// operation, so use Out (A*(1-B)) with the inputs swapped (A = upstream,
+/// B = this shape): upstream * (1 - shape). The first item has no upstream,
+/// so it is the base layer (Copy) regardless of its operator.
+int
+mergeOperationForItem(int op, bool hasUpstream)
+{
+    if (!hasUpstream) {
+        return Natron::eMergeCopy;
+    }
+    if (op == Natron::eMergeMinus) {
+        return Natron::eMergeOut;
+    }
+    return op;
+}
+
+} // anonymous namespace
+
 #define kTransformParamTranslate "translate"
 #define kTransformParamRotate "rotate"
 #define kTransformParamScale "scale"
@@ -698,6 +719,23 @@ RotoDrawableItem::refreshNodesConnections()
     RotoDrawableItem* previous = findPreviousInHierarchy();
     NodePtr rotoPaintInput =  getContext()->getNode()->getInput(0);
     NodePtr upstreamNode = previous ? previous->getMergeNode() : rotoPaintInput;
+
+    // Keep the internal merge operation in sync with the item operator. This
+    // also applies the first-item base rule and the Minus -> Out mapping.
+    bool swapMergeInputs = false;
+    {
+        KnobChoicePtr compOp = getOperatorKnob();
+        KnobIPtr mergeOperatorKnob = _imp->mergeNode->getKnobByName(kMergeOFXParamOperation);
+        KnobChoice* mergeOp = dynamic_cast<KnobChoice*>( mergeOperatorKnob.get() );
+        if ( mergeOp && compOp ) {
+            swapMergeInputs = (compOp->getValue() == Natron::eMergeMinus) && (previous != 0);
+            const int op = mergeOperationForItem(compOp->getValue(), previous != 0);
+            if ( mergeOp->getValue() != op ) {
+                mergeOp->setValueFromID( Merge::getOperatorString((Natron::MergingFunctionEnum)op), 0 );
+            }
+        }
+    }
+
     RotoStrokeItem* isStroke = dynamic_cast<RotoStrokeItem*>(this);
     RotoStrokeType type;
 
@@ -737,15 +775,29 @@ RotoDrawableItem::refreshNodesConnections()
         /*
          * This case handles: Stroke, Blur, Sharpen, Smear, Clone
          */
-        if (_imp->mergeNode->getInput(1) != _imp->effectNode) {
-            _imp->mergeNode->disconnectInput(1);
-            _imp->mergeNode->connectInputBase(_imp->effectNode, 1); // A
-        }
+        if (swapMergeInputs) {
+            // Minus is Out with A/B swapped: A = upstream, B = this shape.
+            if (_imp->mergeNode->getInput(1) != upstreamNode) {
+                _imp->mergeNode->disconnectInput(1);
+                if (upstreamNode) {
+                    _imp->mergeNode->connectInputBase(upstreamNode, 1); // A
+                }
+            }
+            if (_imp->mergeNode->getInput(0) != _imp->effectNode) {
+                _imp->mergeNode->disconnectInput(0);
+                _imp->mergeNode->connectInputBase(_imp->effectNode, 0); // B
+            }
+        } else {
+            if (_imp->mergeNode->getInput(1) != _imp->effectNode) {
+                _imp->mergeNode->disconnectInput(1);
+                _imp->mergeNode->connectInputBase(_imp->effectNode, 1); // A
+            }
 
-        if (_imp->mergeNode->getInput(0) != upstreamNode) {
-            _imp->mergeNode->disconnectInput(0);
-            if (upstreamNode) {
-                _imp->mergeNode->connectInputBase(upstreamNode, 0); // B
+            if (_imp->mergeNode->getInput(0) != upstreamNode) {
+                _imp->mergeNode->disconnectInput(0);
+                if (upstreamNode) {
+                    _imp->mergeNode->connectInputBase(upstreamNode, 0); // B
+                }
             }
         }
 

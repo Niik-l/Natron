@@ -13,6 +13,7 @@ All fixtures are 1024x512 (2:1 equirectangular):
 
 Usage: python make_pano_ref.py <out dir>
 """
+import math
 import os
 import struct
 import sys
@@ -112,6 +113,14 @@ def main():
                 row += struct.pack(">H", int(0.9 * 65535.0 + 0.5))
         rows.append(bytes(row))
     write_png(os.path.join(out, "lw_bg.png"), W, H, 2, rows)
+
+    # Smooth horizontal gradient, periodic across the 0/360 seam: chromatic
+    # aberration must keep the two seam columns continuous.
+    def sine_rgba(x):
+        v = 0.5 + 0.45 * math.sin(2.0 * math.pi * x / W)
+        return (v, v, v, 1.0)
+    rows = [rgba_row(lambda x: sine_rgba(x)) for _ in range(H)]
+    write_png(os.path.join(out, "sine_seam.png"), W, H, 6, rows)
 
     print("PANO_FIXTURES_OK " + out)
 

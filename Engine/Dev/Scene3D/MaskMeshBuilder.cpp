@@ -23,6 +23,7 @@
 
 #include "MaskMeshBuilder.h"
 
+#include <algorithm>
 #include <cmath>
 #include <list>
 #include <vector>
@@ -290,8 +291,12 @@ emitFillTriangles(const std::vector<std::vector<ParametricPoint> >& tris,
         for (int k = 0; k < 3; ++k) {
             const double wx = (tri[k].x - cx) * s;
             const double wy = (tri[k].y - cy) * s;
+            const double uu = tri[k].x * invFormatW;
+            const double vv = tri[k].y * invFormatH;
+            // The bottom cap is the same fill seen from below: mirror U so a
+            // texture is not reversed on the underside.
             idx[k] = b.vert((float)wx, (float)wy, z,
-                            (float)(tri[k].x * invFormatW), (float)(tri[k].y * invFormatH));
+                            (float)(reverseWinding ? 1.0 - uu : uu), (float)vv);
         }
         if (reverseWinding) {
             b.tri(idx[2], idx[1], idx[0]);
@@ -656,6 +661,103 @@ cleanContour(std::vector<std::pair<double, double> >* contour)
     return contour->size() >= 3;
 }
 
+namespace {
+
+struct Family
+{
+    std::vector<std::pair<double, double> > outer;
+    std::vector<std::vector<std::pair<double, double> > > holes;
+    double x0, y0, x1, y1; // outer bounding box
+    double bboxArea;
+};
+
+/// Groups additive contours into families and attaches every subtractive
+/// contour to the smallest additive outer that contains it (its hole).
+/// Returns false when a subtractive contour has no containing outer: such a
+/// standalone minus cuts earlier paint in document order, which the family
+/// model cannot express.
+bool
+buildFamilies(const std::vector<Contour>& contoursIn, std::vector<Family>* families)
+{
+    families->clear();
+    bool allAttached = true;
+
+    // First pass: every additive contour anchors a family. This is done before
+    // the subtractive pass because the Roto render order can present a hole
+    // before its outer (the tree is painted bottom-up); attaching in one pass
+    // would then leave the hole orphaned and split it at the batch boundary.
+    for (std::size_t i = 0; i < contoursIn.size(); ++i) {
+        if (isSubtractiveOperator(contoursIn[i].op)) {
+            continue;
+        }
+        std::vector<std::pair<double, double> > c = contoursIn[i].points;
+        if (!cleanContour(&c)) {
+            continue;
+        }
+        Family fam;
+        fam.outer.swap(c);
+        contourBBox(fam.outer, &fam.x0, &fam.y0, &fam.x1, &fam.y1);
+        fam.bboxArea = (fam.x1 - fam.x0) * (fam.y1 - fam.y0);
+        families->push_back(fam);
+    }
+
+    // Second pass: attach each subtractive contour to the smallest containing
+    // outer (its hole), regardless of document order.
+    for (std::size_t i = 0; i < contoursIn.size(); ++i) {
+        if (!isSubtractiveOperator(contoursIn[i].op)) {
+            continue;
+        }
+        std::vector<std::pair<double, double> > c = contoursIn[i].points;
+        if (!cleanContour(&c)) {
+            continue;
+        }
+        int best = -1;
+        double bestArea = 0.0;
+        for (std::size_t f = 0; f < families->size(); ++f) {
+            const Family& fam = (*families)[f];
+            // A hole must sit inside the outer: its bbox inside (small
+            // tolerance) and a majority of probes inside. A hole that
+            // overhangs the edge is not a hole of this outer; leaving it
+            // unattached keeps the standalone-minus fallback.
+            double hx0, hy0, hx1, hy1;
+            contourBBox(c, &hx0, &hy0, &hx1, &hy1);
+            if (hx0 < fam.x0 - 0.02 || hx1 > fam.x1 + 0.02
+                || hy0 < fam.y0 - 0.02 || hy1 > fam.y1 + 0.02) {
+                continue;
+            }
+            const std::size_t n = c.size();
+            const std::size_t probes = std::min<std::size_t>(n, 16);
+            std::size_t insideCount = 0;
+            for (std::size_t p = 0; p < probes; ++p) {
+                const std::pair<double, double>& q = c[(p * n) / probes];
+                if (q.first < fam.x0 || q.first > fam.x1
+                    || q.second < fam.y0 || q.second > fam.y1) {
+                    continue;
+                }
+                if (pointInContour(q.first, q.second, fam.outer)) {
+                    ++insideCount;
+                }
+            }
+            const bool contained = (insideCount * 4 >= probes * 3);
+            if (!contained) {
+                continue;
+            }
+            if (best < 0 || fam.bboxArea < bestArea) {
+                best = (int)f;
+                bestArea = fam.bboxArea;
+            }
+        }
+        if (best >= 0) {
+            (*families)[best].holes.push_back(c);
+        } else {
+            allAttached = false;
+        }
+    }
+    return allAttached;
+}
+
+} // anonymous namespace
+
 MeshDataPtr
 buildMesh(const std::vector<Contour>& contoursIn,
           double s, double cx, double cy,
@@ -674,9 +776,9 @@ buildMesh(const std::vector<Contour>& contoursIn,
         // degrades (and can crash) on very large single polygons (a photo
         // trace produces thousands of blobs), so the contours are unioned in
         // batches of at most kUnionBatch contours and the batch meshes are
-        // concatenated. Overlapping shapes split across batches can stack;
-        // traced blobs rarely overlap, and families (parent + holes) are
-        // kept contiguous by the producers' document order.
+        // concatenated. When subtractive contours are present they are holes:
+        // batching must never split a hole from its outer, so families are
+        // packed whole (a family larger than kUnionBatch goes alone).
         static const std::size_t kUnionBatch = 128;
         std::vector<std::vector<std::pair<double, double> > > batch;
         std::vector<bool> batchSubtract;
@@ -693,18 +795,57 @@ buildMesh(const std::vector<Contour>& contoursIn,
             batchSubtract.clear();
         };
 
+        bool anySubtractive = false;
         for (std::size_t i = 0; i < contoursIn.size(); ++i) {
-            std::vector<std::pair<double, double> > c = contoursIn[i].points;
-            if (!cleanContour(&c)) {
-                continue;
-            }
-            batch.push_back(c);
-            batchSubtract.push_back(isSubtractiveOperator(contoursIn[i].op));
-            if (batch.size() >= kUnionBatch) {
-                flushBatch();
+            if (isSubtractiveOperator(contoursIn[i].op)) {
+                anySubtractive = true;
+                break;
             }
         }
-        flushBatch();
+
+        std::vector<Family> families;
+        const bool allAttached = anySubtractive ? buildFamilies(contoursIn, &families) : true;
+        if (!anySubtractive || !allAttached) {
+            // Fast path, and the fallback for standalone minus shapes (which
+            // cut earlier paint and cannot be expressed as a hole family).
+            // Document order is preserved, so a minus still sees the shapes
+            // painted before it in the same batch.
+            for (std::size_t i = 0; i < contoursIn.size(); ++i) {
+                std::vector<std::pair<double, double> > c = contoursIn[i].points;
+                if (!cleanContour(&c)) {
+                    continue;
+                }
+                batch.push_back(c);
+                batchSubtract.push_back(isSubtractiveOperator(contoursIn[i].op));
+                if (batch.size() >= kUnionBatch) {
+                    flushBatch();
+                }
+            }
+            flushBatch();
+        } else {
+            // Family batching: each family (outer + holes) is tessellated in
+            // one call, so a hole always cuts its own outer no matter where
+            // the 128-contour boundary falls.
+            for (std::size_t f = 0; f < families.size(); ++f) {
+                const Family& fam = families[f];
+                const std::size_t familySize = 1 + fam.holes.size();
+                if (!batch.empty() && batch.size() + familySize > kUnionBatch) {
+                    flushBatch();
+                }
+                batch.push_back(fam.outer);
+                batchSubtract.push_back(false);
+                for (std::size_t h = 0; h < fam.holes.size(); ++h) {
+                    batch.push_back(fam.holes[h]);
+                    batchSubtract.push_back(true);
+                }
+                // A family bigger than the batch goes alone (libtess still
+                // receives the whole family, never a split one).
+                if (batch.size() >= kUnionBatch) {
+                    flushBatch();
+                }
+            }
+            flushBatch();
+        }
     } else {
         // Extruded: each additive contour anchors a family; a subtractive
         // contour joins the smallest family whose outer contains it (its
@@ -714,60 +855,8 @@ buildMesh(const std::vector<Contour>& contoursIn,
         // order) and stacks inside the hole, and a subtractive contour with
         // no containing outer is skipped (a hole with no material around it
         // cannot be extruded).
-        struct Family
-        {
-            std::vector<std::pair<double, double> > outer;
-            std::vector<std::vector<std::pair<double, double> > > holes;
-            double x0, y0, x1, y1; // outer bounding box
-            double bboxArea;
-        };
         std::vector<Family> families;
-        for (std::size_t i = 0; i < contoursIn.size(); ++i) {
-            std::vector<std::pair<double, double> > c = contoursIn[i].points;
-            if (!cleanContour(&c)) {
-                continue;
-            }
-            if (!isSubtractiveOperator(contoursIn[i].op)) {
-                Family fam;
-                fam.outer.swap(c);
-                contourBBox(fam.outer, &fam.x0, &fam.y0, &fam.x1, &fam.y1);
-                fam.bboxArea = (fam.x1 - fam.x0) * (fam.y1 - fam.y0);
-                families.push_back(fam);
-                continue;
-            }
-            // Smallest containing outer wins (nesting: an outer inside an
-            // outer). A few probe points, so a hole grazing the outer's
-            // edge still attaches.
-            int best = -1;
-            double bestArea = 0.0;
-            for (std::size_t f = 0; f < families.size(); ++f) {
-                const Family& fam = families[f];
-                const std::size_t n = c.size();
-                const std::size_t probes = std::min<std::size_t>(n, 16);
-                bool contained = false;
-                for (std::size_t p = 0; p < probes; ++p) {
-                    const std::pair<double, double>& q = c[(p * n) / probes];
-                    if (q.first < fam.x0 || q.first > fam.x1
-                        || q.second < fam.y0 || q.second > fam.y1) {
-                        continue;
-                    }
-                    if (pointInContour(q.first, q.second, fam.outer)) {
-                        contained = true;
-                        break;
-                    }
-                }
-                if (!contained) {
-                    continue;
-                }
-                if (best < 0 || fam.bboxArea < bestArea) {
-                    best = (int)f;
-                    bestArea = fam.bboxArea;
-                }
-            }
-            if (best >= 0) {
-                families[best].holes.push_back(c);
-            }
-        }
+        buildFamilies(contoursIn, &families);
         for (std::size_t f = 0; f < families.size(); ++f) {
             emitExtrudedFamily(families[f].outer, families[f].holes,
                                s, cx, cy, depth, bevel, invFormatW, invFormatH, b);

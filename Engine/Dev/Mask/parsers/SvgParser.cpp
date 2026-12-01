@@ -25,6 +25,7 @@
 
 #include "SvgParser.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <map>
@@ -35,6 +36,8 @@
 #include <QStringList>
 #include <QRegularExpression>
 #include <QXmlStreamReader>
+
+#include "Global/Enums.h"
 
 NATRON_NAMESPACE_ENTER
 
@@ -136,12 +139,13 @@ std::map<QString, QString>
 parseStyleDict(const QXmlStreamAttributes& atts)
 {
     static const char* styleKeys[] = {
-        "fill", "stroke", "stroke-width", "opacity", "fill-opacity", "stroke-opacity"
+        "fill", "stroke", "stroke-width", "opacity", "fill-opacity", "stroke-opacity",
+        "fill-rule"
     };
     std::map<QString, QString> styles;
     for (int i = 0; i < atts.size(); ++i) {
         const QString name = atts[i].name().toString().toLower();
-        for (int k = 0; k < 6; ++k) {
+        for (int k = 0; k < 7; ++k) {
             if (name == QLatin1String(styleKeys[k])) {
                 styles[name] = atts[i].value().toString();
                 break;
@@ -467,6 +471,8 @@ void
 SvgParser::reset(VectorDocument* doc)
 {
     _doc = doc;
+    _shapeBudget = 10000;
+    _useReplayBudget = 64;
     if (_doc) {
         *_doc = VectorDocument();
         _doc->sourceFormat = "SVG";
@@ -637,6 +643,12 @@ SvgParser::resolveUse(const QString& targetId,
     if ( found == idRanges.end() ) {
         return;
     }
+    // Total replay budget: depth is capped, but breadth is not, so a document
+    // can still fan out exponentially within the depth limit.
+    if (_useReplayBudget == 0) {
+        return;
+    }
+    --_useReplayBudget;
 
     activeUses->insert(targetId);
     // Replay [start, end): events[start] is the target's own Start, events[end]
@@ -779,10 +791,11 @@ SvgParser::parseStream(QXmlStreamReader& xml, VectorDocument* doc, QString* erro
 }
 
 
-void
-SvgParser::applyStylesAndAppend(const VectorShape& shape, const std::map<QString, QString>& styles)
+bool
+SvgParser::makeStyledShape(const VectorShape& shape, const std::map<QString, QString>& styles,
+                           VectorShape* out) const
 {
-    VectorShape out = shape;
+    *out = shape;
 
     Color fillColor;
     bool hasFill = false;
@@ -815,25 +828,39 @@ SvgParser::applyStylesAndAppend(const VectorShape& shape, const std::map<QString
 
     if (hasFill) {
         fillColor.a *= (opacity * fillOpacity);
-        out.hasFillColor = true;
-        out.fillColor = fillColor;
+        out->hasFillColor = true;
+        out->fillColor = fillColor;
     }
     if (hasStroke) {
         strokeColor.a *= (opacity * strokeOpacity);
-        out.hasStrokeColor = true;
-        out.strokeColor = strokeColor;
+        out->hasStrokeColor = true;
+        out->strokeColor = strokeColor;
     }
     // fill="none" / fully transparent fills contribute nothing to a mask:
     // roto shapes are fills, so such shapes must not be imported at all
     // (stroke-only outlines are not rasterized paint in this node). Unknown
     // fill keywords (e.g. currentColor) keep the legacy import behavior.
     if (hasFill && fillColor.a <= 0.0) {
+        return false;
+    }
+    out->opacity = opacity;
+    oIt = styles.find(QLatin1String("stroke-width"));
+    out->strokeWidth = parseLengthOr(oIt != styles.end() ? oIt->second : QString(QLatin1String("1.0")), 1.0);
+
+    return true;
+}
+
+void
+SvgParser::applyStylesAndAppend(const VectorShape& shape, const std::map<QString, QString>& styles)
+{
+    VectorShape out;
+    if (!makeStyledShape(shape, styles, &out)) {
         return;
     }
-    out.opacity = opacity;
-    oIt = styles.find(QLatin1String("stroke-width"));
-    out.strokeWidth = parseLengthOr(oIt != styles.end() ? oIt->second : QString(QLatin1String("1.0")), 1.0);
-
+    if (_shapeBudget == 0) {
+        return;
+    }
+    --_shapeBudget;
     if (_doc) {
         _doc->shapes.push_back(out);
     }
@@ -862,6 +889,42 @@ transformSegments(const std::vector<SegmentPtr>& segments, const Matrix2D& matri
     return transformed;
 }
 
+bool
+pointInPolygon(double x, double y, const std::vector<std::pair<double, double> >& poly)
+{
+    const std::size_t n = poly.size();
+    if (n < 3) {
+        return false;
+    }
+    bool inside = false;
+    for (std::size_t i = 0, j = n - 1; i < n; j = i++) {
+        const double xi = poly[i].first;
+        const double yi = poly[i].second;
+        const double xj = poly[j].first;
+        const double yj = poly[j].second;
+        if ( ((yi > y) != (yj > y))
+             && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) ) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+double
+signedPolygonArea(const std::vector<std::pair<double, double> >& poly)
+{
+    const std::size_t n = poly.size();
+    if (n < 3) {
+        return 0.0;
+    }
+    double a = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t j = (i + 1) % n;
+        a += poly[i].first * poly[j].second - poly[j].first * poly[i].second;
+    }
+    return 0.5 * a;
+}
+
 } // anonymous namespace
 
 void
@@ -870,6 +933,15 @@ SvgParser::buildPathShapes(const QString& d, const QString& id, const Matrix2D& 
 {
     const std::vector<std::pair<std::vector<SegmentPtr>, bool> > subpaths = parseSvgPathData(d);
     const std::string baseName = sanitizeName(id.toStdString(), "Path");
+
+    struct EmittedShape
+    {
+        VectorShape shape;
+        std::vector<std::pair<double, double> > polygon; // flattened, for nesting tests
+        int depth;
+    };
+    std::vector<EmittedShape> emitted;
+    emitted.reserve(subpaths.size());
 
     for (size_t i = 0; i < subpaths.size(); ++i) {
         const std::vector<SegmentPtr>& segments = subpaths[i].first;
@@ -885,7 +957,111 @@ SvgParser::buildPathShapes(const QString& d, const QString& id, const Matrix2D& 
         shape.vertices = segmentsToVertices(transformedSegs, closed);
         shape.closed = closed;
         shape.layerName = layerName.toStdString();
-        applyStylesAndAppend(shape, styles);
+
+        EmittedShape e;
+        if (!makeStyledShape(shape, styles, &e.shape)) {
+            continue;
+        }
+        flattenShape(e.shape, &e.polygon, 16);
+        if (e.polygon.size() < 3) {
+            e.polygon.clear();
+        }
+        e.depth = 0;
+        emitted.push_back(e);
+    }
+
+    // A single <path> with several subpaths is a compound path: the fill rule
+    // decides which subpaths are holes. Holes become subtractive shapes
+    // (eMergeMinus) painted after their outer; nested islands are additive
+    // again, so the depth order is outer -> hole -> island.
+    if (emitted.size() > 1) {
+        QString fillRule(QLatin1String("nonzero"));
+        std::map<QString, QString>::const_iterator fr = styles.find(QLatin1String("fill-rule"));
+        if (fr != styles.end()) {
+            fillRule = fr->second.trimmed().toLower();
+        }
+        const bool evenOdd = (fillRule == QLatin1String("evenodd"));
+
+        std::vector<double> areas(emitted.size(), 0.0);
+        for (std::size_t i = 0; i < emitted.size(); ++i) {
+            if (!emitted[i].polygon.empty()) {
+                areas[i] = signedPolygonArea(emitted[i].polygon);
+            }
+        }
+
+        // Nesting depth = number of other subpaths containing this one.
+        for (std::size_t i = 0; i < emitted.size(); ++i) {
+            if (emitted[i].polygon.empty()) {
+                continue;
+            }
+            const double px = emitted[i].polygon[0].first;
+            const double py = emitted[i].polygon[0].second;
+            for (std::size_t j = 0; j < emitted.size(); ++j) {
+                if (i == j || emitted[j].polygon.empty()) {
+                    continue;
+                }
+                if (pointInPolygon(px, py, emitted[j].polygon)) {
+                    ++emitted[i].depth;
+                }
+            }
+        }
+
+        for (std::size_t i = 0; i < emitted.size(); ++i) {
+            if (emitted[i].polygon.empty()) {
+                continue;
+            }
+            bool hole = false;
+            if (evenOdd) {
+                hole = (emitted[i].depth % 2) == 1;
+            } else {
+                // Nonzero winding: the fill just outside vs just inside the
+                // contour decides whether it adds or removes paint.
+                double wOut = 0.0;
+                const double px = emitted[i].polygon[0].first;
+                const double py = emitted[i].polygon[0].second;
+                for (std::size_t j = 0; j < emitted.size(); ++j) {
+                    if (i == j || emitted[j].polygon.empty()) {
+                        continue;
+                    }
+                    if (emitted[j].depth >= emitted[i].depth) {
+                        continue;
+                    }
+                    if (pointInPolygon(px, py, emitted[j].polygon)) {
+                        wOut += (areas[j] > 0.0) ? 1.0 : ((areas[j] < 0.0) ? -1.0 : 0.0);
+                    }
+                }
+                const double selfSign = (areas[i] > 0.0) ? 1.0 : ((areas[i] < 0.0) ? -1.0 : 0.0);
+                const double wIn = wOut + selfSign;
+                const bool outFilled = (wOut != 0.0);
+                const bool inFilled = (wIn != 0.0);
+                if (!outFilled && inFilled) {
+                    hole = false;
+                } else if (outFilled && !inFilled) {
+                    hole = true;
+                } else {
+                    // Both sides share the same fill: the contour is redundant.
+                    continue;
+                }
+            }
+            if (hole) {
+                emitted[i].shape.compositingOperator = (int)eMergeMinus;
+            }
+        }
+
+        std::stable_sort(emitted.begin(), emitted.end(),
+                         [](const EmittedShape& a, const EmittedShape& b) {
+                             return a.depth < b.depth;
+                         });
+    }
+
+    for (std::size_t i = 0; i < emitted.size(); ++i) {
+        if (_shapeBudget == 0) {
+            break;
+        }
+        --_shapeBudget;
+        if (_doc) {
+            _doc->shapes.push_back(emitted[i].shape);
+        }
     }
 }
 

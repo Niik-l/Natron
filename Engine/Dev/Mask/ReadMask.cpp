@@ -30,6 +30,8 @@
 #include <fstream>
 #include <list>
 #include <map>
+#include <sstream>
+#include <vector>
 
 #include <QDateTime>
 #include <QFile>
@@ -66,6 +68,7 @@ struct ReadMaskPrivate
     KnobBoolWPtr invertY;
     KnobBoolWPtr groupByLayer;
     KnobBoolWPtr autoRebuild;
+    KnobIntWPtr maxShapes;
 
     bool knobsCreated = false;
 
@@ -75,6 +78,10 @@ struct ReadMaskPrivate
     /// Sanitized document shape name (occurrence-disambiguated) -> imported curve.
     /// Used by Bake Sequence to key the per-frame files into the existing shapes.
     std::map<std::string, std::weak_ptr<Bezier> > importedShapes;
+
+    /// Hidden, serialized identity of the imported tree (script names), so a
+    /// project reload can remove/adopt the import instead of duplicating it.
+    KnobStringWPtr importedIdentity;
 
     /// The file the current import came from (sequence-resolved): timeline scrubs
     /// only rebuild when a different frame resolves to a different path.
@@ -323,6 +330,20 @@ ReadMask::initializeData()
         _imp->file = k;
     }
     {
+        // Serialized identity of the imported tree. Hidden from the UI but
+        // saved with the project: without it a reload loses which roto items
+        // the importer owns, so the next rebuild appended a duplicate tree.
+        KnobStringPtr k = AppManager::createKnob<KnobString>(this, tr("Imported Items (internal)"));
+        k->setName("importedItemIdentity");
+        k->setSecret(true);
+        k->setAnimationEnabled(false);
+        k->setEvaluateOnChange(false);
+        k->setHintToolTip(tr("Internal: identities of the shapes/layers created by the "
+                             "last import. Used to rebuild the tree after a project reload."));
+        page->addKnob(k);
+        _imp->importedIdentity = k;
+    }
+    {
         KnobButtonPtr k = AppManager::createKnob<KnobButton>(this, tr("Re-import"));
         k->setName("reimport");
         k->setHintToolTip(tr("Re-read the file and rebuild the shapes now, regardless of "
@@ -410,13 +431,27 @@ ReadMask::initializeData()
         k->setDefaultValue(true);
         k->setAnimationEnabled(false);
         k->setHintToolTip(tr("Re-import whenever the file or a placement knob changes, and "
-                             "on a timeline scrub that resolves to a different frame of a "
-                             "file sequence. Importing regenerates the shapes by design - "
-                             "user edits to imported shapes are wiped by the next import. "
-                             "Turn off to edit freely; the Re-import button still rebuilds "
-                             "on demand. Bake Sequence turns this off automatically."));
+                             "on every timeline frame change (including playback) that "
+                             "resolves to a different frame of a file sequence. Importing "
+                             "regenerates the shapes by design - user edits to imported "
+                             "shapes are wiped by the next import. Turn off to edit freely; "
+                             "the Re-import button still rebuilds on demand. Bake Sequence "
+                             "turns this off automatically."));
         page->addKnob(k);
         _imp->autoRebuild = k;
+    }
+    {
+        KnobIntPtr k = AppManager::createKnob<KnobInt>(this, tr("Max Shapes"));
+        k->setName("maxShapes");
+        k->setDefaultValue(256);
+        k->setMinimum(1);
+        k->setMaximum(100000);
+        k->setHintToolTip(tr("Refuse the import (keeping the previous tree) when the parsed "
+                             "SVG has more shapes than this. The import rebuilds the Roto "
+                             "tree on the main thread, so very large documents stall the UI; "
+                             "raise this only when you accept the wait."));
+        page->addKnob(k);
+        _imp->maxShapes = k;
     }
 
     // Knob change notifications (knobChanged is sealed by RotoPaint, so connect to the
@@ -542,6 +577,9 @@ void
 ReadMask::onControlKnobChanged(ViewSpec /*view*/, int /*dimension*/, int /*reason*/)
 {
     // Placement/option edits change the transform the keyed frames used.
+    if (getApp()->getProject()->isLoadingProject()) {
+        return;
+    }
     const KnobBoolPtr autoRebuild = _imp->autoRebuild.lock();
     const KnobFilePtr file = _imp->file.lock();
     if (!autoRebuild || !file) {
@@ -573,6 +611,87 @@ ReadMask::onRefreshClicked()
 }
 
 void
+ReadMask::persistImportedIdentity()
+{
+    KnobStringPtr knob = _imp->importedIdentity.lock();
+    if (!knob) {
+        return;
+    }
+    std::ostringstream ss;
+    for (std::list<std::weak_ptr<RotoItem> >::const_iterator it = _imp->importedItems.begin();
+         it != _imp->importedItems.end(); ++it) {
+        RotoItemPtr item = it->lock();
+        if (!item) {
+            continue;
+        }
+        const bool isLayer = (bool)std::dynamic_pointer_cast<RotoLayer>(item);
+        ss << (isLayer ? "L" : "C") << '\t' << item->getScriptName() << '\n';
+    }
+    for (std::map<std::string, std::weak_ptr<Bezier> >::const_iterator it = _imp->importedShapes.begin();
+         it != _imp->importedShapes.end(); ++it) {
+        BezierPtr curve = it->second.lock();
+        if (!curve) {
+            continue;
+        }
+        ss << "S\t" << it->first << '\t' << curve->getScriptName() << '\n';
+    }
+    knob->setValue(ss.str());
+}
+
+void
+ReadMask::ensureImportedItemsAdopted()
+{
+    if (!_imp->importedItems.empty()) {
+        return;
+    }
+    KnobStringPtr knob = _imp->importedIdentity.lock();
+    if (!knob) {
+        return;
+    }
+    const std::string raw = knob->getValue();
+    if (raw.empty()) {
+        return;
+    }
+    const RotoContextPtr ctx = getNode()->getRotoContext();
+    if (!ctx) {
+        return;
+    }
+    std::istringstream in(raw);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        std::vector<std::string> parts;
+        std::size_t start = 0;
+        while (start <= line.size()) {
+            const std::size_t tab = line.find('\t', start);
+            if (tab == std::string::npos) {
+                parts.push_back(line.substr(start));
+                break;
+            }
+            parts.push_back(line.substr(start, tab - start));
+            start = tab + 1;
+        }
+        if (parts.size() < 2) {
+            continue;
+        }
+        if (parts[0] == "L" || parts[0] == "C") {
+            RotoItemPtr item = ctx->getItemByName(parts[1]);
+            if (item) {
+                _imp->importedItems.push_back(item);
+            }
+        } else if (parts[0] == "S" && parts.size() >= 3) {
+            RotoItemPtr item = ctx->getItemByName(parts[2]);
+            BezierPtr curve = std::dynamic_pointer_cast<Bezier>(item);
+            if (curve) {
+                _imp->importedShapes[parts[1]] = curve;
+            }
+        }
+    }
+}
+
+void
 ReadMask::removeImportedItems()
 {
     const RotoContextPtr ctx = getNode()->getRotoContext();
@@ -581,6 +700,10 @@ ReadMask::removeImportedItems()
         _imp->importedShapes.clear();
         return;
     }
+    // A reloaded project has the roto tree but not the in-memory import
+    // bookkeeping: rebuild it from the serialized identity first, or the
+    // removal below is a no-op and the rebuild appends a duplicate tree.
+    ensureImportedItemsAdopted();
     // Remove in reverse insertion order: shapes first, layers last.
     for (std::list<std::weak_ptr<RotoItem> >::reverse_iterator it = _imp->importedItems.rbegin();
          it != _imp->importedItems.rend(); ++it) {
@@ -595,17 +718,18 @@ ReadMask::removeImportedItems()
 }
 
 void
-ReadMask::onTimeChanged(SequenceTime frame, int reason)
+ReadMask::onTimeChanged(SequenceTime frame, int /*reason*/)
 {
-    // Lazy per-frame handling: a scrub re-imports ONLY when the scrubbed
-    // frame resolves to a different file of the sequence (one SVG parse +
-    // bezier rebuild). No whole-sequence baking here - the manual Bake
-    // Sequence button is the explicit whole-range path.
+    // Lazy per-frame handling: a frame change (including playback) re-imports
+    // ONLY when the frame resolves to a different file of the sequence (one
+    // SVG parse + bezier rebuild). No whole-sequence baking here - the manual
+    // Bake Sequence button is the explicit whole-range path.
     //
-    // Playback is skipped: like before the gate, a sequence is not re-parsed
-    // per played frame (the knob time-change path used to be suppressed during
-    // playback). Stop playback and scrub to re-import.
-    if (reason == (int)eTimelineChangeReasonPlaybackSeek) {
+    // Playback is NOT skipped: the sequence must animate without baking. The
+    // resolved-path check below keeps gaps/static files from re-importing, and
+    // the persisted imported-tree identity makes each rebuild replace (not
+    // duplicate) the previous frame's shapes.
+    if (getApp()->getProject()->isLoadingProject()) {
         return;
     }
     const KnobBoolPtr autoRebuild = _imp->autoRebuild.lock();
@@ -627,6 +751,9 @@ ReadMask::onTimeChanged(SequenceTime frame, int reason)
         // Same file as the current import: no rebuild, no edit wipe, no churn.
         return;
     }
+    // Full rebuild per changed frame. An in-place bake-core update was tried
+    // and crashed on playback (endChanges/evaluateChange per frame is
+    // re-entrant on the timeline slot).
     importFile((double)frame);
 }
 
@@ -658,6 +785,8 @@ ReadMask::onBakeClicked()
     }
 
     // The bake keys into the shapes of the current import; make sure there is one.
+    // A reloaded project rebuilds importedShapes from the persisted identity.
+    ensureImportedItemsAdopted();
     if (_imp->importedShapes.empty()) {
         importFile(getNode()->getRotoContext()->getTimelineCurrentTime());
         if (_imp->importedShapes.empty()) {
@@ -678,17 +807,18 @@ ReadMask::onBakeClicked()
     bakeSequenceInternal(start, end, true);
 }
 
-void
-ReadMask::bakeSequenceInternal(int start, int end, bool disableAutoRebuild)
+bool
+ReadMask::bakeSequenceInternal(int start, int end, bool disableAutoRebuild,
+                               bool unlockAtEnd, bool quiet)
 {
     RotoContextPtr ctx = getNode()->getRotoContext();
     const KnobFilePtr fileKnob = _imp->file.lock();
     if (!ctx || !fileKnob || end < start) {
-        return;
+        return false;
     }
     const QString pattern = QString::fromUtf8(fileKnob->getValue().c_str());
     if (pattern.isEmpty()) {
-        return;
+        return false;
     }
     const int frameCount = end - start + 1;
     if (frameCount > 1000) {
@@ -708,8 +838,6 @@ ReadMask::bakeSequenceInternal(int start, int end, bool disableAutoRebuild)
     const double formatH = fmt.y2 - fmt.y1;
 
     beginChanges();
-
-    // Map of imported curves by occurrence key, refreshed per frame.
     std::list<std::string> missingShapes;
     int bakedFrames = 0;
     QString parsedPath;
@@ -720,10 +848,12 @@ ReadMask::bakeSequenceInternal(int start, int end, bool disableAutoRebuild)
         bool isSequence = false;
         const QString resolved = resolveSequencePattern(pattern, t, &isSequence);
         if (!isSequence) {
-            appPTR->writeToErrorLog_mt_safe(QString::fromUtf8("ReadMask"), QDateTime::currentDateTime(),
-                                            QString::fromUtf8("Bake Sequence: the file knob does not resolve "
-                                                              "to a sequence (no '#' or printf token) - a static "
-                                                              "import has nothing to bake."));
+            if (!quiet) {
+                appPTR->writeToErrorLog_mt_safe(QString::fromUtf8("ReadMask"), QDateTime::currentDateTime(),
+                                                QString::fromUtf8("Bake Sequence: the file knob does not resolve "
+                                                                  "to a sequence (no '#' or printf token) - a static "
+                                                                  "import has nothing to bake."));
+            }
             break;
         }
         if (resolved == parsedPath) {
@@ -735,7 +865,7 @@ ReadMask::bakeSequenceInternal(int start, int end, bool disableAutoRebuild)
 
         QFile f(resolved);
         if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            if (!parseFailedLogged) {
+            if (!parseFailedLogged && !quiet) {
                 appPTR->writeToErrorLog_mt_safe(QString::fromUtf8("ReadMask"), QDateTime::currentDateTime(),
                                                 QString::fromUtf8("Bake Sequence: cannot open %1 (%2) - frames "
                                                                   "without a file keep the previous keys.")
@@ -751,7 +881,7 @@ ReadMask::bakeSequenceInternal(int start, int end, bool disableAutoRebuild)
         QString errorString;
         VectorMask::SvgParser parser;
         if (!parser.parseContent(content, &doc, &errorString)) {
-            if (!parseFailedLogged) {
+            if (!parseFailedLogged && !quiet) {
                 appPTR->writeToErrorLog_mt_safe(QString::fromUtf8("ReadMask"), QDateTime::currentDateTime(),
                                                 QString::fromUtf8("Bake Sequence: failed to parse %1 - frames "
                                                                   "without a parseable file keep the previous keys.")
@@ -824,8 +954,11 @@ ReadMask::bakeSequenceInternal(int start, int end, bool disableAutoRebuild)
             autoRebuild->setValue(false);
         }
     }
-    // Baked shapes are project-native: editing is back on.
-    _imp->setImportedShapesLocked(false);
+    // Baked shapes are project-native: editing is back on (the per-frame
+    // playback update keeps the sequence lock).
+    if (unlockAtEnd) {
+        _imp->setImportedShapesLocked(false);
+    }
 
     if (!missingShapes.empty()) {
         QString names;
@@ -836,12 +969,17 @@ ReadMask::bakeSequenceInternal(int start, int end, bool disableAutoRebuild)
             }
             names += QString::fromStdString(*it);
         }
-        appPTR->writeToErrorLog_mt_safe(QString::fromUtf8("ReadMask"), QDateTime::currentDateTime(),
-                                        QString::fromUtf8("Bake Sequence: no imported shape for %1 - those "
-                                                          "shapes were not baked.").arg(names));
+        if (!quiet) {
+            appPTR->writeToErrorLog_mt_safe(QString::fromUtf8("ReadMask"), QDateTime::currentDateTime(),
+                                            QString::fromUtf8("Bake Sequence: no imported shape for %1 - those "
+                                                              "shapes were not baked.").arg(names));
+        }
     }
-    appPTR->writeToErrorLog_mt_safe(QString::fromUtf8("ReadMask"), QDateTime::currentDateTime(),
-                                    QString::fromUtf8("Bake Sequence: keyed %1 frames.").arg(bakedFrames));
+    if (!quiet) {
+        appPTR->writeToErrorLog_mt_safe(QString::fromUtf8("ReadMask"), QDateTime::currentDateTime(),
+                                        QString::fromUtf8("Bake Sequence: keyed %1 frames.").arg(bakedFrames));
+    }
+    return missingShapes.empty();
 }
 
 void
@@ -888,6 +1026,22 @@ ReadMask::importFile(double time)
     }
 
     // The parse succeeded: only now discard the previous import.
+    // Import valve: a huge SVG rebuilds thousands of Roto items on the main
+    // thread and stalls the UI. Keep the previous import and ask the user to
+    // raise Max Shapes.
+    {
+        const KnobIntPtr maxShapesKnob = _imp->maxShapes.lock();
+        const int maxShapes = maxShapesKnob ? maxShapesKnob->getValue() : 256;
+        if ((int)doc.shapes.size() > maxShapes) {
+            appPTR->writeToErrorLog_mt_safe(QString::fromUtf8("ReadMask"),
+                                            QDateTime::currentDateTime(),
+                                            QString::fromUtf8("ReadMask: %1 shapes exceeds Max "
+                                                              "Shapes (%2); keeping the previous "
+                                                              "import. Raise Max Shapes to import "
+                                                              "this file.").arg(doc.shapes.size()).arg(maxShapes));
+            return;
+        }
+    }
     removeImportedItems();
 
     // Only a SEQUENCE stays locked until baked (each scrub regenerates the
@@ -942,6 +1096,12 @@ ReadMask::importFile(double time)
         _imp->importedItems.push_back(mainLayer);
     }
 
+    // Bulk import: suppress the per-item tree refresh and Python attribute
+    // declaration; one refresh runs after the loop. This is the main UI-stall
+    // fix for large documents.
+    ctx->setRotoPaintTreeRefreshSuppressed(true);
+    ctx->setRotoPythonFieldSuppression(true);
+
     beginChanges();
 
     // Occurrence-disambiguated map key per shape: the bake path keys per-frame
@@ -985,6 +1145,12 @@ ReadMask::importFile(double time)
             ctx->generateUniqueName(VectorMask::sanitizeName(shape.name.empty() ? std::string("Shape") : shape.name, "Shape"));
         BezierPtr curve(new Bezier(ctx, shapeName, RotoLayerPtr(), !shape.closed));
         curve->createNodes();
+        // Compound-path holes arrive as subtractive shapes: carry the operator
+        // into the roto tree. The Roto merge maps Minus to Out (B-A) with the
+        // first item as the base, so the hole cuts instead of emptying.
+        if (shape.compositingOperator >= 0) {
+            curve->setCompositingOperator(shape.compositingOperator);
+        }
         ctx->addItem(dest, 0, curve, RotoItem::eSelectionReasonOther);
         _imp->importedItems.push_back(curve);
         _imp->importedShapes[mapKey] = curve;
@@ -1024,13 +1190,23 @@ ReadMask::importFile(double time)
 
     endChanges(true);
 
+    ctx->setRotoPaintTreeRefreshSuppressed(false);
+    ctx->setRotoPythonFieldSuppression(false);
+
     // Sequence imports are regenerated wholesale by the next frame's import:
     // lock them against editing (RotoPanel lock icon + no CP editing in the
     // overlay) until Bake Sequence makes them project-native. Static files
     // stay editable - nothing re-imports under the user.
     _imp->setImportedShapesLocked(_imp->bakeOnImport);
 
+    // Rebuild the internal merge graph now that the items are linked: the
+    // first item is the base and Minus items become Out (B-A) holes. Without
+    // this the raw per-item Minus (A-B) is used and a hole empties the frame.
+    ctx->refreshRotoPaintTree();
+
     ctx->evaluateChange();
+
+    persistImportedIdentity();
 }
 
 NATRON_NAMESPACE_EXIT

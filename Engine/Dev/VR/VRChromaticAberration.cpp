@@ -169,8 +169,9 @@ VRChromaticAberration::initializeKnobs()
         k->setHintToolTip(tr("Radial RGB displacement in pixels at the equator (at the "
                              "current proxy scale). Each channel moves outward by "
                              "Aberration x its channel multiplier; negative multipliers "
-                             "move a channel inward. The displacement wraps across the "
-                             "0/360 seam."));
+                             "move a channel inward. The split follows the sphere's great "
+                             "circle from the Center, so it is seamless across the 0/360 "
+                             "wrap and fades out at the point opposite the Center."));
         page->addKnob(k); _imp->aberration = k;
     }
     {
@@ -195,9 +196,10 @@ VRChromaticAberration::initializeKnobs()
         KnobDoublePtr k = AppManager::createKnob<KnobDouble>(this, tr("Rotation"));
         k->setName("rotation"); k->setDefaultValue(0.0); k->setAnimationEnabled(true);
         k->setDisplayMinimum(-45.0); k->setDisplayMaximum(45.0);
-        k->setHintToolTip(tr("Rotates each channel around the Center by this many degrees "
-                             "(scaled by the channel multiplier) — the stylized swirl "
-                             "split from the More Chromatic Aberration gizmo."));
+        k->setHintToolTip(tr("Rotates each channel's radial split direction around the "
+                             "Center by this many degrees (scaled by the channel "
+                             "multiplier) — the stylized swirl split from the More "
+                             "Chromatic Aberration gizmo."));
         page->addKnob(k); _imp->rotation = k;
     }
     {
@@ -435,6 +437,26 @@ VRChromaticAberration::render(const RenderActionArgs& args)
     const double rNormH = 0.5 * (double)H;
     std::vector<float> bufB((size_t)W * H * nComp);
 
+    // Spherical direction field: the radial split follows the great circle
+    // from the Center, so the direction is continuous across the 0/360 seam.
+    // The tangent t = (C x P) x P has |t| = sin(theta), so the offset fades
+    // smoothly to zero at the antipode (the seam for a centered aberration)
+    // instead of jumping direction there. Longitude trig is per column;
+    // latitude trig per row.
+    const double lonC = (cx / (double)W - 0.5) * 2.0 * kPi;
+    const double latC = (cy / (double)H - 0.5) * kPi;
+    const double cosLatC = std::cos(latC);
+    const double sinLatC = std::sin(latC);
+    const double Cx = cosLatC * std::cos(lonC);
+    const double Cy = cosLatC * std::sin(lonC);
+    const double Cz = sinLatC;
+    std::vector<double> colSinLon((size_t)W), colCosLon((size_t)W);
+    for (int x = 0; x < W; ++x) {
+        const double lon = (((double)x + 0.5) / (double)W - 0.5) * 2.0 * kPi;
+        colSinLon[x] = std::sin(lon);
+        colCosLon[x] = std::cos(lon);
+    }
+
     auto processRow = [&](int y) {
         const double latScale = latitudeComp ? latitudeOffsetMult(y, H, 8.0) : 1.0;
         const float* srcRow = &bufA[(size_t)y * W * nComp];
@@ -442,17 +464,33 @@ VRChromaticAberration::render(const RenderActionArgs& args)
         const double py = (double)y + 0.5;
         const double qy = py - cy;
         const double dy = qy;
+        const double lat = (((double)y + 0.5) / (double)H - 0.5) * kPi;
+        const double sinLat = std::sin(lat);
+        const double cosLat = std::cos(lat);
+        const double Pz = sinLat;
         for (int x = 0; x < W; ++x) {
             const double px = (double)x + 0.5;
             const double qx = px - cx;
             const double dx = qx;
             const double r = std::sqrt(dx * dx + dy * dy);
             const double w = falloffWeight(r / rNormH, fStart, fEnd);
-            double dirX = 0.0, dirY = 0.0;
-            if (r > 1e-9) {
-                dirX = dx / r;
-                dirY = dy / r;
-            }
+
+            // Unit point P on the sphere, then the great-circle tangent at P
+            // pointing away from the Center.
+            const double Px = cosLat * colCosLon[x];
+            const double Py = cosLat * colSinLon[x];
+            const double nx = Cy * Pz - Cz * Py;
+            const double ny = Cz * Px - Cx * Pz;
+            const double nz = Cx * Py - Cy * Px;
+            const double tx = ny * Pz - nz * Py;
+            const double ty = nz * Px - nx * Pz;
+            const double tz = nx * Py - ny * Px;
+            // Tangent components in the local east/north frame. Their
+            // magnitude already carries the sin(theta) antipode fade.
+            const double eastComp = -tx * colSinLon[x] + ty * colCosLon[x];
+            const double northComp = -sinLat * (tx * colCosLon[x] + ty * colSinLon[x])
+                                     + tz * cosLat;
+
             const float* srcPix = srcRow + (size_t)x * nComp;
             float* dstPix = dstRow + (size_t)x * nComp;
             float samp[4];
@@ -461,12 +499,18 @@ VRChromaticAberration::render(const RenderActionArgs& args)
                     dstPix[c] = srcPix[c]; // alpha (and any extra channel) untouched
                     continue;
                 }
-                const double offX = (dirX * radAmt * mult[c] * w + shiftXc[c]) * latScale;
-                const double offY = dirY * radAmt * mult[c] * w + shiftYc[c];
+                // The Rotation knob turns the per-channel split direction, not
+                // the sampling grid, so it cannot tear the seam either.
+                const double radX = eastComp * radAmt * mult[c] * w;
+                const double radY = -northComp * radAmt * mult[c] * w;
+                const double rotX = radX * cosR[c] - radY * sinR[c];
+                const double rotY = radX * sinR[c] + radY * cosR[c];
+                const double offX = (rotX + shiftXc[c]) * latScale;
+                const double offY = rotY + shiftYc[c];
                 // px/py are pixel centres at +0.5; the sampler's integer
                 // coordinates are pixel centres, hence the -0.5.
-                const double sx = cx + (qx * cosR[c] + qy * sinR[c]) + offX - 0.5;
-                const double sy = cy + (-qx * sinR[c] + qy * cosR[c]) + offY - 0.5;
+                const double sx = px + offX - 0.5;
+                const double sy = py + offY - 0.5;
                 VRFilterCore::wrapBilinearSample(&bufA[0], W, H, nComp, sx, sy, samp);
                 dstPix[c] = samp[c];
             }
