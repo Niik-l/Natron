@@ -1863,9 +1863,32 @@ SequenceFileDialog::setDefaultFilter()
         return;
     }
 
-    QString filter = QString::fromUtf8("*.*");
-    if (_filters.size() == 1) { // only set if we got a single filter (ntp/nl/nps etc)
+    // Default filter: only the file types the knob accepts. With several
+    // extensions (ReadGeo: obj/fbx/glb/gltf/usd*/abc) the old "*.*" default
+    // listed every file in the folder; instead join the accepted globs so the
+    // list starts filtered to supported types. "*.*" stays available in the
+    // filter menu for the rare "show everything" case.
+    QString filter;
+    if (_filters.size() == 1) {
         filter = QString::fromUtf8("*.%1").arg( _filters.at(0) );
+    } else if (_filters.size() > 1) {
+        QStringList globs;
+        for (int i = 0; i < _filters.size(); ++i) {
+            const QString& ext = _filters.at(i);
+            if (ext == QString::fromUtf8("*")) {
+                globs.clear();
+                break; // explicit "all files" -> do not filter
+            }
+            globs << (ext.contains(QString::fromUtf8("*"))
+                          ? ext
+                          : QString::fromUtf8("*.%1").arg(ext));
+        }
+        if (!globs.isEmpty()) {
+            filter = globs.join(QString::fromUtf8(" "));
+        }
+    }
+    if (filter.isEmpty()) {
+        filter = QString::fromUtf8("*.*");
     }
     _filterLineEdit->setText(filter);
     applyFilter(filter);

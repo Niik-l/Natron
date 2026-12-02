@@ -46,6 +46,10 @@ struct ArchiveTreeEntry
     bool isMesh;                 // true => mesh entry, false => locator/transform
     int sampleCount;             // transform sample count (0 for static formats)
     int numVertices;             // mesh vertex count (0 for transform entries)
+    // Camera/light listed for information only (USD scene objects): it is not
+    // part of the imported geometry, so its tree row shows OFF and cannot be
+    // toggled (importing cameras/lights is a separate button action).
+    bool isSceneObject = false;
 };
 
 class ArchiveProvider

@@ -30,6 +30,7 @@ CLANG_DIAG_OFF(uninitialized)
 #include <QMenu>
 #include <QPixmap>
 #include <QPainter>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
@@ -223,7 +224,11 @@ ArchiveTreeWidget::updateModeVisibility()
         }
     }
     _modeVisible = multi;
-    setVisible(multi);
+    // Always show the hierarchy so it can be browsed even in single-mesh mode.
+    // In single-mesh mode the entries are not emitted, so interaction is gated
+    // off (no checkboxes / writes) by _modeVisible in rebuildFromArchive and
+    // the handlers below; the tree stays scrollable and readable.
+    setVisible(true);
     return multi;
 }
 
@@ -237,16 +242,17 @@ ArchiveTreeWidget::refresh()
     // write - deleting the clicked item out from under Qt (use-after-free crash).
     // Legitimate reloads (file change, Reload button) still rebuild, and the
     // Refresh button calls rebuildFromArchive() directly.
-    const bool multi = updateModeVisibility();
-    if (!multi) return;
+    updateModeVisibility();
     if (_applyingExcluded) return;
+    // Always repopulate: in single-mesh mode the hierarchy is browsable but
+    // inactive (rebuildFromArchive drops the checkboxes when !_modeVisible).
     rebuildFromArchive();
 }
 
 void
 ArchiveTreeWidget::onRefreshClicked()
 {
-    if (!_modeVisible) return;
+    // Refresh is browse-only in single-mesh mode, so it is always allowed.
     rebuildFromArchive();
 }
 
@@ -310,8 +316,20 @@ ArchiveTreeWidget::rebuildFromArchive()
         const bool effectiveUnchecked = isExcluded || ancUnchecked;
         ancOwnUnchecked[i] = effectiveUnchecked ? 1 : 0;
 
-        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-        item->setCheckState(0, effectiveUnchecked ? Qt::Unchecked : Qt::Checked);
+        if (e.isSceneObject) {
+            // Camera / light listed for information: OFF and not togglable.
+            // (Importing them is the separate Import Cameras/Lights action.)
+            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+            item->setCheckState(0, Qt::Unchecked);
+            item->setData(0, Qt::UserRole + 2, 1);
+        } else if (_modeVisible) {
+            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+            item->setCheckState(0, effectiveUnchecked ? Qt::Unchecked : Qt::Checked);
+        } else {
+            // Single-mesh mode: browsable but inactive - no checkbox, and the
+            // item stays selectable/scrollable for inspection.
+            item->setFlags(item->flags() & ~Qt::ItemIsUserCheckable);
+        }
         // Own state (what the knob carries) — the write path uses this.
         item->setData(0, Qt::UserRole + 1, isExcluded ? 1 : 0);
 
@@ -440,8 +458,16 @@ void
 ArchiveTreeWidget::onItemChanged(QTreeWidgetItem* item, int column)
 {
     if (_suppressItemChanged) return;
+    if (!_modeVisible) return; // single-mesh: hierarchy is browse-only
     if (column != 0) return; // only the checkbox column matters
     if (!item) return;
+    if (item->data(0, Qt::UserRole + 2).toInt() != 0) {
+        // Camera/light row: keep it OFF and ignore the click.
+        _suppressItemChanged = true;
+        item->setCheckState(0, Qt::Unchecked);
+        _suppressItemChanged = false;
+        return;
+    }
 
     // The click expresses intent for THIS item: its own state becomes the
     // clicked state. Checking a child under an unchecked parent propagates
@@ -468,6 +494,12 @@ ArchiveTreeWidget::redisplayChecks()
     std::function<void(QTreeWidgetItem*, bool)> walk =
         [&](QTreeWidgetItem* it, bool ancOwnUnchecked) {
         if (!it) return;
+        if (it->data(0, Qt::UserRole + 2).toInt() != 0) {
+            _suppressItemChanged = true;
+            it->setCheckState(0, Qt::Unchecked);
+            _suppressItemChanged = false;
+            return;
+        }
         const bool own = (it->data(0, Qt::UserRole + 1).toInt() != 0);
         const bool effUnchecked = own || ancOwnUnchecked;
         _suppressItemChanged = true;
@@ -485,6 +517,7 @@ ArchiveTreeWidget::redisplayChecks()
 void
 ArchiveTreeWidget::onCheckAllClicked()
 {
+    if (!_modeVisible) return;
     if (!_tree) return;
     _suppressItemChanged = true;
     QTreeWidgetItemIterator it(_tree);
@@ -497,6 +530,7 @@ ArchiveTreeWidget::onCheckAllClicked()
 void
 ArchiveTreeWidget::onUncheckAllClicked()
 {
+    if (!_modeVisible) return;
     if (!_tree) return;
     _suppressItemChanged = true;
     QTreeWidgetItemIterator it(_tree);
@@ -520,6 +554,7 @@ ArchiveTreeWidget::writeExcludedPathsToKnob()
     std::function<void(QTreeWidgetItem*, bool)> walk =
         [&](QTreeWidgetItem* it, bool ancOwnUnchecked) {
         if (!it) return;
+        if (it->data(0, Qt::UserRole + 2).toInt() != 0) return; // camera/light row
         const bool own = (it->data(0, Qt::UserRole + 1).toInt() != 0);
         const bool effUnchecked = own || ancOwnUnchecked;
         if (own && !ancOwnUnchecked) {

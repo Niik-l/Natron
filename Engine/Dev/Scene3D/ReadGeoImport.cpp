@@ -316,6 +316,7 @@ GeoArchiveRuntime::GeoArchiveRuntime() = default;
 GeoArchiveRuntime::~GeoArchiveRuntime()
 {
     if (fbxScene) freeFbxArchiveScene(fbxScene);
+    if (usdStage) freeUsdStage(usdStage);
 }
 
 void
@@ -324,6 +325,10 @@ GeoArchiveRuntime::clear()
     if (fbxScene) {
         freeFbxArchiveScene(fbxScene);
         fbxScene = NULL;
+    }
+    if (usdStage) {
+        freeUsdStage(usdStage);
+        usdStage = NULL;
     }
     isFbx = false;
     isUsd = false;
@@ -409,6 +414,18 @@ GeoArchiveRuntime::ensureFrameState(double fps, int key) const
         if (it != frameCache.end()) return it->second;
     }
 
+    // Serialize the evaluation itself: tinyusdz Stage lookups and
+    // ufbx_evaluate_scene are not thread-safe, yet the GUI (viewport) and the
+    // render thread can both call here for the same runtime. Re-check the cache
+    // after taking the lock so a racing thread's result is reused.
+    std::lock_guard<std::mutex> evalLock(evalMutex);
+    {
+        std::lock_guard<std::mutex> fl(frameMutex);
+        std::map<int, std::shared_ptr<const GeoArchiveFrameEval>>::const_iterator it =
+            frameCache.find(key);
+        if (it != frameCache.end()) return it->second;
+    }
+
     GeoArchiveFrameEval* st = new GeoArchiveFrameEval();
     std::shared_ptr<const GeoArchiveFrameEval> state(st);
 
@@ -435,8 +452,19 @@ GeoArchiveRuntime::ensureFrameState(double fps, int key) const
             }
         }
     } else if (isUsd) {
-        // Static phase 1: rest-pose locals + rest meshes every frame.
-        evaluateUsdArchiveFrame(data, srcTime, *st, &ovr);
+        std::string err;
+        if (!evaluateUsdArchiveFrame(usdStage, data, srcTime, *st, err, &ovr)) {
+            // Evaluation failure: identity locals + rest meshes — never a
+            // half-evaluated scene.
+            st->nodeLocals.assign(data.nodes.size() * 16, 0.0f);
+            for (std::size_t i = 0; i < data.nodes.size(); ++i) {
+                geoArchiveMatIdentity(&st->nodeLocals[i * 16]);
+            }
+            st->deformed.resize(data.meshes.size());
+            for (std::size_t m = 0; m < data.meshes.size(); ++m) {
+                st->deformed[m] = data.meshes[m].mesh;
+            }
+        }
     } else {
         evaluateGltfArchiveFrame(data, srcTime, *st, &ovr);
     }
@@ -584,7 +612,7 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
         data = loadFbxArchiveImport(path, &fbxScene);
     } else if (ext == ".usd" || ext == ".usda" || ext == ".usdc" || ext == ".usdz") {
         isUsd = true;
-        data = loadUsdArchiveImport(path);
+        data = loadUsdArchiveImport(path, &usdStage);
     } else {
         err = "Unsupported file extension for the scene-format reader. "
               "Use .glb, .gltf, .fbx, .usd, .usda, .usdc or .usdz.";
@@ -596,6 +624,7 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
         return false;
     }
 
+    data.reverseWinding = reverseWinding;
     if (reverseWinding) {
         for (GeoArchiveMeshData& md : data.meshes) {
             if (md.mesh) reverseMeshWinding(*md.mesh);
@@ -616,7 +645,7 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
             if (md.skinIndex >= 0) { anyAnimated = true; break; }
         }
     }
-    if (isFbx && data.animTimeEnd > data.animTimeBegin) {
+    if ((isFbx || isUsd) && data.animTimeEnd > data.animTimeBegin) {
         anyAnimated = true;
     }
     hasAnimation = anyAnimated;

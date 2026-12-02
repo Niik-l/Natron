@@ -23,6 +23,7 @@
 
 #include "ReadGeo.h"
 #include "ReadGeoImport.h"
+#include "RotationConventions.h"
 #include "../DotUtils.h"
 
 #include "../../NodeMetadata.h"
@@ -37,6 +38,7 @@
 #include <cstdlib> // strtol
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -640,6 +642,10 @@ struct ReadGeoPrivate
     KnobFileWPtr filePath;
     KnobChoiceWPtr objectPath;
     KnobButtonWPtr reloadBtn;
+    // USD cameras/lights import (same row as Reload). Only meaningful for USD
+    // files; the handler re-scans the file and spawns the matching 3D nodes.
+    KnobButtonWPtr importCamerasBtn;
+    KnobButtonWPtr importLightsBtn;
     KnobBoolWPtr reverseNormals;
     KnobStringWPtr info;
 
@@ -945,8 +951,32 @@ ReadGeo::initializeKnobs()
         KnobButtonPtr reload = AppManager::createKnob<KnobButton>(this, tr("Reload"));
         reload->setName("reload");
         reload->setHintToolTip(tr("Re-read the file and refresh the hierarchy."));
+        // Keep Reload + the two USD import buttons together on one row.
+        reload->setAddNewLine(false);
         page->addKnob(reload);
         _imp->reloadBtn = reload;
+    }
+
+    {
+        KnobButtonPtr k = AppManager::createKnob<KnobButton>(this, tr("Import Cameras"));
+        k->setName("importCameras");
+        k->setHintToolTip(tr("USD only: add one Camera3D per camera in the file "
+                             "(rest transform + lens), then wire this ReadGeo and "
+                             "the new cameras into a single Scene3D."));
+        k->setAddNewLine(false);
+        page->addKnob(k);
+        _imp->importCamerasBtn = k;
+    }
+
+    {
+        KnobButtonPtr k = AppManager::createKnob<KnobButton>(this, tr("Import Lights"));
+        k->setName("importLights");
+        k->setHintToolTip(tr("USD only: add one Light3D per UsdLux light in the file "
+                             "(rest transform, color, intensity, exposure), then "
+                             "wire this ReadGeo and the new lights into a single "
+                             "Scene3D."));
+        page->addKnob(k);
+        _imp->importLightsBtn = k;
     }
 
     // --- Object-hierarchy (multi-emit) controls — hidden while Output Single
@@ -1072,14 +1102,22 @@ ReadGeo::initializeKnobs()
         _imp->fpsKnob = k;
     }
     {
+        // Foldable group (collapsed by default) so the path list does not eat
+        // screen space; expands above the Archive Contents tree. Works for
+        // both the checkbox-driven exclusions and manual path entry.
+        KnobGroupPtr grp = AppManager::createKnob<KnobGroup>(this, tr("Excluded Paths"));
+        grp->setName("excludedPathsGroup");
+        grp->setDefaultValue(false); // collapsed by default
+        grp->setHintToolTip(tr("Newline-separated entry paths to exclude from import. "
+                               "Empty = nothing excluded."));
+        page->addKnob(grp);
+
         KnobStringPtr k = AppManager::createKnob<KnobString>(this, tr("Excluded Paths"));
         k->setName("excludedPaths");
         k->setAsMultiLine();
         k->setDefaultValue(std::string());
-        k->setSecret(true);
-        k->setHintToolTip(tr("Newline-separated entry paths to exclude from import. "
-                             "Empty = nothing excluded."));
-        page->addKnob(k);
+        k->setSecret(false);
+        grp->addKnob(k);
         _imp->excludedPaths = k;
     }
 
@@ -1414,6 +1452,16 @@ ReadGeo::knobChanged(KnobI* k, ValueChangedReasonEnum /*reason*/,
             _imp->rt.clearFrameCache();
             _imp->seqRt.clear();
         }
+        return true;
+    }
+
+    // USD cameras / lights import (spawns Camera3D / Light3D + a Scene3D).
+    if (_imp->importCamerasBtn.lock().get() == k) {
+        importUsdSceneObjects(true);
+        return true;
+    }
+    if (_imp->importLightsBtn.lock().get() == k) {
+        importUsdSceneObjects(false);
         return true;
     }
 
@@ -4466,6 +4514,22 @@ ReadGeo::getEntryTree() const
                              ? (int)data.meshes[nd.meshIndex].mesh->numVertices : 0;
         out.push_back(te);
     }
+    // Cameras / lights discovered in the file (e.g. USD) are listed at the
+    // root of the tree so the Archive Contents shows the full scene, even
+    // though they are not emitted as geometry.
+    for (std::size_t i = 0; i < data.sceneObjects.size(); ++i) {
+        const GeoArchiveSceneObject& o = data.sceneObjects[i];
+        ArchiveTreeEntry te;
+        te.fullPath = o.path;
+        const bool isCam = (o.type == "Camera");
+        te.name = (isCam ? "[Camera] " : "[Light] ") + o.name;
+        te.parentLocalIdx = -1;
+        te.isMesh = false;
+        te.sampleCount = 0;
+        te.numVertices = 0;
+        te.isSceneObject = true;
+        out.push_back(te);
+    }
     return out;
 }
 
@@ -5053,6 +5117,725 @@ ReadGeo::getMergedMaterialProvider(int i) const
     return adapter.get();
 }
 
+// --- Import Cameras / Import Lights (USD) -----------------------------------
+
+namespace {
+
+bool
+rgIsUsdPath(const std::string& path)
+{
+    const std::size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    std::string e = path.substr(dot);
+    std::transform(e.begin(), e.end(), e.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    return e == ".usd" || e == ".usda" || e == ".usdc" || e == ".usdz";
+}
+
+void
+rgSetDouble(const NodePtr& n, const char* name, double v)
+{
+    if (KnobDoublePtr k = std::dynamic_pointer_cast<KnobDouble>(n->getKnobByName(name))) {
+        k->setValue(v);
+    }
+}
+
+void
+rgSetChoice(const NodePtr& n, const char* name, int v)
+{
+    if (KnobChoicePtr k = std::dynamic_pointer_cast<KnobChoice>(n->getKnobByName(name))) {
+        k->setValue(v);
+    }
+}
+
+void
+rgSetColor(const NodePtr& n, const char* name, double r, double g, double b)
+{
+    if (KnobColorPtr k = std::dynamic_pointer_cast<KnobColor>(n->getKnobByName(name))) {
+        k->setValue(r, ViewSpec::all(), 0);
+        k->setValue(g, ViewSpec::all(), 1);
+        k->setValue(b, ViewSpec::all(), 2);
+    }
+}
+
+// Decompose a column-major world matrix into translation + Euler XYZ degrees
+// (rotation columns normalised so a scaled parent doesn't skew the angles).
+void
+rgWorldToTRS(const float world[16], double& tx, double& ty, double& tz,
+             double& rx, double& ry, double& rz)
+{
+    tx = world[12];
+    ty = world[13];
+    tz = world[14];
+    double m[3][3];
+    for (int c = 0; c < 3; ++c) {
+        const double len = std::sqrt((double)world[c * 4 + 0] * world[c * 4 + 0] +
+                                     (double)world[c * 4 + 1] * world[c * 4 + 1] +
+                                     (double)world[c * 4 + 2] * world[c * 4 + 2]);
+        const double inv = len > 1e-12 ? 1.0 / len : 1.0;
+        for (int r = 0; r < 3; ++r) m[r][c] = world[c * 4 + r] * inv;
+    }
+    RotationConventions::decompose(m, rx, ry, rz);
+}
+
+// --- imported-object Scene3D tree layout -----------------------------------
+//
+// Scene3D has a fixed input count (SCENE3D_MAX_INPUTS). When a USD file has
+// more cameras+lights than one Scene3D can hold, they are grouped under child
+// Scene3D nodes, and those children feed the tagged top scene - a per-level
+// tree so every imported object stays reachable (never dropped). On each
+// import click the existing leaves are re-gathered from the tree and the whole
+// layout is rebuilt, so cameras + lights from separate clicks end up in ONE
+// tree.
+
+bool
+rgIsGroupNode(const NodePtr& n)
+{
+    return n && n->getPluginID() == std::string(PLUGINID_NATRON_GROUP3D);
+}
+
+bool
+rgIsContainerNode(const NodePtr& n)
+{
+    if (!n) return false;
+    const std::string id = n->getPluginID();
+    return id == std::string(PLUGINID_NATRON_SCENE3D) ||
+           id == std::string(PLUGINID_NATRON_GROUP3D);
+}
+
+// Number of CHILD inputs (Group3D has an extra "axis" input at the end, which
+// is a parent transform, not a member - excluding it keeps the axis link).
+int
+rgContainerChildCount(const NodePtr& n)
+{
+    if (!n) return 0;
+    EffectInstancePtr e = n->getEffectInstance();
+    if (!e) return 0;
+    int ni = e->getNInputs();
+    if (rgIsGroupNode(n)) --ni;   // drop the axis input
+    return ni > 0 ? ni : 0;
+}
+
+// Collect the non-container leaves reachable from `scene` (recursing into
+// nested Scene3D / Group3D containers). Deduped by pointer via `seen`.
+void
+rgGatherSceneLeaves(const NodePtr& scene, int /*cap*/,
+                    std::vector<NodePtr>* out, std::set<Node*>* seen)
+{
+    if (!scene) return;
+    const int n = rgContainerChildCount(scene);
+    for (int i = 0; i < n; ++i) {
+        NodePtr in = scene->getInput(i);
+        if (!in) continue;
+        if (rgIsContainerNode(in)) {
+            rgGatherSceneLeaves(in, 0, out, seen);
+        } else if (seen->insert(in.get()).second) {
+            out->push_back(in);
+        }
+    }
+}
+
+// Lay `leaves` out across the tagged top Scene3D and nested Group3D
+// containers. The top keeps `cap-1` leaves and gives its last slot to a child
+// whenever more remain; the child does the same, giving unbounded capacity.
+//
+// IMPORTANT: overflow containers are Group3D, NOT nested Scene3D. The renderers
+// (ScanlineRender's light/geo walk, SceneGraph) recurse Group3D containers but
+// a nested Scene3D input is opaque to them, so its lights/geometry silently
+// never reach the render - that was the "not all lights connected" report.
+// Existing child containers in the tree are reused (gathered before
+// disconnecting) so repeat imports do not pile up orphans.
+void
+rgRelayoutSceneTree(const AppInstancePtr& app, const NodeCollectionPtr& grp,
+                    const NodePtr& top, const std::vector<NodePtr>& leaves,
+                    int cap, double px, double py,
+                    std::vector<NodePtr>* outGroups = 0)
+{
+    if (!top || cap < 2) return;
+
+    std::vector<NodePtr> pool;
+    std::set<Node*> seen;
+    std::function<void(const NodePtr&)> gather = [&](const NodePtr& s) {
+        if (!s || !seen.insert(s.get()).second) return;
+        pool.push_back(s);
+        const int n = rgContainerChildCount(s);
+        for (int i = 0; i < n; ++i) {
+            NodePtr in = s->getInput(i);
+            if (rgIsContainerNode(in)) gather(in);
+        }
+    };
+    gather(top);
+
+    // Drop every old child connection so we can re-lay the tree from scratch.
+    for (std::size_t s = 0; s < pool.size(); ++s) {
+        const int n = rgContainerChildCount(pool[s]);
+        for (int i = 0; i < n; ++i) {
+            if (pool[s]->getInput(i)) pool[s]->disconnectInput(i);
+        }
+    }
+
+    std::size_t poolIdx = 0;
+    NodePtr cur = pool[poolIdx];
+    std::size_t leaf = 0;
+    int level = 0;
+    while (leaf < leaves.size()) {
+        int childCap = rgContainerChildCount(cur);
+        if (childCap < 2) break;
+        const int remaining = (int)(leaves.size() - leaf);
+        int place = remaining <= childCap ? remaining : (childCap - 1);
+        for (int k = 0; k < place && leaf < leaves.size(); ++k) {
+            cur->connectInput(leaves[leaf], k);
+            ++leaf;
+        }
+        if (leaf >= leaves.size()) break;
+
+        // Reuse an existing Group3D container if the pool has one; SKIP reused
+        // Scene3D children (from builds that nested Scene3D) - they are opaque
+        // to the renderers, so we leave them disconnected (empty) and make a
+        // Group3D instead. This also migrates old projects on the next import.
+        NodePtr child;
+        while (poolIdx + 1 < pool.size()) {
+            ++poolIdx;
+            if (rgIsGroupNode(pool[poolIdx])) { child = pool[poolIdx]; break; }
+        }
+        if (!child) {
+            CreateNodeArgs sArgs(PLUGINID_NATRON_GROUP3D, grp);
+            sArgs.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
+            sArgs.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, true);
+            sArgs.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
+            child = app->createNode(sArgs);
+            if (!child) break;
+            child->setLabel("USD_SceneGroup_" + std::to_string(level + 1));
+            if (KnobIPtr bb = child->getKnobByName("showBBox")) {
+                if (KnobBoolPtr b = std::dynamic_pointer_cast<KnobBool>(bb)) {
+                    b->setValue(false);
+                }
+            }
+            pool.push_back(child);
+            poolIdx = pool.size() - 1;
+        }
+        // Overflow Group3D chain sits in the top row to the LEFT of the
+        // Scene3D, so the green output node always stays at the upper-right.
+        child->setPosition(px - 320.0 - 300.0 * (double)level, py);
+        cur->connectInput(child, place); // slot right after the placed leaves
+        if (outGroups) outGroups->push_back(child);
+        cur = child;
+        ++level;
+    }
+}
+
+// Build a self-contained, minimal archive for ONE mesh part: the ancestor
+// chain from the part's mesh node up to the archive root (parent links
+// preserved, indices renumbered) plus that single mesh. The heavy vertex
+// payload is SHARED (GeoArchiveMeshData::mesh is a shared_ptr), so N part
+// nodes cost N tiny node lists, not N full-file copies — the memory half of
+// the Re-build Materials fix. rootMatrix is carried so the baked world matrix
+// matches the source file exactly. Static only: no stage / anims.
+GeoArchiveResult
+rgBuildMinimalPartArchive(const GeoArchiveResult& full, int meshNodeIdx)
+{
+    GeoArchiveResult out;
+    if (meshNodeIdx < 0 || meshNodeIdx >= (int)full.nodes.size()) return out;
+    const GeoArchiveNodeData& meshNd = full.nodes[meshNodeIdx];
+    if (!meshNd.isMesh || meshNd.meshIndex < 0 ||
+        meshNd.meshIndex >= (int)full.meshes.size()) {
+        return out;
+    }
+
+    std::vector<int> chain;
+    int cur = meshNodeIdx;
+    while (cur >= 0 && (std::size_t)cur < full.nodes.size()) {
+        chain.push_back(cur);
+        cur = full.nodes[cur].parentIndex;
+    }
+    std::reverse(chain.begin(), chain.end());
+
+    std::map<int, int> remap;
+    out.nodes.reserve(chain.size());
+    for (std::size_t c = 0; c < chain.size(); ++c) {
+        const int oldIdx = chain[c];
+        const GeoArchiveNodeData& src = full.nodes[oldIdx];
+        GeoArchiveNodeData nd = src;
+        std::map<int, int>::const_iterator pit = remap.find(src.parentIndex);
+        nd.parentIndex = (pit != remap.end()) ? pit->second : -1;
+        if (oldIdx == meshNodeIdx) {
+            nd.isMesh = true;
+            nd.meshIndex = 0;
+        } else {
+            nd.isMesh = false;
+            nd.meshIndex = -1;
+        }
+        remap[oldIdx] = (int)out.nodes.size();
+        out.nodes.push_back(nd);
+    }
+
+    const GeoArchiveMeshData& mdSrc = full.meshes[meshNd.meshIndex];
+    GeoArchiveMeshData mdOut = mdSrc;
+    mdOut.materialIndex = -1;
+    if (mdSrc.materialIndex >= 0 &&
+        mdSrc.materialIndex < (int)full.materials.size()) {
+        out.materials.push_back(full.materials[mdSrc.materialIndex]);
+        mdOut.materialIndex = 0;
+    }
+    out.meshes.push_back(mdOut);
+
+    out.rootMatrix = full.rootMatrix;
+    out.reverseWinding = full.reverseWinding;
+    out.ok = true;
+    return out;
+}
+
+} // anonymous namespace
+
+void
+ReadGeo::importUsdSceneObjects(bool wantCameras)
+{
+    AppInstancePtr app = getApp();
+    NodePtr thisNode = getNode();
+    if (!app || !thisNode) {
+        return;
+    }
+    KnobFilePtr fp = _imp->filePath.lock();
+    const std::string filePath = fp ? fp->getValue() : std::string();
+    if (filePath.empty()) {
+        setPersistentMessage(eMessageTypeError,
+            "Import Cameras/Lights: no USD file selected on the node.");
+        return;
+    }
+    if (!rgIsUsdPath(filePath)) {
+        setPersistentMessage(eMessageTypeError,
+            "Import Cameras/Lights: the selected file is not a USD file "
+            "(.usd/.usda/.usdc/.usdz).");
+        return;
+    }
+
+    std::vector<GeoArchiveCameraData> cameras;
+    std::vector<GeoArchiveLightData> lights;
+    std::string err;
+    if (!listUsdSceneObjects(filePath, &cameras, &lights, err)) {
+        setPersistentMessage(eMessageTypeError,
+            std::string("Import Cameras/Lights: ") + err);
+        return;
+    }
+
+    const std::size_t count = wantCameras ? cameras.size() : lights.size();
+    if (count == 0) {
+        // Not an error (a file legitimately may carry none) — surface it
+        // non-modally via the node's info line.
+        if (KnobStringPtr infoK = _imp->info.lock()) {
+            const std::string cur = infoK->getValue();
+            infoK->setValue(cur + (wantCameras ? " | no cameras" : " | no lights"));
+        }
+        return;
+    }
+
+    NodeCollectionPtr grp = thisNode->getGroup();
+    double px = 0.0, py = 0.0;
+    thisNode->getPosition(&px, &py);
+    double pw = 0.0, ph = 0.0;
+    thisNode->getSize(&pw, &ph);
+    if (pw <= 0) pw = 200;
+    if (ph <= 0) ph = 100;
+
+    // Place the cluster JUST BELOW the ReadGeo (close to it, not far down the
+    // graph), pushing down only until the approximate cluster rectangle no
+    // longer overlaps an existing node rectangle.
+    const double camColX = px - 240.0;
+    const double lightColX = px - 240.0;
+    const double stepY = 120.0;
+    const double nodeW = 200.0, nodeH = 90.0;
+    // 8 inputs per container, 7 leaves + 1 reserved child slot.
+    const int topHold = 7;
+    const bool hasGroups = (int)count > topHold;
+    // No overflow containers: one horizontal row keeps the cluster tight and
+    // the green Scene3D output at the upper-right. Once Group3D containers are
+    // needed, keep a slim top band for their chain so edges do not cross the
+    // leaves. Larger imports pick a balanced grid so the backdrop stays wide
+    // rather than tall.
+    int rowsPerCol = (int)std::ceil(std::sqrt((double)count / 2.0));
+    if (rowsPerCol < 1) rowsPerCol = 1;
+    if (rowsPerCol > (int)count) rowsPerCol = (int)count;
+    const int gridCols = ((int)count + rowsPerCol - 1) / rowsPerCol;
+    const int rowsUsed = std::min((int)count, rowsPerCol);
+    const double leafTop = hasGroups ? 120.0 : 0.0;
+    const int gCount = hasGroups ? (((int)count - topHold) + 6) / 7 : 0;
+    const double colSpan = 240.0 * (double)(gridCols > 1 ? gridCols - 1 : 0);
+    const double leafLeft = camColX - colSpan;
+    const double groupLeft = (gCount > 0)
+                             ? (px - 320.0 - 300.0 * (double)(gCount - 1))
+                             : leafLeft;
+    // Exact cluster extents: leaves grow left, the nested Group3D chain sits
+    // in the top row further left, and the Scene3D stays at the upper right.
+    const double clusterX0 = std::min(leafLeft, groupLeft);
+    const double clusterX1 = px + nodeW;
+    const double approxH = leafTop + stepY * (double)(rowsUsed > 0 ? rowsUsed - 1 : 0) + nodeH;
+    double startY = py + ph + 200.0;
+    {
+        struct Rect { double x0, y0, x1, y1; };
+        std::vector<Rect> rects;
+        const NodesList all = app->getProject()->getNodes();
+        for (const NodePtr& n : all) {
+            double nx = 0, ny = 0, nw = 0, nh = 0;
+            n->getPosition(&nx, &ny);
+            n->getSize(&nw, &nh);
+            if (nw <= 0) nw = 200;
+            if (nh <= 0) nh = 100;
+            rects.push_back(Rect{ nx, ny, nx + nw, ny + nh });
+        }
+        for (int tries = 0; tries < 40; ++tries) {
+            const double x0 = clusterX0 - 20.0;
+            const double x1 = clusterX1 + 20.0;
+            const double y0 = startY - 40.0;
+            const double y1 = startY + approxH;
+            bool hit = false;
+            for (std::size_t r = 0; r < rects.size(); ++r) {
+                const Rect& b = rects[r];
+                if (!(x1 <= b.x0 || x0 >= b.x1 || y1 <= b.y0 || y0 >= b.y1)) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) break;
+            startY += 220.0;
+        }
+    }
+    const double sceneX = px;
+    const double sceneY = startY;
+
+    // SELF-CONTAINED import: every click creates a NEW Scene3D + Backdrop that
+    // holds only the freshly imported objects (the ReadGeo stays separate; the
+    // Scene3D is the clear OUTPUT endpoint). We never reuse or tap into an
+    // existing scene, so importing cameras cannot disturb a lights import.
+    const std::string sceneBase = std::string("USD_Scene_") + thisNode->getLabel();
+    int maxSceneN = 0;
+    {
+        const NodesList nodes = app->getProject()->getNodes();
+        for (const NodePtr& n : nodes) {
+            const std::string lbl = n->getLabel();
+            if (lbl.size() > sceneBase.size() + 1 &&
+                lbl.compare(0, sceneBase.size(), sceneBase) == 0 &&
+                lbl[sceneBase.size()] == '_') {
+                const int v = std::atoi(lbl.c_str() + sceneBase.size() + 1);
+                if (v > maxSceneN && v < 100000) maxSceneN = v;
+            }
+        }
+    }
+    const int sceneN = maxSceneN + 1;
+    const std::string sceneTag = sceneBase + "_" + std::to_string(sceneN);
+
+    CreateNodeArgs sArgs(PLUGINID_NATRON_SCENE3D, grp);
+    sArgs.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
+    sArgs.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, true);
+    sArgs.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
+    sArgs.setProperty<std::string>(kCreateNodeArgsPropNodeInitialName, sceneTag);
+    NodePtr scene = app->createNode(sArgs);
+    if (!scene) {
+        setPersistentMessage(eMessageTypeError,
+            "Import Cameras/Lights: failed to create the Scene3D node.");
+        return;
+    }
+    scene->setLabel(sceneTag + "  [OUTPUT]");
+    scene->setColor(0.55, 1.0, 0.55);
+    scene->setPosition(sceneX, sceneY);
+
+    EffectInstancePtr sceneEffect = scene->getEffectInstance();
+    const int maxInputs = sceneEffect ? sceneEffect->getNInputs() : 0;
+    if (maxInputs < 2) {
+        setPersistentMessage(eMessageTypeError,
+            "Import Cameras/Lights: the Scene3D has no usable inputs.");
+        return;
+    }
+
+    // Only the freshly created cameras/lights go into this scene: the Scene3D
+    // is a clear OUTPUT endpoint (like Re-build Materials). The ReadGeo is
+    // intentionally NOT wired in - the user connects it downstream if needed.
+    std::vector<NodePtr> created;
+
+    if (wantCameras) {
+        for (std::size_t i = 0; i < cameras.size(); ++i) {
+            const GeoArchiveCameraData& c = cameras[i];
+            CreateNodeArgs cArgs(PLUGINID_NATRON_CAMERA3DNODE, grp);
+            cArgs.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
+            cArgs.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, true);
+            cArgs.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
+            NodePtr cam = app->createNode(cArgs);
+            if (!cam) {
+                setPersistentMessage(eMessageTypeError,
+                    "Import Cameras: failed to create a Camera3D node.");
+                break;
+            }
+            cam->setLabel(c.name.empty() ? ("USD_Camera_" + std::to_string(i + 1))
+                                         : c.name);
+            double tx, ty, tz, rx, ry, rz;
+            rgWorldToTRS(c.world, tx, ty, tz, rx, ry, rz);
+            rgSetDouble(cam, "translateX", tx);
+            rgSetDouble(cam, "translateY", ty);
+            rgSetDouble(cam, "translateZ", tz);
+            rgSetDouble(cam, "rotateX", rx);
+            rgSetDouble(cam, "rotateY", ry);
+            rgSetDouble(cam, "rotateZ", rz);
+            rgSetDouble(cam, "focalLength", c.focalLength);
+            rgSetDouble(cam, "hAperture", c.hAperture);
+            rgSetDouble(cam, "vAperture", c.vAperture);
+            rgSetDouble(cam, "nearClip", c.nearClip);
+            rgSetDouble(cam, "farClip", c.farClip);
+            rgSetChoice(cam, "projectionType", c.orthographic ? 1 : 0);
+            // Cameras sit lower-left of the ReadGeo, packed in a grid.
+            const int gcol = (int)i / rowsPerCol;
+            const int grow = (int)i % rowsPerCol;
+            cam->setPosition(camColX - 240.0 * (double)gcol,
+                             startY + leafTop + stepY * (double)grow);
+            created.push_back(cam);
+        }
+    } else {
+        for (std::size_t i = 0; i < lights.size(); ++i) {
+            const GeoArchiveLightData& l = lights[i];
+            CreateNodeArgs lArgs(PLUGINID_NATRON_LIGHT3D, grp);
+            lArgs.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
+            lArgs.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, true);
+            lArgs.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
+            NodePtr light = app->createNode(lArgs);
+            if (!light) {
+                setPersistentMessage(eMessageTypeError,
+                    "Import Lights: failed to create a Light3D node.");
+                break;
+            }
+            light->setLabel(l.name.empty() ? ("USD_Light_" + std::to_string(i + 1))
+                                           : l.name);
+            double tx, ty, tz, rx, ry, rz;
+            rgWorldToTRS(l.world, tx, ty, tz, rx, ry, rz);
+            rgSetDouble(light, "translateX", tx);
+            rgSetDouble(light, "translateY", ty);
+            rgSetDouble(light, "translateZ", tz);
+            rgSetDouble(light, "rotateX", rx);
+            rgSetDouble(light, "rotateY", ry);
+            rgSetDouble(light, "rotateZ", rz);
+            rgSetChoice(light, "lightType", l.kind);
+            rgSetColor(light, "lightColor", l.color[0], l.color[1], l.color[2]);
+            rgSetDouble(light, "intensity", l.intensity);
+            rgSetDouble(light, "exposure", l.exposure);
+            if (l.kind == GEO_ARCHIVE_LIGHT_AREA) {
+                rgSetDouble(light, "areaSizeU", l.width);
+                rgSetDouble(light, "areaSizeV", l.height);
+            } else if (l.kind == GEO_ARCHIVE_LIGHT_DISTANT ||
+                       l.kind == GEO_ARCHIVE_LIGHT_SPOT) {
+                rgSetDouble(light, "spotAngle", l.angle);
+            }
+            // Lights sit lower-left of the ReadGeo, packed in a grid, so the
+            // green Scene3D output stays at the upper-right of the Backdrop.
+            const int gcol = (int)i / rowsPerCol;
+            const int grow = (int)i % rowsPerCol;
+            light->setPosition(lightColX - 240.0 * (double)gcol,
+                               startY + leafTop + stepY * (double)grow);
+            created.push_back(light);
+        }
+    }
+
+    // Lay the leaves out over the tagged Scene3D and (as needed) nested
+    // Group3D nodes, so any number of cameras/lights stay reachable.
+    std::vector<NodePtr> layoutGroups;
+    rgRelayoutSceneTree(app, grp, scene, created, maxInputs, sceneX, sceneY,
+                        &layoutGroups);
+
+    // Wrap the whole imported cluster (tagged scene + nested Group3D
+    // containers + the cam/light nodes) in a Backdrop so it reads as one
+    // unit and is easy to move. Reuse it on repeat imports.
+    NodePtr backdropNode;
+    {
+        const std::string bdLabel = std::string("USD_Import_") +
+                                    thisNode->getLabel() + "_" +
+                                    std::to_string(sceneN);
+        // Analytic bbox from the KNOWN placement formulas (do not read live
+        // positions: those are GUI/zoom dependent). Node sizes ARE read when
+        // the GUI exists so the box hugs the content; headless falls back to
+        // the conservative layout constants.
+        double sceneW = nodeW, sceneH = nodeH;
+        scene->getSize(&sceneW, &sceneH);
+        if (sceneW <= 0) sceneW = nodeW;
+        if (sceneH <= 0) sceneH = nodeH;
+        double leafH = nodeH;
+        if (!created.empty()) {
+            double lw = 0, lh = 0;
+            created.front()->getSize(&lw, &lh);
+            if (lh > 0) leafH = lh;
+        }
+        const double contentBottom = std::max(sceneH, leafTop + stepY * (double)(rowsUsed > 0 ? rowsUsed - 1 : 0) + leafH);
+        const double y0 = startY;
+        const double bdX1 = px + sceneW;
+
+        const double pad = 40.0;
+        const double bdX = clusterX0 - pad;
+        const double bdY = y0 - pad - 40.0;   // leave room for the title
+        const double bdW = (bdX1 - clusterX0) + 2.0 * pad;
+        const double bdH = contentBottom + 2.0 * pad + 40.0;
+
+        CreateNodeArgs bArgs(PLUGINID_NATRON_BACKDROP, grp);
+        bArgs.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
+        bArgs.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, true);
+        bArgs.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
+        bArgs.setProperty<std::string>(kCreateNodeArgsPropNodeInitialName, bdLabel);
+        NodePtr bd = app->createNode(bArgs);
+        if (bd) {
+            backdropNode = bd;
+            bd->setLabel(bdLabel);
+            bd->setPosition(bdX, bdY);
+            bd->setSize(bdW, bdH);
+            KnobIPtr lk = bd->getKnobByName("label");
+            if (!lk) lk = bd->getKnobByName("Label");
+            if (KnobStringPtr l = std::dynamic_pointer_cast<KnobString>(lk)) {
+                l->setValue(std::string("Imported USD Cameras/Lights (") +
+                            thisNode->getLabel() + ")");
+            }
+        }
+    }
+
+    // Leave the imported nodes + their Backdrop selected in the node graph so
+    // the user immediately sees what the click produced. Headless: no-op.
+    NodesList selection;
+    for (std::size_t i = 0; i < created.size(); ++i) {
+        selection.push_back(created[i]);
+    }
+    for (std::size_t i = 0; i < layoutGroups.size(); ++i) {
+        selection.push_back(layoutGroups[i]);
+    }
+    selection.push_back(scene);
+    if (backdropNode) {
+        selection.push_back(backdropNode);
+    }
+    app->selectNodesInNodeGraph(selection);
+}
+
+bool
+ReadGeo::adoptSharedArchivePart(const GeoArchiveResult& partArchive,
+                                const std::string& filePath)
+{
+    std::unique_lock<std::mutex> lk(_meshMutex);
+    if (partArchive.nodes.empty() || partArchive.meshes.empty()) {
+        return false;
+    }
+
+    _lastMeshData.reset();
+    _imp->sceneLoaded = false;
+    _imp->meshEntries.clear();
+    _imp->partLabels.clear();
+    _imp->builtCache.clear();
+    _imp->mergedMaterialList.clear();
+    _imp->mergedMaterialAdapters.clear();
+    _imp->seq = GeoSequenceInfo();
+    _imp->frameCache.clear();
+    _imp->visible.clear();
+    _imp->entryMaterials.clear();
+    _imp->seqRt.clear();
+    _imp->abcEntries.clear();
+    _imp->abcVisible.clear();
+    _imp->abcSeqRt.clear();
+    _imp->abcLoaded = false;
+    _imp->rt.clear();
+
+    // Install the shared, already-parsed part view (no file read, no stage:
+    // rebuilt parts are rest-pose/static).
+    _imp->rt.data = partArchive;
+    _imp->rt.isUsd = true;
+    _imp->rt.isFbx = false;
+    _imp->rt.usdStage = NULL;
+    _imp->rt.fbxScene = NULL;
+    _imp->rt.hasAnimation = false;
+    _imp->rt.animTimeBegin = 0.0;
+    _imp->rt.animTimeEnd = 0.0;
+    _imp->rt.bakeMeshWorld = false;
+
+    for (int i = 0; i < (int)_imp->rt.data.nodes.size(); ++i) {
+        if (_imp->rt.data.nodes[i].isMesh) _imp->meshEntries.push_back(i);
+    }
+    if (_imp->meshEntries.empty()) {
+        return false;
+    }
+
+    _imp->partLabels.push_back(std::string("All parts (merged)"));
+    for (std::size_t i = 0; i < _imp->meshEntries.size(); ++i) {
+        _imp->partLabels.push_back(_imp->rt.data.nodes[_imp->meshEntries[i]].fullPath);
+    }
+
+    // Configure knobs with the re-entrancy guard ON: these writes must not hit
+    // knobChanged's reload paths (a reload would re-parse the file and defeat
+    // the whole shared-parse strategy).
+    _imp->isLoading = true;
+    {
+        // Show the source file on the node so it is self-describing (a Reload
+        // then re-reads that file normally). Writes are guarded by isLoading
+        // so they do NOT trigger a per-node re-parse here.
+        if (KnobFilePtr fk = _imp->filePath.lock()) {
+            fk->setValue(filePath);
+        }
+        KnobChoicePtr objKnob = _imp->objectPath.lock();
+        if (objKnob) {
+            std::vector<ChoiceOption> entries;
+            for (std::size_t i = 0; i < _imp->partLabels.size(); ++i) {
+                entries.push_back(ChoiceOption(_imp->partLabels[i], "", ""));
+            }
+            objKnob->populateChoices(entries);
+            objKnob->setValue((_imp->partLabels.size() > 1) ? 1 : 0);
+        }
+        if (KnobBoolPtr bk = _imp->bakeTransforms.lock()) {
+            bk->setValue(true);
+        }
+        if (KnobBoolPtr rk = _imp->reverseNormals.lock()) {
+            rk->setValue(_imp->rt.data.reverseWinding);
+        }
+        if (KnobBoolPtr mk = _imp->useFileMorphWeights.lock()) {
+            mk->setValue(false);
+        }
+    }
+    _imp->isLoading = false;
+
+    _imp->sceneLoaded = true;
+
+    // Build the part's baked mesh so the node draws immediately.
+    MeshDataPtr mesh = buildSceneMesh(1.0);
+
+    // Mirror the part's file material onto the node knobs.
+    const int chosenIdx = (_imp->partLabels.size() > 1) ? 1 : 0;
+    const int entryIdx = chosenIdx > 0 ? chosenIdx - 1 : 0;
+    const GeoArchiveNodeData& nd =
+        _imp->rt.data.nodes[_imp->meshEntries[entryIdx]];
+    const GeoArchiveMeshData& md = _imp->rt.data.meshes[nd.meshIndex];
+    if (md.materialIndex >= 0 &&
+        md.materialIndex < (int)_imp->rt.data.materials.size() &&
+        _imp->rt.data.materials[md.materialIndex].present) {
+        applyImportedMaterialKnobs(_imp->rt.data.materials[md.materialIndex]);
+    } else {
+        resetMaterialKnobs();
+    }
+
+    _imp->loadedFilePath = filePath;
+    _imp->loadedObjectPath = _imp->partLabels[chosenIdx];
+
+    if (KnobStringPtr infoK = _imp->info.lock()) {
+        // Format label from the source path (the runtime uses the null-stage
+        // USD evaluator purely to serve the static rest pose for any format).
+        std::string ext;
+        const std::size_t dot = filePath.find_last_of('.');
+        if (dot != std::string::npos) {
+            ext = filePath.substr(dot);
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return (char)std::tolower(c); });
+        }
+        const char* fmt = (ext == ".usd" || ext == ".usda" || ext == ".usdc" ||
+                           ext == ".usdz") ? "USD"
+                          : (ext == ".fbx" ? "FBX" : "glTF");
+        std::ostringstream ss;
+        ss << "1 parts, " << (mesh ? mesh->numVertices : 0) << " verts, "
+           << (mesh ? mesh->numFaces : 0) << " faces | " << fmt;
+        if (mesh && mesh->hasUVs) {
+            ss << " | UVs";
+        }
+        infoK->setValue(ss.str());
+    }
+
+    clearPersistentMessage(false);
+    return true;
+}
+
 // --- Re-build Materials (multi-emit) -----------------------------------------
 // Standalone ReadGeo + Material3D node set under Group3D, replicating this
 // node's archive-mode output; the port of ReadGeoArchive::rebuildMaterialsSet
@@ -5082,6 +5865,11 @@ ReadGeo::rebuildMaterialsSet()
         int objectPathIdx;
         bool hasMaterial;
         GeoImportMaterial material; // read only when hasMaterial
+        // Self-contained minimal archive for just this mesh part (its
+        // ancestor chain + that one mesh, SHARING the MeshDataPtr). The copy
+        // nodes adopt this instead of re-parsing the file — the whole point of
+        // the "share one parsed USD" rebuild: one parse, N cheap part views.
+        GeoArchiveResult archive;
     };
     std::vector<RebuildPart> parts;
     {
@@ -5116,6 +5904,8 @@ ReadGeo::rebuildMaterialsSet()
                     p.material = _imp->rt.data.materials[md.materialIndex];
                 }
             }
+            p.archive = rgBuildMinimalPartArchive(_imp->rt.data, (int)i);
+            if (p.archive.nodes.empty()) continue;
             parts.push_back(p);
         }
     }
@@ -5125,13 +5915,6 @@ ReadGeo::rebuildMaterialsSet()
             "(check Object Filter / Excluded Paths).");
         return;
     }
-
-    // Mirror selected archive-wide knobs onto the copies (bake is forced
-    // instead — see the ReadGeo creation below).
-    const bool archiveReverse = _imp->reverseNormals.lock() &&
-                             _imp->reverseNormals.lock()->getValue();
-    const bool archiveUseFileMorphs = _imp->useFileMorphWeights.lock() &&
-                                      _imp->useFileMorphWeights.lock()->getValue();
 
     NodeCollectionPtr grp = thisNode->getGroup();
     _imp->rebuildBusy = true;
@@ -5162,6 +5945,74 @@ ReadGeo::rebuildMaterialsSet()
         }
         rootName = prefix + "_" + std::to_string(maxN + 1);
     }
+
+    // --- Free-area layout + Backdrop ----------------------------------------
+    // Never drop the generated tree on top of existing nodes: compute the
+    // existing graph bounds and lay the rebuild tree in the empty region to
+    // their LEFT and BELOW, then wrap it in a Backdrop. Parts are packed in a
+    // 16-row grid so a large rebuild stays a compact block instead of one
+    // 100k-px column.
+    double minX = 0.0, maxY = 0.0;
+    bool haveBounds = false;
+    {
+        const NodesList nodes = app->getProject()->getNodes();
+        for (const NodePtr& n : nodes) {
+            double nx = 0, ny = 0, nw = 0, nh = 0;
+            n->getPosition(&nx, &ny);
+            n->getSize(&nw, &nh);
+            if (nw <= 0) nw = 220;
+            if (nh <= 0) nh = 150;
+            if (!haveBounds) {
+                minX = nx;
+                maxY = ny + nh;
+                haveBounds = true;
+            } else {
+                minX = std::min(minX, nx);
+                maxY = std::max(maxY, ny + nh);
+            }
+        }
+    }
+    double thisPx = 0, thisPy = 0;
+    thisNode->getPosition(&thisPx, &thisPy);
+    if (!haveBounds) { minX = thisPx; maxY = thisPy; }
+
+    const int nParts = (int)parts.size();
+    const int rowsPerCol = 16;
+    const int gridCols = (nParts + rowsPerCol - 1) / rowsPerCol;
+    const double colW = 360.0;
+    const double gridRowH = 160.0;
+    const double treeW = (double)gridCols * colW + 1100.0;
+    const double ox = minX - treeW - 400.0;         // empty: left of everything
+    const double oy = maxY + 400.0;                 // empty: below everything
+    const double rootGroupX = ox + (double)gridCols * colW + 320.0;
+    // Each container keeps 7 leaves + 1 child slot, so groups ~= ceil(N/7).
+    const int subEstimate = (nParts + 6) / 7;
+    const double blockH = std::max((double)std::min(nParts, rowsPerCol) * gridRowH,
+                                   (double)subEstimate * 170.0);
+
+    // Backdrop first so it sits behind the tree in the node graph.
+    NodePtr backdropNode;
+    {
+        CreateNodeArgs bArgs(PLUGINID_NATRON_BACKDROP, grp);
+        bArgs.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
+        bArgs.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, true);
+        bArgs.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
+        NodePtr backdrop = app->createNode(bArgs);
+        if (backdrop) {
+            backdropNode = backdrop;
+            const double bx = ox - 90.0;
+            const double by = oy - 170.0;
+            backdrop->setLabel("Re-built Materials");
+            backdrop->setPosition(bx, by);
+            backdrop->setSize((rootGroupX + 720.0) - bx, blockH + 320.0);
+            KnobIPtr lk = backdrop->getKnobByName("label");
+            if (!lk) lk = backdrop->getKnobByName("Label");
+            if (KnobStringPtr l = std::dynamic_pointer_cast<KnobString>(lk)) {
+                l->setValue("<b>Re-built Materials: " + rootName + "</b>");
+            }
+        }
+    }
+
     CreateNodeArgs gArgs(PLUGINID_NATRON_GROUP3D, grp);
     gArgs.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
     gArgs.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, true);
@@ -5173,7 +6024,10 @@ ReadGeo::rebuildMaterialsSet()
             "Re-build Materials: failed to create the Group3D node.");
         return;
     }
-    rootGroup->setLabel(rootName);
+    // Make the final output node obvious: light-green colour + explicit label.
+    // This is the node to connect downstream (Scene3D / Cycles / ScanlineRender).
+    rootGroup->setLabel(rootName + "  [OUTPUT]");
+    rootGroup->setColor(0.55, 1.0, 0.55);
 
     // Mirror this node's user TRS onto the group (Uniform Scale folds into
     // the per-axis scales; Group3D has no uniform-scale knob).
@@ -5223,26 +6077,47 @@ ReadGeo::rebuildMaterialsSet()
         }
     }
 
-    // Layout anchor: this node's graph position. Data reads left to right —
-    // Material3D -> part ReadGeo -> sub Group3D -> root Group3D.
-    double px = 0, py = 0;
-    thisNode->getPosition(&px, &py);
-    const double rowHeight = 150.0;
-
+    // Grid layout inside the empty block (origin ox,oy computed above).
     const int kGroupInputs = 8;
     NodePtr curGroup = rootGroup;
     int curSlot = 0;
-    int rootSlot = 0;
+    int subCount = 0;
+    NodesList selection;
+    selection.push_back(rootGroup);
+    if (backdropNode) {
+        selection.push_back(backdropNode);
+    }
+
+    // Progress + cancellation over the (potentially huge) part list. One
+    // parse happened at load time; each iteration only creates nodes and
+    // adopts a lightweight part view, so a 782-part Classroom USD no longer
+    // re-parses 782 times (that was the freeze/OOM).
+    app->progressStart(thisNode, tr("Re-building materials...").toStdString(),
+                       "readgeo_rebuild_materials", true);
+    bool canceled = false;
 
     for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (!app->progressUpdate(thisNode,
+                                 (double)i / (double)parts.size())) {
+            canceled = true;
+            break;
+        }
         const RebuildPart& part = parts[i];
-        if (curSlot >= kGroupInputs) {
+        // Reserve the last input of every container for a nested child so the
+        // tree keeps growing instead of orphaning parts past the root's 8
+        // slots. (The old code filled all 8 slots then tried to connect the
+        // child into an occupied slot: connectInput refused, so every part
+        // after the first 64 was silently dropped from the OUTPUT group -
+        // exactly the incomplete Re-build render with the source disabled.)
+        const int remaining = (int)(parts.size() - i);
+        if (curSlot == kGroupInputs - 1 && remaining > 1) {
             CreateNodeArgs sArgs(PLUGINID_NATRON_GROUP3D, grp);
             sArgs.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
             sArgs.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, true);
             sArgs.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
             NodePtr sub = app->createNode(sArgs);
             if (!sub) {
+                app->progressEnd(thisNode);
                 setPersistentMessage(eMessageTypeError,
                     "Re-build Materials: failed to create a sub-Group3D.");
                 return;
@@ -5255,20 +6130,25 @@ ReadGeo::rebuildMaterialsSet()
                     sb->setValue(false);
                 }
             }
-            rootGroup->connectInput(sub, rootSlot++);
-            sub->setPosition(px + 780, py + rowHeight * (double)(i + 1));
+            curGroup->connectInput(sub, curSlot);
+            sub->setPosition(rootGroupX, oy + (double)subCount * 170.0);
+            ++subCount;
             curGroup = sub;
             curSlot = 0;
+            selection.push_back(sub);
         }
 
-        // Per-part ReadGeo: file set first (fires the synchronous parse +
-        // dropdown build), then the Object dropdown scopes it to the part.
+        // Per-part ReadGeo: seed it from the SHARED parse — NO file read.
+        // adoptSharedArchivePart installs the minimal part archive, fills the
+        // Object dropdown, forces Bake Transforms on, mirrors the file
+        // material and builds the mesh, all under its own data lock.
         CreateNodeArgs rArgs(PLUGINID_NATRON_READGEO, grp);
         rArgs.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
         rArgs.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, true);
         rArgs.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
         NodePtr geo = app->createNode(rArgs);
         if (!geo) {
+            app->progressEnd(thisNode);
             setPersistentMessage(eMessageTypeError,
                 "Re-build Materials: failed to create the ReadGeo node for '" + part.path + "'.");
             return;
@@ -5276,24 +6156,15 @@ ReadGeo::rebuildMaterialsSet()
         geo->setLabel(part.path.empty()
                           ? ("part_" + std::to_string(i + 1))
                           : part.path);
-        if (KnobIPtr fk = geo->getKnobByName("filename")) {
-            if (KnobFilePtr ff = std::dynamic_pointer_cast<KnobFile>(fk)) {
-                ff->setValue(filePath);
-            }
-        }
-        if (KnobIPtr ok = geo->getKnobByName("objectPath")) {
-            if (KnobChoicePtr oc = std::dynamic_pointer_cast<KnobChoice>(ok)) {
-                oc->setValue(part.objectPathIdx);
-            }
-        }
-        if (KnobIPtr rk = geo->getKnobByName("reverseNormals")) {
-            if (KnobBoolPtr rb = std::dynamic_pointer_cast<KnobBool>(rk)) {
-                rb->setValue(archiveReverse);
-            }
-        }
-        if (KnobIPtr mk = geo->getKnobByName("useFileMorphWeights")) {
-            if (KnobBoolPtr mb = std::dynamic_pointer_cast<KnobBool>(mk)) {
-                mb->setValue(archiveUseFileMorphs);
+        {
+            EffectInstancePtr ei = geo->getEffectInstance();
+            ReadGeo* rg = dynamic_cast<ReadGeo*>(ei.get());
+            if (!rg || !rg->adoptSharedArchivePart(part.archive, filePath)) {
+                app->progressEnd(thisNode);
+                setPersistentMessage(eMessageTypeError,
+                    "Re-build Materials: failed to seed the ReadGeo node for '" +
+                    part.path + "'.");
+                return;
             }
         }
 
@@ -5306,6 +6177,7 @@ ReadGeo::rebuildMaterialsSet()
             mArgs.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
             mat = app->createNode(mArgs);
             if (!mat) {
+                app->progressEnd(thisNode);
                 setPersistentMessage(eMessageTypeError,
                     "Re-build Materials: failed to create the Material3D node for '" + part.path + "'.");
                 return;
@@ -5321,21 +6193,38 @@ ReadGeo::rebuildMaterialsSet()
             geo->connectInput(mat, 0);
         }
         curGroup->connectInput(geo, curSlot++);
-
-        // Bake Transforms is forced ON: the baked path is the consumer-verified
-        // one (probe-verified pixel-identical to the archive output).
-        if (KnobIPtr bk = geo->getKnobByName("bakeTransforms")) {
-            if (KnobBoolPtr bb = std::dynamic_pointer_cast<KnobBool>(bk)) {
-                bb->setValue(true);
-            }
-        }
-        geo->setPosition(px + 620, py + rowHeight * (double)(i + 1));
+        selection.push_back(geo);
         if (mat) {
-            mat->setPosition(px + 460, py + rowHeight * (double)(i + 1));
+            selection.push_back(mat);
+        }
+
+        // Bake Transforms is forced ON inside adoptSharedArchivePart (the
+        // baked path is the consumer-verified one, pixel-identical to the
+        // archive output).
+        {
+            const int col = (int)i / rowsPerCol;
+            const int row = (int)i % rowsPerCol;
+            const double gx = ox + (double)col * colW;
+            const double gy = oy + (double)row * gridRowH;
+            if (mat) {
+                mat->setPosition(gx, gy);
+            }
+            geo->setPosition(gx + 150.0, gy);
         }
     }
 
-    rootGroup->setPosition(px + 940, py);
+    app->progressEnd(thisNode);
+    if (canceled) {
+        setPersistentMessage(eMessageTypeWarning,
+            "Re-build Materials: canceled — the nodes created so far were kept.");
+    }
+
+    rootGroup->setPosition(rootGroupX, oy);
+
+    // Leave the rebuilt tree + its Backdrop selected so the user immediately
+    // sees the result (headless: no-op).
+    app->selectNodesInNodeGraph(selection);
+
     // No info PersistentMessage here: in the GUI an info PersistentMessage
     // pops a modal OK dialog after every rebuild (wedges scripted/bridge
     // sessions). Error paths above still report via setPersistentMessage.

@@ -5689,11 +5689,39 @@ Viewport3D::drawTransformNode(const SceneNode& sn) const
     if (sx < 1e-6f) sx = 1.0f;
     if (sy < 1e-6f) sy = 1.0f;
     if (sz < 1e-6f) sz = 1.0f;
-    // Axis lengths + diamond half-extents at a constant ~world size (locSize, with the
-    // diamond at the original 0.12/0.8 = 0.15 ratio), per-axis so non-uniform scale
-    // stays even.
-    const float diamond = locSize * 0.15f;
-    const float ax = locSize / sx,  ay = locSize / sy,  az = locSize / sz;
+    // Screen-space constant size: derive the world size that projects to a
+    // fixed pixel footprint at this node's depth, so locators no longer balloon
+    // into a viewport-spanning web when the model is large / zoomed out (and
+    // stay visible when zoomed in). `locSize` is now a relative multiplier on a
+    // ~55 px axis. Uses the live GL projection + model-view (the dispatch has
+    // already multiplied sn.worldMatrix in, so the node origin is at eye-space
+    // column 3) and the real viewport height in device pixels.
+    float desiredPx = 55.0f * std::max(0.05f, locSize);
+    float worldSize = locSize;
+    GLfloat mv[16], pr[16];
+    GLint vp[4];
+    glGetFloatv(GL_MODELVIEW_MATRIX, mv);
+    glGetFloatv(GL_PROJECTION_MATRIX, pr);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    const float viewHpx = std::max(1.0f, (float)vp[3]);
+    const float projY = std::max(1e-6f, std::fabs(pr[5]));
+    float worldPerPx;
+    if (pr[15] < 0.5f) {
+        // Perspective: world units per pixel grow with depth (camera looks -Z,
+        // so the origin's eye-space z is <= 0).
+        const float depth = std::max(1e-3f, -mv[14]);
+        worldPerPx = (2.0f * depth) / (viewHpx * projY);
+    } else {
+        // Orthographic: depth independent.
+        worldPerPx = 2.0f / (viewHpx * projY);
+    }
+    worldSize = desiredPx * worldPerPx;
+
+    // Axis lengths + diamond half-extents at that screen-constant world size
+    // (diamond at the original 0.12/0.8 = 0.15 ratio), per-axis so non-uniform
+    // scale stays even.
+    const float diamond = worldSize * 0.15f;
+    const float ax = worldSize / sx,  ay = worldSize / sy,  az = worldSize / sz;
     const float dx = diamond / sx,  dy = diamond / sy,  dz = diamond / sz;
 
     glLineWidth(lineW);

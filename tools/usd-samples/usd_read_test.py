@@ -65,6 +65,8 @@ def default_cases():
         {"file": "usd_zup_cube.usda", "parts": 1, "verts": 8, "faces": 6},
         {"file": "usd_nested.usda", "parts": 2, "verts": 16, "faces": 12},
         {"file": "usd_nomat.usda", "parts": 1, "verts": 8, "faces": 6},
+        {"file": "usd_anim_cube.usda", "parts": 1, "verts": 8, "faces": 6, "anim": True},
+        {"file": "usd_camera_lights.usda", "parts": 1, "verts": 8, "faces": 6},
     ]
 
 
@@ -116,6 +118,11 @@ def check(case, single):
                 problems.append("expected no material")
         elif "no material" in info:
             problems.append("material not applied")
+        if case.get("anim"):
+            if "| anim" not in info:
+                problems.append("expected '| anim' (time-sampled data not detected)")
+        elif "| anim" in info:
+            problems.append("unexpected '| anim' on a static asset")
     else:
         if "entries" not in info:
             problems.append("missing hierarchy entries")

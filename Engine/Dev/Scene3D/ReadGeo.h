@@ -284,6 +284,18 @@ private:
     // node that replicates the archive-mode output (ported from
     // ReadGeoArchive::rebuildMaterialsSet). Multi-emit mode only.
     void rebuildMaterialsSet();
+    // "Import Cameras" / "Import Lights": parse the USD file (a second,
+    // lightweight pass) and spawn one Camera3D / Light3D per imported object
+    // with its rest world transform baked onto the node, then wire everything
+    // — this ReadGeo plus the imported objects — into a single Scene3D.
+    void importUsdSceneObjects(bool wantCameras);
+    // Seed this (freshly created) node from an ALREADY-PARSED archive instead
+    // of re-reading the file: used by Re-build Materials so N part nodes share
+    // the parent's single parse. `partArchive` is a self-contained, minimal
+    // archive for one mesh part (its ancestor chain + that one mesh, sharing
+    // the MeshDataPtr). Static only (no Stage): rebuilt parts are rest-pose.
+    bool adoptSharedArchivePart(const GeoArchiveResult& partArchive,
+                                const std::string& filePath);
     // Build the MeshData for the current selection at `time` (caller holds
     // _meshMutex): merged = every mesh entry's evaluated vertices baked
     // through its world matrix, concatenated; single part = that part's

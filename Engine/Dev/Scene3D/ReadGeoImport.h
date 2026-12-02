@@ -231,6 +231,16 @@ struct GeoArchiveFrameEval
     std::vector<MeshDataPtr> deformed; // meshes.size() entries (may alias rest)
 };
 
+/** One non-geometry scene object (camera / light) discovered in the file, kept
+ *  only so the Archive Contents tree can list it (they are not emitted as
+ *  geometry). `type` is the authored prim type ("Camera", "SphereLight", ...). */
+struct GeoArchiveSceneObject
+{
+    std::string path;   // full prim path ("/root/Camera_002")
+    std::string name;   // leaf name (or prim type when the parser left it empty)
+    std::string type;   // prim type name
+};
+
 struct GeoArchiveResult
 {
     bool ok = false;
@@ -257,8 +267,17 @@ struct GeoArchiveResult
     std::vector<std::vector<int>> skinJoints;
     std::vector<std::vector<float>> skinIBMs;
     std::vector<GeoArchiveAnimData> anims;
+    // Cameras / lights present in the file (listed in the Archive Contents tree;
+    // not emitted as geometry). Empty for formats without the concept.
+    std::vector<GeoArchiveSceneObject> sceneObjects;
     double animTimeBegin = 0.0;   // source-space seconds of anims[0]
     double animTimeEnd = 0.0;
+    // True when the loader flipped every rest mesh's winding (reverseWinding
+    // knob). The per-frame evaluators rebuild deformed payloads from source
+    // data, so they must apply the same flip to stay consistent with the
+    // rest meshes (USD topology-rebuild path; glTF/FBX inherit it via the
+    // copied rest mesh).
+    bool reverseWinding = false;
 };
 
 /** glTF 2.0 archive import via cgltf. Implemented in ReadGeoArchiveGltf.cpp. */
@@ -310,21 +329,89 @@ void freeFbxArchiveScene(void* scene);
 /** USD (.usd / .usda / .usdc / .usdz) archive import via the vendored
  *  tinyusdz reader. Implemented in ReadGeoArchiveUsd.cpp.
  *
- *  Phase 1 is READ-ONLY and STATIC: the prim hierarchy is walked once into
- *  GeoArchiveResult (node entries + one mesh child per GeomMesh, bound
- *  UsdPreviewSurface factors) and the Stage is released immediately — no
- *  animation, skinning, morphs or retained USD scene. When Natron is built
- *  without NATRON_HAVE_USD the implementation returns ok=false with an
- *  explanatory error. */
-GeoArchiveResult loadUsdArchiveImport(const std::string& path);
+ *  READ-ONLY. The prim hierarchy is walked once into GeoArchiveResult (node
+ *  entries + one mesh child per GeomMesh, bound UsdPreviewSurface factors).
+ *  On success *outStage receives the live tinyusdz::Stage — the archive node
+ *  owns it (free with freeUsdStage) because per-frame animation evaluation
+ *  (time-sampled xformOps and mesh points) runs against it at render time.
+ *  When Natron is built without NATRON_HAVE_USD the implementation returns
+ *  ok=false with an explanatory error. */
+GeoArchiveResult loadUsdArchiveImport(const std::string& path, void** outStage);
 
-/** Evaluate one frame of the USD archive. Phase 1 is static: this replays
- *  each node's rest local matrix and aliases the rest meshes (srcTime and the
- *  morph override are ignored). Thread-safe (reads only `data`). */
-void evaluateUsdArchiveFrame(const GeoArchiveResult& data,
+/** Free a Stage handed out by loadUsdArchiveImport. Implemented in
+ *  ReadGeoArchiveUsd.cpp (keeps tinyusdz.hh out of this header). */
+void freeUsdStage(void* stage);
+
+/** Evaluate one frame of the USD archive: per-node local matrices from the
+ *  time-sampled xformOps and per-mesh vertex positions from time-sampled
+ *  `points`, sampled at `srcTime` (seconds; converted to USD time codes via
+ *  the stage's timeCodesPerSecond). Static prims replay their rest pose.
+ *  Returns false on evaluation failure (err filled). The morph override is
+ *  not consumed yet (USD blend shapes are a later phase). */
+bool evaluateUsdArchiveFrame(void* stage,
+                             const GeoArchiveResult& data,
                              double srcTime,
                              GeoArchiveFrameEval& out,
+                             std::string& err,
                              const GeoArchiveMorphOverride* morphOverride = NULL);
+
+// --- USD cameras & lights (ReadGeo "Import Cameras" / "Import Lights") -----
+//
+// A separate read-only pass over the same USD hierarchy that collects the
+// UsdGeomCamera / UsdLux light prims the geometry import deliberately prunes.
+// Each object carries its REST world matrix with the stage's metersPerUnit +
+// upAxis normalization already baked in (rootMatrix * parent chain), in
+// Natron's meters / Y-up convention — so ReadGeo can drop the decomposed
+// T/R straight onto a Camera3D / Light3D node and have it match the imported
+// geometry exactly. Lens/light attributes are sampled at the static rest time.
+
+enum GeoArchiveLightKind {
+    GEO_ARCHIVE_LIGHT_POINT = 0,
+    GEO_ARCHIVE_LIGHT_DISTANT = 1,
+    GEO_ARCHIVE_LIGHT_SPOT = 2,
+    GEO_ARCHIVE_LIGHT_AREA = 3,
+    GEO_ARCHIVE_LIGHT_DOME = 4,
+};
+
+struct GeoArchiveCameraData
+{
+    std::string path;        // prim full path ("/World/Camera")
+    std::string name;        // leaf name
+    float world[16];         // column-major rest world matrix (rootMatrix baked)
+    double focalLength = 50.0;   // mm
+    double hAperture = 20.955;   // mm (UsdGeomCamera default)
+    double vAperture = 15.2908;  // mm
+    double nearClip = 0.1;
+    double farClip = 1000000.0;
+    bool orthographic = false;
+};
+
+struct GeoArchiveLightData
+{
+    std::string path;
+    std::string name;
+    float world[16];
+    int kind = GEO_ARCHIVE_LIGHT_POINT;   // GeoArchiveLightKind
+    double color[3] = { 1.0, 1.0, 1.0 };
+    double intensity = 1.0;
+    double exposure = 0.0;         // EV
+    double radius = 0.5;           // sphere / disk / cylinder (meters-ish)
+    double width = 1.0;            // rect light
+    double height = 1.0;           // rect light
+    double length = 1.0;           // cylinder light (Y axis)
+    double angle = 45.0;           // spot cone / distant angular diameter (deg)
+};
+
+/** Parse `path` and collect its UsdGeomCamera prims + UsdLux light prims.
+ *  The Stage is opened and freed inside the call (the caller only wants the
+ *  rest-pose objects). Returns false with `err` filled on parse failure; a
+ *  valid file with no cameras/lights returns true with empty vectors.
+ *  When Natron is built without NATRON_HAVE_USD this returns false with an
+ *  explanatory error. */
+bool listUsdSceneObjects(const std::string& path,
+                         std::vector<GeoArchiveCameraData>* cameras,
+                         std::vector<GeoArchiveLightData>* lights,
+                         std::string& err);
 
 // --- shared per-frame runtime (GeoArchiveRuntime, ReadGeoImport.cpp) -------
 //
@@ -343,8 +430,9 @@ struct GeoArchiveRuntime
     // Archive data + format backend. Guarded by the owning node's data mutex.
     GeoArchiveResult data;
     void* fbxScene = NULL;    // live ufbx_scene when the file is .fbx (owned)
+    void* usdStage = NULL;    // live tinyusdz::Stage when the file is .usd* (owned)
     bool isFbx = false;
-    bool isUsd = false;       // file is .usd/.usda/.usdc/.usdz (static phase 1)
+    bool isUsd = false;       // file is .usd/.usda/.usdc/.usdz
     bool hasAnimation = false;
     double animTimeBegin = 0.0;
     double animTimeEnd = 0.0;
@@ -410,6 +498,13 @@ struct GeoArchiveRuntime
 private:
     mutable std::mutex frameMutex;
     mutable std::map<int, std::shared_ptr<const GeoArchiveFrameEval>> frameCache;
+    // Serializes the ACTUAL evaluation (not just the cache map). The GUI
+    // (viewport) and the render thread can request the same/other frames at
+    // the same time; the underlying parsers (tinyusdz Stage lookups,
+    // ufbx_evaluate_scene) are NOT thread-safe, so two concurrent evaluations
+    // on one runtime crashed. Order: acquire evalMutex first, then re-check
+    // frameMutex/cache (never the other way round).
+    mutable std::mutex evalMutex;
 };
 
 // --- helpers shared by the importers (ReadGeoImport.cpp) -------------------

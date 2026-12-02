@@ -4,7 +4,7 @@
  *
  * Natron is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
+ * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
  * Natron is distributed in the hope that it will be useful,
@@ -23,22 +23,28 @@
 // USD (.usd / .usda / .usdc / .usdz) ARCHIVE import for ReadGeo, backed by the
 // vendored tinyusdz reader (libs/tinyusdz, Apache-2.0).
 //
-// Phase 1 is READ-ONLY and STATIC: the file's prim hierarchy is walked once
-// into GeoArchiveResult (node entries with the composed local xform matrix,
-// one child mesh entry per GeomMesh), PBR factors come from the bound
-// UsdPreviewSurface shader, and the Stage is released right after the walk.
-// Because nothing references the Stage afterwards, evaluateUsdArchiveFrame
-// just replays the rest pose every frame.
+// READ-ONLY. The file's prim hierarchy is walked once into GeoArchiveResult
+// (node entries with the rest local xform matrix, one child mesh entry per
+// GeomMesh, PBR factors from the bound UsdPreviewSurface shader). The Stage
+// stays alive with the archive node so evaluateUsdArchiveFrame can re-sample
+// time-sampled xformOps and mesh `points` per rendered frame.
 //
 // Layout conversions:
 //  - tinyusdz matrix4d is ROW-major (translation in row 3, m[3][0..2]); the
 //    Natron column-major float[16] is its transpose.
 //  - stage metersPerUnit + upAxis are folded into GeoArchiveResult::rootMatrix
 //    so nodes and meshes stay in file space (the same convention FBX uses).
+//  - USD time codes are converted to Natron seconds: the stage's
+//    timeCodesPerSecond maps one time-code to 1/tps seconds, and the effective
+//    first time code (authored startTimeCode, else the first key) is aligned
+//    with Natron's first frame. GeoArchiveResult::animTimeBegin holds that
+//    offset in seconds; the evaluator rebuilds the time code from it.
 //
-// Deliberately out of scope for phase 1: animation, skinning, morph targets,
+// Still out of scope: skinning (UsdSkel), morph targets / blend shapes,
 // instancers, textures/UVTexture networks, GeomSubset multi-material splits,
 // camera/lights, NURBS/curves, references/payloads (load do_composition off).
+// Per-frame UV primvars are read when a mesh is rebuilt for topology change;
+// points-only deformation takes the fast path (copies the rest mesh).
 
 #include "ReadGeoImport.h"
 
@@ -47,6 +53,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -54,6 +62,7 @@
 #ifdef NATRON_HAVE_USD
 
 #include "tinyusdz.hh"
+#include "xform.hh"
 
 NATRON_NAMESPACE_ENTER
 
@@ -73,6 +82,8 @@ using tinyusdz::Shader;
 using tinyusdz::Stage;
 using tinyusdz::TypedAttributeWithFallback;
 using tinyusdz::UsdPreviewSurface;
+using tinyusdz::UsdUVTexture;
+using tinyusdz::Xformable;
 
 // Convert tinyusdz's row-vector matrix4d (translation in the last ROW,
 // m[3][0..2]) into Natron's column-vector, column-major float[16]
@@ -97,6 +108,61 @@ usdStaticValue(const TypedAttributeWithFallback<Animatable<T> >& a, T* out)
         return false;
     }
     return a.get_value().get(0.0, out);
+}
+
+// Resolve an asset reference (e.g. "textures/wall.jpg") against the USD file's
+// directory. Absolute paths are used as-is. Returns the path only when the file
+// exists on disk (an unusable path would otherwise become a broken knob value).
+std::string
+usdResolveAssetPath(const std::string& baseDir, const std::string& ref)
+{
+    if (ref.empty()) return std::string();
+    std::string p = ref;
+    // Strip surrounding @ signs (Sdf asset literal) if the parser kept them.
+    if (p.size() >= 2 && p.front() == '@' && p.back() == '@') {
+        p = p.substr(1, p.size() - 2);
+    }
+    const bool absolute = (!p.empty() && (p[0] == '/' || p[0] == '\\')) ||
+                          (p.size() >= 2 && p[1] == ':');
+    std::string full = absolute ? p
+                                : (baseDir.empty() ? p : (baseDir + "/" + p));
+    std::ifstream in(full.c_str(), std::ios::binary);
+    if (in.good()) {
+        return full;
+    }
+    return std::string();
+}
+
+// Follow a shader input's connection(s) to a UsdUVTexture and return its
+// resolved `file` path (empty when the input is a constant, not connected, or
+// the source is not a UV texture).
+std::string
+usdConnectedTextureFile(const Stage& stage, const std::vector<Path>& conns,
+                        const std::string& baseDir)
+{
+    if (conns.empty()) return std::string();
+    const std::string shaderPath = conns.front().prim_part();
+    if (shaderPath.empty()) return std::string();
+    const Prim* p = NULL;
+    if (!stage.find_prim_at_path(Path(shaderPath, ""), p) || !p) {
+        return std::string();
+    }
+    // The connected prim is typed "Shader"; its concrete struct (UsdUVTexture)
+    // lives in Shader::value - same pattern as usdResolvePreviewSurface.
+    const Shader* sh = p->as<Shader>();
+    const UsdUVTexture* tex = sh ? sh->value.as<UsdUVTexture>() : NULL;
+    if (!tex || !tex->file.authored() || tex->file.is_blocked()) {
+        return std::string();
+    }
+    // tex->file is a plain TypedAttribute, whose get_value() is an optional.
+    const nonstd::optional<Animatable<tinyusdz::value::AssetPath> > pv =
+        tex->file.get_value();
+    if (!pv) return std::string();
+    tinyusdz::value::AssetPath ap;
+    if (!pv.value().get(0.0, &ap)) {
+        return std::string();
+    }
+    return usdResolveAssetPath(baseDir, ap.GetAssetPath());
 }
 
 // Build a 4x4 column-major root matrix converting the stage's authored units
@@ -182,15 +248,18 @@ usdResolvePreviewSurface(const Stage& stage, const GeomMesh& mesh)
     return shader->value.as<UsdPreviewSurface>();
 }
 
-// Fill a GeoImportMaterial from a UsdPreviewSurface's scalar/color factors.
-// Texture/UVTexture networks are not followed in phase 1.
+// Fill a GeoImportMaterial from a UsdPreviewSurface: scalar/color factors plus
+// the texture maps reached by following each input's connection to a
+// UsdUVTexture (resolved against the USD file's directory).
 void
-usdFillMaterial(GeoImportMaterial& mat, const UsdPreviewSurface& ps)
+usdFillMaterial(GeoImportMaterial& mat, const UsdPreviewSurface& ps,
+                const Stage& stage, const std::string& baseDir)
 {
     mat.present = true;
 
     tinyusdz::value::color3f col;
-    if (usdStaticValue(ps.diffuseColor, &col)) {
+    const bool diffuseAuthored = usdStaticValue(ps.diffuseColor, &col);
+    if (diffuseAuthored) {
         mat.baseColor[0] = col.r;
         mat.baseColor[1] = col.g;
         mat.baseColor[2] = col.b;
@@ -216,13 +285,77 @@ usdFillMaterial(GeoImportMaterial& mat, const UsdPreviewSurface& ps)
             mat.specular = (spec.r + spec.g + spec.b) / 3.0;
         }
     }
+
+    // --- Texture networks (UsdPreviewSurface inputs connected to UsdUVTexture)
+    // Follow each input's connection to a UsdUVTexture and resolve its file.
+    const std::string diffuseTex =
+        usdConnectedTextureFile(stage, ps.diffuseColor.get_connections(), baseDir);
+    if (!diffuseTex.empty()) {
+        mat.diffuseMapPath = diffuseTex;
+        // No scalar tint authored alongside the connection: use white so the
+        // texture is not multiplied down by the 0.8 default base color.
+        if (!diffuseAuthored) {
+            mat.baseColor[0] = mat.baseColor[1] = mat.baseColor[2] = 1.0;
+        }
+    }
+
+    // Normal maps: only accept textures whose FILENAME looks like a normal map.
+    // Some assets wire AO/roughness images into `inputs:normal`, and feeding
+    // those as tangent-space normals produces sharp black shading artifacts.
+    // Real normal maps (name contains normal/nrm/bump) are imported normally.
+    {
+        const std::string normalTex =
+            usdConnectedTextureFile(stage, ps.normal.get_connections(), baseDir);
+        if (!normalTex.empty() && normalTex != diffuseTex) {
+            std::string low = normalTex;
+            std::transform(low.begin(), low.end(), low.begin(),
+                           [](unsigned char c) { return (char)std::tolower(c); });
+            if (low.find("normal") != std::string::npos ||
+                low.find("_nrm") != std::string::npos ||
+                low.find("_norm") != std::string::npos ||
+                low.find("norm_") != std::string::npos ||
+                low.find("bump") != std::string::npos) {
+                mat.normalMapPath = normalTex;
+            }
+        }
+    }
+
+    const std::string roughTex =
+        usdConnectedTextureFile(stage, ps.roughness.get_connections(), baseDir);
+    const std::string metalTex =
+        usdConnectedTextureFile(stage, ps.metallic.get_connections(), baseDir);
+    if (!roughTex.empty() && roughTex == metalTex) {
+        // Packed metallic-roughness texture: G=roughness, B=metallic.
+        mat.metallicRoughnessMapPath = roughTex;
+        mat.ormMetallicEnabled = true;
+    } else if (!roughTex.empty()) {
+        // Grayscale roughness map (G channel is the value); metallic stays the
+        // scalar factor.
+        mat.metallicRoughnessMapPath = roughTex;
+        mat.ormMetallicEnabled = false;
+    } else if (!metalTex.empty()) {
+        mat.metallicRoughnessMapPath = metalTex;
+        mat.ormMetallicEnabled = true;
+    }
+
+    const std::string opacityTex =
+        usdConnectedTextureFile(stage, ps.opacity.get_connections(), baseDir);
+    if (!opacityTex.empty()) {
+        if (opacityTex == diffuseTex) {
+            // Opacity carried by the base-color texture's own alpha channel.
+            mat.textureUsesAlpha = true;
+        } else {
+            mat.opacityMapPath = opacityTex;
+        }
+    }
 }
 
 // Index of the material for a mesh prim, de-duplicating by material prim path.
 int
 usdMaterialIndex(const Stage& stage, const GeomMesh& mesh,
                  std::vector<GeoImportMaterial>* materials,
-                 std::map<std::string, int>* byPath)
+                 std::map<std::string, int>* byPath,
+                 const std::string& baseDir)
 {
     if (!mesh.materialBinding.has_value()) {
         return -1;
@@ -242,29 +375,29 @@ usdMaterialIndex(const Stage& stage, const GeomMesh& mesh,
     }
 
     GeoImportMaterial mat;
-    usdFillMaterial(mat, *ps);
+    usdFillMaterial(mat, *ps, stage, baseDir);
     // Name the shader after the material prim so Cryptomatte's per-material
     // layer matches the file.
     const Prim* matPrim = NULL;
     if (stage.find_prim_at_path(Path(matPath, ""), matPrim) && matPrim) {
         mat.name = matPrim->element_name();
     }
-
     const int idx = (int)materials->size();
     materials->push_back(mat);
     (*byPath)[matPath] = idx;
     return idx;
 }
 
-// Build a MeshData from a GeomMesh: n-gon faces, per-corner UVs, optional
-// left-handed winding flip. Returns false when the mesh has no usable points
-// or faces.
+// Build a MeshData from a GeomMesh at time `t`: n-gon faces, per-corner UVs,
+// optional left-handed winding flip. Returns false when the mesh has no usable
+// points or faces.
 bool
-usdBuildMesh(const GeomMesh& gm, MeshData* mesh)
+usdBuildMesh(const GeomMesh& gm, MeshData* mesh, double t)
 {
-    const std::vector<tinyusdz::value::point3f> pts = gm.get_points();
-    const std::vector<int32_t> counts = gm.get_faceVertexCounts();
-    const std::vector<int32_t> indices = gm.get_faceVertexIndices();
+    const std::vector<tinyusdz::value::point3f> pts =
+        gm.get_points(t, tinyusdz::value::TimeSampleInterpolationType::Linear);
+    const std::vector<int32_t> counts = gm.get_faceVertexCounts(t);
+    const std::vector<int32_t> indices = gm.get_faceVertexIndices(t);
     if (pts.empty() || counts.empty() || indices.empty()) {
         return false;
     }
@@ -292,17 +425,19 @@ usdBuildMesh(const GeomMesh& gm, MeshData* mesh)
     std::string pvErr;
     if (gm.get_primvar("st", &stPv, &pvErr) && stPv.has_value()) {
         std::vector<tinyusdz::value::texcoord2f> flat;
-        bool ok = stPv.flatten_with_indices(&flat);
+        bool ok = stPv.flatten_with_indices(
+            t, &flat, tinyusdz::value::TimeSampleInterpolationType::Linear);
         if (!ok) {
             std::vector<tinyusdz::value::float2> flat2;
-            ok = stPv.flatten_with_indices(&flat2);
+            ok = stPv.flatten_with_indices(
+                t, &flat2, tinyusdz::value::TimeSampleInterpolationType::Linear);
             if (ok) {
                 flat.reserve(flat2.size());
                 for (std::size_t i = 0; i < flat2.size(); ++i) {
-                    tinyusdz::value::texcoord2f t;
-                    t.s = flat2[i][0];
-                    t.t = flat2[i][1];
-                    flat.push_back(t);
+                    tinyusdz::value::texcoord2f tc;
+                    tc.s = flat2[i][0];
+                    tc.t = flat2[i][1];
+                    flat.push_back(tc);
                 }
             }
         }
@@ -413,7 +548,7 @@ usdBuildMesh(const GeomMesh& gm, MeshData* mesh)
 
 // True when this prim or any descendant is a GeomMesh. Used to prune
 // Material/Shader/camera/light subtrees, which are not part of the imported
-// geometry hierarchy in phase 1.
+// geometry hierarchy.
 bool
 usdSubtreeHasMesh(const Prim& prim)
 {
@@ -429,6 +564,34 @@ usdSubtreeHasMesh(const Prim& prim)
     return false;
 }
 
+// Declared later (cameras/lights section); used here to tag light prims.
+bool usdIsLightTypeName(const std::string& t);
+
+// Collect camera / light prims (with full paths) for the Archive Contents
+// tree. These are pruned from the geometry walk, so list them separately here.
+void
+usdCollectSceneObjectsRec(const Prim& prim, const std::string& parentPath,
+                          std::vector<GeoArchiveSceneObject>* out)
+{
+    const std::string leaf = prim.element_name();
+    const std::string type = prim.prim_type_name();
+    const std::string name = leaf.empty() ? type : leaf;
+    const std::string full = parentPath.empty() ? ("/" + name)
+                                                : (parentPath + "/" + name);
+    if (type == "Camera" || usdIsLightTypeName(type)) {
+        GeoArchiveSceneObject o;
+        o.path = full;
+        o.name = name;
+        o.type = type;
+        out->push_back(o);
+        return;
+    }
+    const std::vector<Prim>& kids = prim.children();
+    for (std::size_t c = 0; c < kids.size(); ++c) {
+        usdCollectSceneObjectsRec(kids[c], full, out);
+    }
+}
+
 // Depth-first walk of the stage's root prims: one transform node entry per
 // prim, plus a mesh child entry per GeomMesh (same shape as the glTF/FBX
 // archives). Parents always precede children.
@@ -440,6 +603,7 @@ struct UsdWalk
     std::vector<GeoImportMaterial>* materials;
     std::map<std::string, int>* materialByPath;
     int* skippedPrims;
+    std::string baseDir;   // directory of the USD file (texture resolution)
 
     void run(const Prim& prim, int parentEntryIdx, const std::string& parentPath)
     {
@@ -480,8 +644,8 @@ struct UsdWalk
             tinyusdz::GetLocalTransform(prim, &resetStack);
         usdMatToColumnMajor(local, nd.localMatrix);
         if (resetStack) {
-            // !resetXformStack! is rare; phase 1 treats it as a normal local
-            // (the parent chain still composes). Note it for diagnostics.
+            // !resetXformStack! is rare; treated as a normal local (the parent
+            // chain still composes). Note it for diagnostics.
             if (std::getenv("NATRON_DEBUG_GEOIO")) {
                 std::fprintf(stderr, "[GEOIO-USD] prim '%s' has resetXformStack\n",
                              fullPath.c_str());
@@ -493,13 +657,13 @@ struct UsdWalk
 
         if (gm) {
             MeshDataPtr meshPtr(new MeshData());
-            if (usdBuildMesh(*gm, meshPtr.get())) {
+            if (usdBuildMesh(*gm, meshPtr.get(), tinyusdz::value::TimeCode::Default())) {
                 GeoArchiveMeshData md;
                 md.mesh = meshPtr;
                 md.materialIndex = -1;
                 if (stage) {
                     md.materialIndex = usdMaterialIndex(*stage, *gm, materials,
-                                                       materialByPath);
+                                                       materialByPath, baseDir);
                 }
                 const int meshIdx = (int)meshes->size();
                 meshes->push_back(md);
@@ -527,17 +691,140 @@ struct UsdWalk
     }
 };
 
+// --- animation time-range discovery ----------------------------------------
+
+struct UsdAnimRange
+{
+    bool any = false;
+    double mn = 0.0;
+    double mx = 0.0;
+
+    void add(double t)
+    {
+        if (!any) {
+            any = true;
+            mn = mx = t;
+        } else {
+            if (t < mn) mn = t;
+            if (t > mx) mx = t;
+        }
+    }
+};
+
+// Add a TypedAttribute<Animatable<T>>'s time-sample times to the range.
+template <typename T>
+void
+usdGatherAttrTimes(const tinyusdz::TypedAttribute<Animatable<T> >& a, UsdAnimRange* range)
+{
+    if (!a.authored() || a.is_blocked() || a.is_connection()) {
+        return;
+    }
+    const nonstd::optional<Animatable<T> > pv = a.get_value();
+    if (!pv || !pv.value().has_timesamples()) {
+        return;
+    }
+    const std::vector<typename tinyusdz::TypedTimeSamples<T>::Sample>& samples =
+        pv.value().get_timesamples().get_samples();
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        range->add(samples[i].t);
+    }
+}
+
+// Add GeomPrimvar time-sample times to the range.
+void
+usdGatherPrimvarTimes(const GeomPrimvar& pv, UsdAnimRange* range)
+{
+    const tinyusdz::primvar::PrimVar& var = pv.get_attribute().get_var();
+    if (!var.has_timesamples()) {
+        return;
+    }
+    const std::vector<tinyusdz::value::TimeSamples::Sample>& samples =
+        var.ts_raw().get_samples();
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        range->add(samples[i].t);
+    }
+}
+
+// Recursively gather time-sample times from xformOps and mesh data.
+void
+usdGatherAnimRange(const Prim& prim, UsdAnimRange* range)
+{
+    const Xformable* xf = NULL;
+    if (tinyusdz::CastToXformable(prim, &xf) && xf) {
+        for (std::size_t i = 0; i < xf->xformOps.size(); ++i) {
+            const nonstd::optional<tinyusdz::value::TimeSamples> ts =
+                xf->xformOps[i].get_timesamples();
+            if (ts) {
+                const std::vector<tinyusdz::value::TimeSamples::Sample>& samples =
+                    ts.value().get_samples();
+                for (std::size_t s = 0; s < samples.size(); ++s) {
+                    range->add(samples[s].t);
+                }
+            }
+        }
+    }
+
+    if (const GeomMesh* gm = prim.as<GeomMesh>()) {
+        usdGatherAttrTimes(gm->points, range);
+        usdGatherAttrTimes(gm->faceVertexCounts, range);
+        usdGatherAttrTimes(gm->faceVertexIndices, range);
+        GeomPrimvar stPv;
+        std::string pvErr;
+        if (gm->get_primvar("st", &stPv, &pvErr) && stPv.has_value()) {
+            usdGatherPrimvarTimes(stPv, range);
+        }
+    }
+
+    const std::vector<Prim>& kids = prim.children();
+    for (std::size_t c = 0; c < kids.size(); ++c) {
+        usdGatherAnimRange(kids[c], range);
+    }
+}
+
+// True when the attribute carries animated (time-sampled) data.
+template <typename T>
+bool
+usdAttrAnimated(const tinyusdz::TypedAttribute<Animatable<T> >& a)
+{
+    if (!a.authored() || a.is_blocked() || a.is_connection()) {
+        return false;
+    }
+    const nonstd::optional<Animatable<T> > pv = a.get_value();
+    return pv && pv.value().has_timesamples();
+}
+
+// True when a geometry prim needs a per-frame payload rebuild (points or
+// topology/UV animation). Xform-only animation is handled by the node locals.
+bool
+usdMeshPayloadAnimated(const GeomMesh& gm)
+{
+    if (usdAttrAnimated(gm.points) ||
+        usdAttrAnimated(gm.faceVertexCounts) ||
+        usdAttrAnimated(gm.faceVertexIndices)) {
+        return true;
+    }
+    GeomPrimvar stPv;
+    std::string pvErr;
+    if (gm.get_primvar("st", &stPv, &pvErr) && stPv.has_value()) {
+        if (stPv.get_attribute().get_var().has_timesamples()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // anonymous namespace
 
 // --- parsing ---------------------------------------------------------------
 
 GeoArchiveResult
-loadUsdArchiveImport(const std::string& path)
+loadUsdArchiveImport(const std::string& path, void** outStage)
 {
     GeoArchiveResult result;
+    if (outStage) *outStage = NULL;
 
     tinyusdz::USDLoadOptions options;
-    options.load_assets = false;      // no textures in phase 1
+    options.load_assets = false;      // no textures yet
     options.do_composition = false;   // do not pull references/payloads
     options.max_memory_limit_in_mb = 16384;
 
@@ -575,10 +862,19 @@ loadUsdArchiveImport(const std::string& path)
     walk.materials = &result.materials;
     walk.materialByPath = &materialByPath;
     walk.skippedPrims = &skipped;
+    {
+        const std::size_t slash = path.find_last_of("/\\");
+        walk.baseDir = (slash == std::string::npos) ? std::string()
+                                                    : path.substr(0, slash);
+    }
 
     const std::vector<Prim>& roots = stage.root_prims();
     for (std::size_t i = 0; i < roots.size(); ++i) {
         walk.run(roots[i], -1, "");
+    }
+    // Cameras / lights for the Archive Contents tree (not geometry).
+    for (std::size_t i = 0; i < roots.size(); ++i) {
+        usdCollectSceneObjectsRec(roots[i], "", &result.sceneObjects);
     }
 
     if (result.meshes.empty() && skipped == 0) {
@@ -586,37 +882,473 @@ loadUsdArchiveImport(const std::string& path)
         return result;
     }
 
+    // Animation time range + Natron-seconds offset. The stage's time codes are
+    // mapped through timeCodesPerSecond; the first sampled time code (or the
+    // authored startTimeCode) becomes Natron's first frame. animTimeBegin
+    // stores that offset in seconds so the evaluator rebuilds the time code.
+    double tps = 24.0;
+    if (stage.metas().timeCodesPerSecond.authored()) {
+        const double v = stage.metas().timeCodesPerSecond.get_value();
+        if (v > 1e-9) tps = v;
+    }
+    UsdAnimRange range;
+    for (std::size_t i = 0; i < roots.size(); ++i) {
+        usdGatherAnimRange(roots[i], &range);
+    }
+    if (range.any) {
+        double startTC = range.mn;
+        if (stage.metas().startTimeCode.authored()) {
+            startTC = stage.metas().startTimeCode.get_value();
+        }
+        double endTC = range.mx;
+        if (stage.metas().endTimeCode.authored()) {
+            const double v = stage.metas().endTimeCode.get_value();
+            if (std::isfinite(v)) endTC = v;
+        }
+        if (endTC < startTC) endTC = range.mx;
+        result.animTimeBegin = startTC / tps;
+        result.animTimeEnd = endTC / tps;
+    }
+
     if (std::getenv("NATRON_DEBUG_GEOIO")) {
         std::fprintf(stderr,
                      "[GEOIO-USD] parse '%s': nodes=%d meshes=%d materials=%d "
-                     "skippedMeshes=%d rootMatrix=present\n",
+                     "skippedMeshes=%d tps=%.3f anim=[%.4f..%.4f] rootMatrix=present\n",
                      path.c_str(), (int)result.nodes.size(),
-                     (int)result.meshes.size(), (int)result.materials.size(), skipped);
+                     (int)result.meshes.size(), (int)result.materials.size(), skipped,
+                     tps, result.animTimeBegin, result.animTimeEnd);
+    }
+
+    // Hand the Stage to the caller (the archive node owns it and keeps it alive
+    // for per-frame animation evaluation).
+    if (outStage) {
+        Stage* kept = new Stage();
+        *kept = std::move(stage);
+        *outStage = kept;
     }
 
     result.ok = true;
     return result;
 }
 
-// --- frame evaluation ------------------------------------------------------
+// --- cameras & lights discovery --------------------------------------------
+
+namespace {
+
+// Common UsdLux light inputs (color / intensity / exposure) live on both
+// BoundableLight and NonboundableLight with identical member names - the
+// concrete light structs derive from one of them, so this template reads them
+// without caring which base a given prim uses.
+template <typename L>
+void
+usdFillLightCommon(const L* lt, GeoArchiveLightData& l)
+{
+    if (!lt) return;
+    tinyusdz::value::color3f col;
+    if (usdStaticValue(lt->color, &col)) {
+        l.color[0] = col.r;
+        l.color[1] = col.g;
+        l.color[2] = col.b;
+    }
+    float f = 0.f;
+    if (usdStaticValue(lt->intensity, &f)) l.intensity = f;
+    if (usdStaticValue(lt->exposure, &f)) l.exposure = f;
+}
 
 void
-evaluateUsdArchiveFrame(const GeoArchiveResult& data,
-                        double /*srcTime*/,
+usdFillCamera(const tinyusdz::GeomCamera& cam, const std::string& name,
+              const float world[16], double metersPerUnit,
+              GeoArchiveCameraData& c)
+{
+    c.name = name;
+    std::memcpy(c.world, world, sizeof(c.world));
+    const double mpu = metersPerUnit > 1e-9 ? metersPerUnit : 1.0;
+
+    float f = 0.f, ha = 0.f, va = 0.f;
+    const bool af = usdStaticValue(cam.focalLength, &f) && f > 1e-9f;
+    const bool ah = usdStaticValue(cam.horizontalAperture, &ha) && ha > 1e-9f;
+    const bool av = usdStaticValue(cam.verticalAperture, &va) && va > 1e-9f;
+
+    // UsdGeomCamera documents lens values in millimetres, but some exporters
+    // write SCENE UNITS instead (e.g. this classroom USD: focal 0.25, hAp
+    // 0.32, vAp 0.18 = metres). A sub-1.0 focal length is never a real mm
+    // lens. Only the focal/aperture RATIO drives the angle of view, so instead
+    // of scaling by metres (which yields absurd 250/320/180 mm numbers) we
+    // re-express the lens on a standard 24.576 mm film back: the FOV is
+    // identical and the numbers are realistic (classroom -> 19.2 / 24.576 /
+    // 13.824 mm, i.e. a wide room lens, not a telephoto).
+    if (af && f < 1.0f && ah && ha > 1e-6f) {
+        const double ratioF = (double)f / (double)ha;
+        const double ratioV = av ? ((double)va / (double)ha) : 0.5625;
+        const double stdH = 24.576;
+        c.hAperture = stdH;
+        c.vAperture = stdH * ratioV;
+        c.focalLength = stdH * ratioF;
+    } else if (af && f < 1.0f) {
+        // Aperture not authored: fall back to the node defaults + the ratio
+        // is unknowable, so use a normal 50 mm lens.
+        c.focalLength = 50.0;
+        c.hAperture = 24.576;
+        c.vAperture = 24.576 * 0.5625;
+    } else {
+        if (af) c.focalLength = f;
+        if (ah) c.hAperture = ha;
+        if (av) c.vAperture = va;
+    }
+    (void)mpu; // lens is unit-normalised above; clips still use it below
+
+    // clippingRange is in scene units -> Natron world is metres (rootMatrix
+    // already scales geometry by metersPerUnit).
+    tinyusdz::value::float2 cr;
+    cr[0] = 0.1f;
+    cr[1] = 1000000.0f;
+    if (usdStaticValue(cam.clippingRange, &cr)) {
+        if (cr[0] > 0.0f) c.nearClip = (double)cr[0] * mpu;
+        if (cr[1] > cr[0]) c.farClip = (double)cr[1] * mpu;
+    }
+    tinyusdz::GeomCamera::Projection proj = tinyusdz::GeomCamera::Projection::Perspective;
+    if (usdStaticValue(cam.projection, &proj)) {
+        c.orthographic = (proj == tinyusdz::GeomCamera::Projection::Orthographic);
+    }
+    if (std::getenv("NATRON_DEBUG_GEOIO")) {
+        std::fprintf(stderr,
+                     "[GEOIO-USD-CAM] '%s' auth(f=%d ha=%d va=%d) raw f=%.6f "
+                     "ha=%.6f va=%.6f -> mm f=%.2f ha=%.2f va=%.2f ortho=%d\n",
+                     name.c_str(), (int)cam.focalLength.authored(),
+                     (int)cam.horizontalAperture.authored(),
+                     (int)cam.verticalAperture.authored(),
+                     af ? f : -1.f, ah ? ha : -1.f, av ? va : -1.f,
+                     c.focalLength, c.hAperture, c.vAperture,
+                     (int)c.orthographic);
+    }
+}
+
+void
+usdFillLight(const Prim& prim, const std::string& name, const float world[16],
+             GeoArchiveLightData& l)
+{
+    l.name = name;
+    std::memcpy(l.world, world, sizeof(l.world));
+    const std::string typeName = prim.prim_type_name();
+    float f = 0.f;
+    if (typeName == "RectLight") {
+        l.kind = GEO_ARCHIVE_LIGHT_AREA;
+        const tinyusdz::RectLight* p = prim.as<tinyusdz::RectLight>();
+        if (p) {
+            usdFillLightCommon(p, l);
+            if (usdStaticValue(p->width, &f) && f > 1e-6f) l.width = f;
+            if (usdStaticValue(p->height, &f) && f > 1e-6f) l.height = f;
+        }
+    } else if (typeName == "DistantLight") {
+        l.kind = GEO_ARCHIVE_LIGHT_DISTANT;
+        const tinyusdz::DistantLight* p = prim.as<tinyusdz::DistantLight>();
+        if (p) {
+            usdFillLightCommon(p, l);
+            if (usdStaticValue(p->angle, &f) && f > 0.0f) l.angle = f;
+        }
+    } else if (typeName == "DomeLight") {
+        l.kind = GEO_ARCHIVE_LIGHT_DOME;
+        if (const tinyusdz::DomeLight* p = prim.as<tinyusdz::DomeLight>()) usdFillLightCommon(p, l);
+    } else if (typeName == "DiskLight") {
+        l.kind = GEO_ARCHIVE_LIGHT_POINT;
+        const tinyusdz::DiskLight* p = prim.as<tinyusdz::DiskLight>();
+        if (p) {
+            usdFillLightCommon(p, l);
+            if (usdStaticValue(p->radius, &f) && f > 1e-6f) l.radius = f;
+        }
+    } else if (typeName == "CylinderLight") {
+        l.kind = GEO_ARCHIVE_LIGHT_POINT;
+        const tinyusdz::CylinderLight* p = prim.as<tinyusdz::CylinderLight>();
+        if (p) {
+            usdFillLightCommon(p, l);
+            if (usdStaticValue(p->radius, &f) && f > 1e-6f) l.radius = f;
+            if (usdStaticValue(p->length, &f) && f > 1e-6f) l.length = f;
+        }
+    } else {
+        // SphereLight and any other UsdLux prim (Geometry/Portal/Plugin) fall
+        // back to a point light with the common inputs where reachable.
+        l.kind = GEO_ARCHIVE_LIGHT_POINT;
+        const tinyusdz::SphereLight* p = prim.as<tinyusdz::SphereLight>();
+        if (p) {
+            usdFillLightCommon(p, l);
+            if (usdStaticValue(p->radius, &f) && f > 1e-6f) l.radius = f;
+        }
+    }
+}
+
+// UsdLux light prim type names. Detected by NAME rather than
+// tinyusdz::IsLightPrim(prim): the vendored parser assigns RectLight the wrong
+// internal type-id (it falls outside TYPE_ID_LUX_BEGIN..END), so the
+// type-id range check misses it even though the prim_type_name is correct.
+bool
+usdIsLightTypeName(const std::string& t)
+{
+    return t == "SphereLight" || t == "DiskLight" || t == "RectLight" ||
+           t == "CylinderLight" || t == "DistantLight" || t == "DomeLight" ||
+           t == "GeometryLight" || t == "PortalLight" || t == "PluginLight";
+}
+
+// Depth-first walk composing each prim's rest world matrix as
+// rootMatrix * local(root) * ... * local(prim) - the same chain arithmetic
+// GeoArchiveRuntime::worldMatrixAt uses, so imported cameras/lights land
+// exactly where the geometry imported by the same file sits.
+struct UsdSceneObjWalk
+{
+    std::vector<GeoArchiveCameraData>* cameras;
+    std::vector<GeoArchiveLightData>* lights;
+    double metersPerUnit = 1.0;
+
+    void run(const Prim& prim, const float parentWorld[16])
+    {
+        bool resetStack = false;
+        const tinyusdz::value::matrix4d lm =
+            tinyusdz::GetLocalTransform(prim, &resetStack);
+        float local[16];
+        usdMatToColumnMajor(lm, local);
+        float world[16];
+        geoArchiveMatMul(parentWorld, local, world);
+
+        // element_name may be empty for some light structs in tinyusdz
+        // (DistantLight); leave it empty and let ReadGeo synthesize a label.
+        const std::string name = prim.element_name();
+        const std::string typeName = prim.prim_type_name();
+
+        if (std::getenv("NATRON_DEBUG_GEOIO")) {
+            std::fprintf(stderr,
+                         "[GEOIO-USD] prim name='%s' type='%s' isLight=%d\n",
+                         name.c_str(), typeName.c_str(),
+                         (int)usdIsLightTypeName(typeName));
+        }
+
+        if (cameras) {
+            if (typeName == "Camera") {
+                if (const tinyusdz::GeomCamera* cam =
+                        prim.as<tinyusdz::GeomCamera>()) {
+                    GeoArchiveCameraData c;
+                    usdFillCamera(*cam, name, world, metersPerUnit, c);
+                    cameras->push_back(c);
+                }
+            }
+        }
+        if (lights && usdIsLightTypeName(typeName)) {
+            GeoArchiveLightData l;
+            usdFillLight(prim, name, world, l);
+            lights->push_back(l);
+        }
+
+        const std::vector<Prim>& kids = prim.children();
+        for (std::size_t c = 0; c < kids.size(); ++c) {
+            run(kids[c], world);
+        }
+    }
+};
+
+} // anonymous namespace
+
+bool
+listUsdSceneObjects(const std::string& path,
+                    std::vector<GeoArchiveCameraData>* cameras,
+                    std::vector<GeoArchiveLightData>* lights,
+                    std::string& err)
+{
+    err.clear();
+    if (cameras) cameras->clear();
+    if (lights) lights->clear();
+
+    tinyusdz::USDLoadOptions options;
+    options.load_assets = false;
+    options.do_composition = false;
+    options.max_memory_limit_in_mb = 16384;
+
+    Stage stage;
+    std::string warn;
+    std::string parseErr;
+    if (!tinyusdz::LoadUSDFromFile(path, &stage, &warn, &parseErr, options)) {
+        err = "tinyusdz failed to parse the USD file";
+        if (!parseErr.empty()) err += ": " + parseErr;
+        else if (!warn.empty()) err += ": " + warn;
+        return false;
+    }
+
+    float root[16];
+    usdBuildRootMatrix(stage, root);
+
+    UsdSceneObjWalk walk;
+    walk.cameras = cameras;
+    walk.lights = lights;
+    walk.metersPerUnit = 1.0;
+    if (stage.metas().metersPerUnit.authored()) {
+        const double v = stage.metas().metersPerUnit.get_value();
+        if (v > 1e-9) walk.metersPerUnit = v;
+    }
+    const std::vector<Prim>& roots = stage.root_prims();
+    for (std::size_t i = 0; i < roots.size(); ++i) {
+        walk.run(roots[i], root);
+    }
+
+    if (std::getenv("NATRON_DEBUG_GEOIO")) {
+        std::fprintf(stderr, "[GEOIO-USD] scene objects '%s': cameras=%d lights=%d\n",
+                     path.c_str(), cameras ? (int)cameras->size() : 0,
+                     lights ? (int)lights->size() : 0);
+    }
+    return true;
+}
+
+// --- frame evaluation ------------------------------------------------------
+
+bool
+evaluateUsdArchiveFrame(void* stagePtr,
+                        const GeoArchiveResult& data,
+                        double srcTime,
                         GeoArchiveFrameEval& out,
+                        std::string& err,
                         const GeoArchiveMorphOverride* /*morphOverride*/)
 {
+    err.clear();
+    Stage* stage = (Stage*)stagePtr;
+
+    // Rebuild the USD time code from Natron seconds: animTimeBegin holds the
+    // effective first time code (in seconds), tps converts time codes to
+    // seconds. t=first-frame => first sampled time code.
+    double tps = 24.0;
+    if (stage && stage->metas().timeCodesPerSecond.authored()) {
+        const double v = stage->metas().timeCodesPerSecond.get_value();
+        if (v > 1e-9) tps = v;
+    }
+    const double tc = (data.animTimeBegin + srcTime) * tps;
+
     const std::size_t nNodes = data.nodes.size();
     out.nodeLocals.resize(nNodes * 16);
     for (std::size_t i = 0; i < nNodes; ++i) {
-        std::memcpy(&out.nodeLocals[i * 16], data.nodes[i].localMatrix,
-                    16 * sizeof(float));
+        const GeoArchiveNodeData& nd = data.nodes[i];
+        float* local = &out.nodeLocals[i * 16];
+
+        if (nd.isMesh) {
+            // Mesh child entries are rigid: vertex deformation rides in the
+            // mesh payload, the local stays identity.
+            std::memcpy(local, nd.localMatrix, 16 * sizeof(float));
+            continue;
+        }
+
+        bool evaluated = false;
+        if (stage) {
+            const Prim* prim = NULL;
+            if (stage->find_prim_at_path(Path(nd.fullPath, ""), prim) && prim) {
+                bool resetStack = false;
+                const tinyusdz::value::matrix4d m = tinyusdz::GetLocalTransform(
+                    *prim, &resetStack, tc,
+                    tinyusdz::value::TimeSampleInterpolationType::Linear);
+                usdMatToColumnMajor(m, local);
+                evaluated = true;
+            }
+        }
+        if (!evaluated) {
+            std::memcpy(local, nd.localMatrix, 16 * sizeof(float));
+        }
     }
 
     out.deformed.resize(data.meshes.size());
     for (std::size_t m = 0; m < data.meshes.size(); ++m) {
-        out.deformed[m] = data.meshes[m].mesh;
+        const GeoArchiveMeshData& md = data.meshes[m];
+
+        // Find the owning mesh node entry (its fullPath is the GeomMesh prim).
+        int owner = -1;
+        for (std::size_t i = 0; i < nNodes; ++i) {
+            if (data.nodes[i].isMesh && data.nodes[i].meshIndex == (int)m) {
+                owner = (int)i;
+                break;
+            }
+        }
+
+        const GeomMesh* gm = NULL;
+        if (stage && owner >= 0) {
+            const Prim* prim = NULL;
+            if (stage->find_prim_at_path(Path(data.nodes[owner].fullPath, ""), prim) &&
+                prim) {
+                gm = prim->as<GeomMesh>();
+            }
+        }
+
+        if (!gm || !usdMeshPayloadAnimated(*gm)) {
+            out.deformed[m] = md.mesh;
+            continue;
+        }
+
+        // Structural/UV animation forces a full rebuild; a points-only change
+        // of the same vertex count takes the fast path below.
+        const bool topoAnim = usdAttrAnimated(gm->faceVertexCounts) ||
+                              usdAttrAnimated(gm->faceVertexIndices);
+        bool uvAnim = false;
+        {
+            GeomPrimvar stPv;
+            std::string pvErr;
+            if (gm->get_primvar("st", &stPv, &pvErr) && stPv.has_value()) {
+                uvAnim = stPv.get_attribute().get_var().has_timesamples();
+            }
+        }
+
+        const std::vector<tinyusdz::value::point3f> pts = gm->get_points(
+            tc, tinyusdz::value::TimeSampleInterpolationType::Linear);
+
+        if (!topoAnim && !uvAnim &&
+            pts.size() == md.mesh->numVertices &&
+            md.mesh->vertices.size() == pts.size() * 3) {
+            // Fast path: same topology and UVs, only vertex positions move.
+            // Copy the rest mesh so the face/UV/winding layout (and the
+            // runtime's reverseWinding pass) is preserved.
+            MeshDataPtr def(new MeshData(*md.mesh));
+            for (std::size_t v = 0; v < pts.size(); ++v) {
+                def->vertices[v * 3]     = pts[v].x;
+                def->vertices[v * 3 + 1] = pts[v].y;
+                def->vertices[v * 3 + 2] = pts[v].z;
+            }
+            out.deformed[m] = def;
+        } else {
+            // Topology / vertex count changed: rebuild from the prim at time.
+            MeshDataPtr def(new MeshData());
+            if (usdBuildMesh(*gm, def.get(), tc)) {
+                if (data.reverseWinding) {
+                    reverseMeshWinding(*def);
+                }
+                out.deformed[m] = def;
+            } else {
+                out.deformed[m] = md.mesh;
+            }
+        }
     }
+
+    if (std::getenv("NATRON_DEBUG_GEOIO")) {
+        // Per-frame signature: node locals + deformed vertices. A moving
+        // time-sampled transform or deforming points changes these between
+        // frames, so a headless render at two frames proves the evaluator ran.
+        double nodeSig = 0.0;
+        double vertSig = 0.0;
+        std::size_t vcount = 0;
+        for (std::size_t i = 0; i < out.nodeLocals.size(); ++i) {
+            nodeSig += (double)out.nodeLocals[i] * (double)(i + 1);
+        }
+        for (std::size_t m = 0; m < out.deformed.size(); ++m) {
+            if (!out.deformed[m]) continue;
+            const std::vector<float>& vv = out.deformed[m]->vertices;
+            for (std::size_t k = 0; k < vv.size(); ++k) {
+                vertSig += (double)vv[k] * (double)(k + 1);
+            }
+            vcount += vv.size();
+        }
+        std::fprintf(stderr,
+                     "[GEOIO-USD-EVAL] srcTime=%.4f tc=%.4f nodeSig=%.6f "
+                     "vertSig=%.6f verts=%llu\n",
+                     srcTime, tc, nodeSig, vertSig,
+                     (unsigned long long)vcount);
+    }
+
+    return true;
+}
+
+void
+freeUsdStage(void* stage)
+{
+    delete (Stage*)stage;
 }
 
 NATRON_NAMESPACE_EXIT
@@ -626,20 +1358,24 @@ NATRON_NAMESPACE_EXIT
 NATRON_NAMESPACE_ENTER
 
 GeoArchiveResult
-loadUsdArchiveImport(const std::string& /*path*/)
+loadUsdArchiveImport(const std::string& /*path*/, void** outStage)
 {
+    if (outStage) *outStage = NULL;
     GeoArchiveResult result;
     result.error =
         "USD support was not built into this Natron binary (NATRON_HAVE_USD is off).";
     return result;
 }
 
-void
-evaluateUsdArchiveFrame(const GeoArchiveResult& data,
+bool
+evaluateUsdArchiveFrame(void* /*stage*/,
+                        const GeoArchiveResult& data,
                         double /*srcTime*/,
                         GeoArchiveFrameEval& out,
+                        std::string& err,
                         const GeoArchiveMorphOverride* /*morphOverride*/)
 {
+    err.clear();
     out.nodeLocals.resize(data.nodes.size() * 16);
     for (std::size_t i = 0; i < data.nodes.size(); ++i) {
         geoArchiveMatIdentity(&out.nodeLocals[i * 16]);
@@ -648,6 +1384,24 @@ evaluateUsdArchiveFrame(const GeoArchiveResult& data,
     for (std::size_t m = 0; m < data.meshes.size(); ++m) {
         out.deformed[m] = data.meshes[m].mesh;
     }
+    return true;
+}
+
+void
+freeUsdStage(void* /*stage*/)
+{
+}
+
+bool
+listUsdSceneObjects(const std::string& /*path*/,
+                    std::vector<GeoArchiveCameraData>* cameras,
+                    std::vector<GeoArchiveLightData>* lights,
+                    std::string& err)
+{
+    if (cameras) cameras->clear();
+    if (lights) lights->clear();
+    err = "USD support was not built into this Natron binary (NATRON_HAVE_USD is off).";
+    return false;
 }
 
 NATRON_NAMESPACE_EXIT
