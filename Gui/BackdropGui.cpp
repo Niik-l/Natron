@@ -171,7 +171,12 @@ BackdropGuiPrivate::refreshLabelText(int nameHeight,
     QFont f;
     QColor color;
     if ( !text.isEmpty() ) {
-        KnobGuiString::parseFont(textLabel, &f, &color);
+        // parseFont expects a font tag. Programmatically-set labels (e.g. the
+        // USD import / Re-build Materials backdrops) are plain strings, so
+        // skip parsing rather than reading past the missing tag.
+        if ( textLabel.contains( QString::fromUtf8(kFontSizeTag) ) ) {
+            KnobGuiString::parseFont(textLabel, &f, &color);
+        }
         bool antialias = appPTR->getCurrentSettings()->isNodeGraphAntiAliasingEnabled();
         if (!antialias) {
             f.setStyleStrategy(QFont::NoAntialias);
@@ -180,13 +185,16 @@ BackdropGuiPrivate::refreshLabelText(int nameHeight,
     }
 
     label->setHtml(textLabel);
-
+    // Backdrop labels must stay on one line: never wrap. Some Qt paths leave
+    // the document's text width at a tiny value (e.g. 8px) after setHtml,
+    // which wraps the text one character per line and grows the backdrop
+    // ~1000px tall. Reset the wrap width explicitly and size the backdrop
+    // from the resulting (wide) bounding box instead.
+    label->setTextWidth(-1);
 
     QRectF bbox = _publicInterface->boundingRect();
-
-    //label->adjustSize();
-    int w = std::max( bbox.width(), label->textWidth() * 1.2 );
     QRectF labelBbox = label->boundingRect();
+    int w = std::max( bbox.width(), labelBbox.width() * 1.2 );
     int h = std::max( labelBbox.height() + nameHeight + TO_DPIX(10), bbox.height() );
     _publicInterface->resize(w, h);
     _publicInterface->update();
