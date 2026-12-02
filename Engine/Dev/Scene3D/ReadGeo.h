@@ -26,6 +26,7 @@
 
 #include "../../../Global/Macros.h"
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -274,7 +275,7 @@ private:
     // scene once, fills the Object dropdown ("All parts (merged)" + one entry
     // per mesh part) and publishes the initial mesh; per-frame fetches go
     // through buildSceneMesh().
-    void loadSceneGeo(const std::string& path);
+    void loadSceneGeo(const std::string& path, const std::function<bool(double)>* progress = nullptr);
     // Object-hierarchy (multi-emit) loader: the ReadGeoArchive::loadArchiveFile
     // behavior onto ReadGeo's own state (rt / visible / entryMaterials /
     // seqRt under _meshMutex — the caller holds it). The knob-visibility
@@ -302,7 +303,7 @@ private:
     // vertices with its world matrix either baked (Bake Transforms on) or
     // carried in MeshData::transform (off). Cached per (frame, selection,
     // bake) — a merged animated asset costs one bake per visited frame.
-    MeshDataPtr buildSceneMesh(double time) const;
+    MeshDataPtr buildSceneMesh(double time, const std::function<bool(double)>* progress = nullptr) const;
     // Write file-authored PBR values into the material knobs (Material page +
     // Texture Maps page). Only called when the file actually had a material.
     void applyImportedMaterialKnobs(const GeoImportMaterial& material);

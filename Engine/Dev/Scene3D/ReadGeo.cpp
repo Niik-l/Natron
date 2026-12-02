@@ -1562,6 +1562,27 @@ ReadGeo::loadGeoFromFile(const std::string& path)
     // Serialise (re)loads against getMeshData readers on render threads.
     std::unique_lock<std::mutex> lk(_meshMutex);
 
+    // GUI-only progress bridge: heavy scene builds start a ProgressPanel task
+    // inside loadSceneGeo; this callback pumps the GUI safely by releasing the
+    // load lock during processEvents (a re-entrant viewport/getMeshData call
+    // must never try to lock the non-recursive _meshMutex on this thread).
+    std::function<bool(double)> progressFn;
+    {
+        AppInstancePtr progressApp = getApp();
+        NodePtr progressNode = getNode();
+        if (progressApp && progressNode && !progressApp->isBackground()) {
+            progressFn = [&lk, progressApp, progressNode](double t) -> bool {
+                if (!lk.owns_lock()) {
+                    return true;
+                }
+                lk.unlock();
+                const bool ok = progressApp->progressUpdate(progressNode, t);
+                lk.lock();
+                return ok;
+            };
+        }
+    }
+
     // Drop the previous geometry FIRST — clearing the path or a failed load
     // must not keep serving the old mesh (stale-render class).
     _lastMeshData.reset();
@@ -1667,7 +1688,7 @@ ReadGeo::loadGeoFromFile(const std::string& path)
 #endif
     } else if (e == ".gltf" || e == ".glb" || e == ".fbx" ||
                e == ".usd" || e == ".usda" || e == ".usdc" || e == ".usdz") {
-        loadSceneGeo(loadPath);
+        loadSceneGeo(loadPath, progressFn ? &progressFn : nullptr);
     } else {
         setPersistentMessage(eMessageTypeError,
             "Unsupported file extension. Use .glb/.gltf, .fbx, .usd/.usda/.usdc/.usdz, "
@@ -3239,7 +3260,8 @@ geoBuildSceneMeshCore(const GeoArchiveRuntime& rt,
                       int chosenIdx,
                       bool bake,
                       double fps, double timeEff, int key,
-                      std::vector<int>* outUsedMaterialIdxs = nullptr)
+                      std::vector<int>* outUsedMaterialIdxs = nullptr,
+                      const std::function<bool(double)>* progress = nullptr)
 {
     const GeoArchiveResult& data = rt.data;
     MeshDataPtr mesh(new MeshData);
@@ -3284,7 +3306,50 @@ geoBuildSceneMeshCore(const GeoArchiveRuntime& rt,
         // ">1 distinct materials" rule, single-material files showed grey in
         // the viewport while multi-emit showed the material color).
         const bool bakeFaceColors = distinctMats.size() >= 1;
+
+        // Pre-reserve the merged buffers once. appendArchiveMesh's per-part
+        // reserve used to request exactly (already appended + this part),
+        // forcing a full reallocation+copy of the entire accumulated mesh on
+        // every part -- O(parts^2) for large USD scenes (the Pavillon
+        // Barcelone 20k-mesh hang). Sum all source sizes first; the appends
+        // then run without reallocation.
+        std::size_t totalVertexFloats = 0;
+        std::size_t totalFaceIndices = 0;
+        std::size_t totalFaceCounts = 0;
+        bool anyUVs = false;
         for (std::size_t e = 0; e < meshEntries.size(); ++e) {
+            const int nodeIdx = meshEntries[e];
+            if (nodeIdx < 0 || nodeIdx >= (int)data.nodes.size()) continue;
+            const GeoArchiveNodeData& nd = data.nodes[nodeIdx];
+            if (nd.meshIndex < 0 || nd.meshIndex >= (int)st->deformed.size() ||
+                !st->deformed[nd.meshIndex]) {
+                continue;
+            }
+            const MeshData& src = *st->deformed[nd.meshIndex];
+            totalVertexFloats += src.vertices.size();
+            totalFaceIndices += src.faceIndices.size();
+            totalFaceCounts += src.faceCounts.size();
+            if (src.hasUVs && src.texCoordComponents == 2) anyUVs = true;
+        }
+        mesh->vertices.reserve(totalVertexFloats);
+        mesh->faceIndices.reserve(totalFaceIndices);
+        mesh->faceCounts.reserve(totalFaceCounts);
+        mesh->faceMaterials.reserve(totalFaceCounts);
+        if (anyUVs) mesh->uvs.reserve(totalFaceIndices * 2);
+        if (bakeFaceColors) mesh->vertexColors.reserve(totalFaceIndices * 3);
+        for (std::size_t e = 0; e < meshEntries.size(); ++e) {
+            // Heavy merged builds report progress/cancel here. The callback is
+            // only supplied by loadSceneGeo on the GUI thread; render/frame
+            // builds pass nullptr. Unlock/processEvents/relock happens inside
+            // the callback so the viewport cannot deadlock on _meshMutex.
+            if (progress && (e % 128u) == 0) {
+                const double f = totalFaceCounts > 0
+                                     ? (double)mesh->faceCounts.size() / (double)totalFaceCounts
+                                     : 1.0;
+                if (!(*progress)(f)) {
+                    return MeshDataPtr();
+                }
+            }
             const int nodeIdx = meshEntries[e];
             if (nodeIdx >= (int)data.nodes.size()) continue;
             const GeoArchiveNodeData& nd = data.nodes[nodeIdx];
@@ -3483,7 +3548,7 @@ geoBuildSceneMeshCore(const GeoArchiveRuntime& rt,
 } // anon
 
 void
-ReadGeo::loadSceneGeo(const std::string& path)
+ReadGeo::loadSceneGeo(const std::string& path, const std::function<bool(double)>* progress)
 {
     // Caller (loadGeoFromFile) holds _meshMutex and the isLoading guard.
 
@@ -3537,6 +3602,29 @@ ReadGeo::loadSceneGeo(const std::string& path)
         return;
     }
 
+    // Gate for the cancellable merged build. File size is not a predictor
+    // (classroom is 21 MB with 0.6M faces; the Pavillon is 10 MB with 45.7M
+    // faces), so decide from the parsed mesh payload after the cheap parse.
+    // Classroom: 798 meshes / 0.6M verts+faces -> normal synchronous load.
+    // Pavillon: 20,726 meshes / 49M verts / 45.7M faces -> progress + cancel.
+    std::size_t totalVerts = 0;
+    std::size_t totalFaces = 0;
+    for (std::size_t i = 0; i < _imp->meshEntries.size(); ++i) {
+        const GeoArchiveNodeData& nd = data.nodes[_imp->meshEntries[i]];
+        if (nd.meshIndex < 0 || nd.meshIndex >= (int)data.meshes.size()) {
+            continue;
+        }
+        const GeoArchiveMeshData& md = data.meshes[nd.meshIndex];
+        if (!md.mesh) {
+            continue;
+        }
+        totalVerts += md.mesh->numVertices;
+        totalFaces += md.mesh->numFaces;
+    }
+    const bool heavyMerged = _imp->meshEntries.size() >= 4000 ||
+                             totalVerts >= 4000000 ||
+                             totalFaces >= 4000000;
+
     // Object dropdown: entry 0 is the merged asset, then one entry per part
     // (scene paths like "/Car/Body").
     _imp->partLabels.push_back(std::string("All parts (merged)"));
@@ -3558,11 +3646,52 @@ ReadGeo::loadSceneGeo(const std::string& path)
         }
     }
 
-    _imp->sceneLoaded = true;
+    AppInstancePtr progressApp = getApp();
+    NodePtr progressNode = getNode();
+    const bool showProgress = heavyMerged && chosenIdx == 0 &&
+                              progress != nullptr && progressApp && progressNode &&
+                              !progressApp->isBackground();
+
+    struct LoadProgressGuard {
+        AppInstancePtr app;
+        NodePtr node;
+        bool active;
+        LoadProgressGuard(const AppInstancePtr& a, const NodePtr& n, bool on)
+            : app(a), node(n), active(on) {}
+        ~LoadProgressGuard() {
+            if (active && app && node) {
+                app->progressEnd(node);
+            }
+        }
+    };
+    LoadProgressGuard progressGuard(progressApp, progressNode, showProgress);
+
+    std::function<bool(double)> mergeProgress;
+    if (showProgress) {
+        progressApp->progressStart(progressNode,
+            tr("Loading geometry...").toStdString(), "readgeo_load", true);
+        if (!(*progress)(0.0)) {
+            setPersistentMessage(eMessageTypeWarning, "Loading geometry canceled.");
+            return;
+        }
+        mergeProgress = [progress](double t) -> bool {
+            return (*progress)(0.05 + 0.95 * t);
+        };
+    }
 
     // Publish the initial mesh (frame 1). Per-frame fetches go through
     // getMeshData -> buildSceneMesh from here on.
-    MeshDataPtr mesh = buildSceneMesh(1.0);
+    MeshDataPtr mesh = buildSceneMesh(1.0, showProgress ? &mergeProgress : nullptr);
+    if (!mesh) {
+        if (showProgress) {
+            setPersistentMessage(eMessageTypeWarning, "Loading geometry canceled.");
+        }
+        return;
+    }
+    if (showProgress) {
+        (*progress)(1.0);
+    }
+    _imp->sceneLoaded = true;
 
     // Material: the selected part's (single mode), else the first part that
     // carries one in the file. A FILE SWAP to a material-less file must NOT
@@ -3664,7 +3793,7 @@ ReadGeo::loadSceneGeo(const std::string& path)
 }
 
 MeshDataPtr
-ReadGeo::buildSceneMesh(double time) const
+ReadGeo::buildSceneMesh(double time, const std::function<bool(double)>* progress) const
 {
     // Caller holds _meshMutex (getMeshData / loadGeoFromFile serialise on it,
     // which also guards the archive data and the built-mesh cache below).
@@ -3716,7 +3845,11 @@ ReadGeo::buildSceneMesh(double time) const
             ? imp->partLabels[chosenIdx] : std::string();
     std::vector<int> usedMats;
     MeshDataPtr mesh = geoBuildSceneMeshCore(imp->rt, st, imp->meshEntries, chosenLabel,
-                                             chosenIdx, bake, fps, timeEff, key, &usedMats);
+                                             chosenIdx, bake, fps, timeEff, key, &usedMats,
+                                             progress);
+    if (!mesh) {
+        return MeshDataPtr();
+    }
 
     // Per-face material table (merged builds): the core's distinct file
     // material indices, first-use order — getMergedMaterialProvider's index

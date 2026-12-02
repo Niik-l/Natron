@@ -1252,6 +1252,27 @@ evaluateUsdArchiveFrame(void* stagePtr,
                         const GeoArchiveMorphOverride* /*morphOverride*/)
 {
     err.clear();
+
+    const std::size_t nNodes = data.nodes.size();
+
+    // Static USD: the archive already stores the rest local matrix and the
+    // rest MeshData. Do NOT touch tinyusdz per node here: Stage::GetPrimAtPath
+    // is a brute-force tree search, so the 60k+ node / 20k mesh Pavillon scene
+    // spent minutes resolving paths that cannot change. This also mirrors the
+    // no-stage evaluator below.
+    if (data.animTimeEnd <= data.animTimeBegin) {
+        out.nodeLocals.resize(nNodes * 16);
+        for (std::size_t i = 0; i < nNodes; ++i) {
+            std::memcpy(&out.nodeLocals[i * 16], data.nodes[i].localMatrix,
+                        16 * sizeof(float));
+        }
+        out.deformed.resize(data.meshes.size());
+        for (std::size_t m = 0; m < data.meshes.size(); ++m) {
+            out.deformed[m] = data.meshes[m].mesh;
+        }
+        return true;
+    }
+
     Stage* stage = (Stage*)stagePtr;
 
     // Rebuild the USD time code from Natron seconds: animTimeBegin holds the
@@ -1264,7 +1285,6 @@ evaluateUsdArchiveFrame(void* stagePtr,
     }
     const double tc = (data.animTimeBegin + srcTime) * tps;
 
-    const std::size_t nNodes = data.nodes.size();
     out.nodeLocals.resize(nNodes * 16);
     for (std::size_t i = 0; i < nNodes; ++i) {
         const GeoArchiveNodeData& nd = data.nodes[i];
@@ -1295,17 +1315,22 @@ evaluateUsdArchiveFrame(void* stagePtr,
     }
 
     out.deformed.resize(data.meshes.size());
+    // Owner lookup must be O(nodes), not O(meshes * nodes): large USD assets
+    // routinely have tens of thousands of mesh nodes, and the old per-mesh
+    // linear scan made the first frame take minutes.
+    std::vector<int> meshOwner(data.meshes.size(), -1);
+    for (std::size_t i = 0; i < nNodes; ++i) {
+        const GeoArchiveNodeData& nd = data.nodes[i];
+        if (nd.isMesh && nd.meshIndex >= 0 &&
+            nd.meshIndex < (int)meshOwner.size() && meshOwner[nd.meshIndex] < 0) {
+            meshOwner[nd.meshIndex] = (int)i;
+        }
+    }
     for (std::size_t m = 0; m < data.meshes.size(); ++m) {
         const GeoArchiveMeshData& md = data.meshes[m];
 
         // Find the owning mesh node entry (its fullPath is the GeomMesh prim).
-        int owner = -1;
-        for (std::size_t i = 0; i < nNodes; ++i) {
-            if (data.nodes[i].isMesh && data.nodes[i].meshIndex == (int)m) {
-                owner = (int)i;
-                break;
-            }
-        }
+        const int owner = (m < meshOwner.size()) ? meshOwner[m] : -1;
 
         const GeomMesh* gm = NULL;
         if (stage && owner >= 0) {
