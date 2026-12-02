@@ -3388,6 +3388,7 @@ bool ReconstructPrim<DomeLight>(
 
   for (const auto &prop : properties) {
     PARSE_TYPED_ATTRIBUTE(table, prop, "guideRadius", DomeLight, light->guideRadius)
+    PARSE_TYPED_ATTRIBUTE(table, prop, "inputs:texture:file", DomeLight, light->file)
     PARSE_TYPED_ATTRIBUTE(table, prop, "inputs:diffuse", DomeLight, light->diffuse)
     PARSE_TYPED_ATTRIBUTE(table, prop, "inputs:specular", DomeLight,
                    light->specular)

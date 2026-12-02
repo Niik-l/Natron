@@ -35,6 +35,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib> // strtol
 #include <cstring>
 #include <fstream>
@@ -5158,6 +5159,14 @@ rgSetColor(const NodePtr& n, const char* name, double r, double g, double b)
     }
 }
 
+void
+rgSetFile(const NodePtr& n, const char* name, const std::string& v)
+{
+    if (KnobFilePtr k = std::dynamic_pointer_cast<KnobFile>(n->getKnobByName(name))) {
+        k->setValue(v);
+    }
+}
+
 // Decompose a column-major world matrix into translation + Euler XYZ degrees
 // (rotation columns normalised so a scaled parent doesn't skew the angles).
 void
@@ -5614,6 +5623,19 @@ ReadGeo::importUsdSceneObjects(bool wantCameras)
             rgSetColor(light, "lightColor", l.color[0], l.color[1], l.color[2]);
             rgSetDouble(light, "intensity", l.intensity);
             rgSetDouble(light, "exposure", l.exposure);
+            // UsdLux DomeLight HDRI (inputs:texture:file) -> Light3D's
+            // Environment Map knob. Cycles already renders this knob as the
+            // scene background + dome illumination.
+            if (!l.textureFile.empty()) {
+                rgSetFile(light, "environmentMap", l.textureFile);
+                // Blender's USD exporter writes the world strength as 0 when
+                // the environment is only a placeholder; a textured dome with
+                // intensity 0 would otherwise import dark. Give it the Light3D
+                // default so the HDRI is visible (the user can lower it).
+                if (l.kind == GEO_ARCHIVE_LIGHT_DOME && l.intensity <= 0.0) {
+                    rgSetDouble(light, "intensity", 1.0);
+                }
+            }
             if (l.kind == GEO_ARCHIVE_LIGHT_AREA) {
                 rgSetDouble(light, "areaSizeU", l.width);
                 rgSetDouble(light, "areaSizeV", l.height);

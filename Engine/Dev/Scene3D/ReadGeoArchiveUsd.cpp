@@ -69,6 +69,7 @@ NATRON_NAMESPACE_ENTER
 namespace {
 
 using tinyusdz::Animatable;
+using tinyusdz::Attribute;
 using tinyusdz::Axis;
 using tinyusdz::GeomMesh;
 using tinyusdz::GeomPrimvar;
@@ -77,9 +78,11 @@ using tinyusdz::Material;
 using tinyusdz::Orientation;
 using tinyusdz::Path;
 using tinyusdz::Prim;
+using tinyusdz::Property;
 using tinyusdz::Relationship;
 using tinyusdz::Shader;
 using tinyusdz::Stage;
+using tinyusdz::TypedAttribute;
 using tinyusdz::TypedAttributeWithFallback;
 using tinyusdz::UsdPreviewSurface;
 using tinyusdz::UsdUVTexture;
@@ -163,6 +166,20 @@ usdConnectedTextureFile(const Stage& stage, const std::vector<Path>& conns,
         return std::string();
     }
     return usdResolveAssetPath(baseDir, ap.GetAssetPath());
+}
+
+// Read a plain (non-fallback) asset attribute, e.g. DomeLight::file.
+bool
+usdAssetPathValue(const TypedAttribute<Animatable<tinyusdz::value::AssetPath> >& a,
+                  std::string* out)
+{
+    if (!a.authored() || a.is_blocked()) return false;
+    const nonstd::optional<Animatable<tinyusdz::value::AssetPath> > pv = a.get_value();
+    if (!pv) return false;
+    tinyusdz::value::AssetPath ap;
+    if (!pv.value().get(0.0, &ap)) return false;
+    *out = ap.GetAssetPath();
+    return true;
 }
 
 // Build a 4x4 column-major root matrix converting the stage's authored units
@@ -1025,7 +1042,7 @@ usdFillCamera(const tinyusdz::GeomCamera& cam, const std::string& name,
 
 void
 usdFillLight(const Prim& prim, const std::string& name, const float world[16],
-             GeoArchiveLightData& l)
+             const std::string& baseDir, GeoArchiveLightData& l)
 {
     l.name = name;
     std::memcpy(l.world, world, sizeof(l.world));
@@ -1048,7 +1065,31 @@ usdFillLight(const Prim& prim, const std::string& name, const float world[16],
         }
     } else if (typeName == "DomeLight") {
         l.kind = GEO_ARCHIVE_LIGHT_DOME;
-        if (const tinyusdz::DomeLight* p = prim.as<tinyusdz::DomeLight>()) usdFillLightCommon(p, l);
+        if (const tinyusdz::DomeLight* p = prim.as<tinyusdz::DomeLight>()) {
+            usdFillLightCommon(p, l);
+            // HDRI environment texture (UsdLux DomeLight inputs:texture:file).
+            std::string raw;
+            if (!usdAssetPathValue(p->file, &raw)) {
+                // This tinyusdz pin does not wire the asset into DomeLight::file
+                // for every reader path; the generic property map still has it.
+                std::map<std::string, Property>::const_iterator it =
+                    p->props.find("inputs:texture:file");
+                if (it != p->props.end()) {
+                    const Attribute& a = it->second.get_attribute();
+                    nonstd::optional<tinyusdz::value::AssetPath> av =
+                        a.get_value<tinyusdz::value::AssetPath>();
+                    if (av) raw = av->GetAssetPath();
+                }
+            }
+            if (std::getenv("NATRON_DEBUG_GEOIO")) {
+                std::fprintf(stderr,
+                             "[GEOIO-USD-DOME] '%s' prop='%s'\n",
+                             name.c_str(), raw.c_str());
+            }
+            if (!raw.empty()) {
+                l.textureFile = usdResolveAssetPath(baseDir, raw);
+            }
+        }
     } else if (typeName == "DiskLight") {
         l.kind = GEO_ARCHIVE_LIGHT_POINT;
         const tinyusdz::DiskLight* p = prim.as<tinyusdz::DiskLight>();
@@ -1097,6 +1138,7 @@ struct UsdSceneObjWalk
     std::vector<GeoArchiveCameraData>* cameras;
     std::vector<GeoArchiveLightData>* lights;
     double metersPerUnit = 1.0;
+    std::string baseDir;   // directory of the USD file (texture resolution)
 
     void run(const Prim& prim, const float parentWorld[16])
     {
@@ -1132,7 +1174,7 @@ struct UsdSceneObjWalk
         }
         if (lights && usdIsLightTypeName(typeName)) {
             GeoArchiveLightData l;
-            usdFillLight(prim, name, world, l);
+            usdFillLight(prim, name, world, baseDir, l);
             lights->push_back(l);
         }
 
@@ -1176,6 +1218,11 @@ listUsdSceneObjects(const std::string& path,
     UsdSceneObjWalk walk;
     walk.cameras = cameras;
     walk.lights = lights;
+    {
+        const std::size_t slash = path.find_last_of("/\\");
+        walk.baseDir = (slash == std::string::npos) ? std::string()
+                                                    : path.substr(0, slash);
+    }
     walk.metersPerUnit = 1.0;
     if (stage.metas().metersPerUnit.authored()) {
         const double v = stage.metas().metersPerUnit.get_value();

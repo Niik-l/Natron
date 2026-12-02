@@ -25,6 +25,17 @@ Read-only USD support (`ReadGeo`) links a pinned static copy of tinyusdz.
    (MSVC and older Linux toolchains did), which otherwise fails the whole
    library with "`uint32_t` does not name a type".
 
+3. `src/prim-reconstruct.cc` — `ReconstructPrim<DomeLight>` never parses the
+   UsdLux `inputs:texture:file` asset, so `DomeLight::file` always stays empty
+   even when the USD authors an HDRI. Add:
+
+   ```
+   PARSE_TYPED_ATTRIBUTE(table, prop, "inputs:texture:file", DomeLight, light->file)
+   ```
+
+   This feeds Natron's `ReadGeo` Import Lights path, which maps it to the
+   `Light3D` Environment Map knob.
+
 ## Natron-side build configuration
 
 `Natron/libs/CMakeLists.txt` adds the subdirectory only when
