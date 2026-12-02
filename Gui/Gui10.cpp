@@ -27,6 +27,7 @@
 #include "GuiPrivate.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <fstream>
 #include <algorithm> // min, max
 #include <stdexcept>
@@ -55,6 +56,7 @@
 #include "Gui/Splitter.h"
 #include "Gui/TabWidget.h"
 #include "Gui/ViewerTab.h"
+#include "Gui/Viewport3DTab.h"
 
 #include "Global/QtCompat.h" // removeFileExtension
 
@@ -139,6 +141,27 @@ restoreTabWidget(TabWidget* pane,
 }
 
 static void
+collectLayoutTabs(const PaneLayout & pane,
+                  std::list<std::string> & out)
+{
+    out.insert(out.end(), pane.tabs.begin(), pane.tabs.end());
+}
+
+static void
+collectLayoutTabs(const SplitterSerialization & splitter,
+                  std::list<std::string> & out)
+{
+    for (std::vector<SplitterSerialization::Child*>::const_iterator it = splitter.children.begin();
+         it != splitter.children.end(); ++it) {
+        if ( (*it)->child_asSplitter ) {
+            collectLayoutTabs(*( (*it)->child_asSplitter ), out);
+        } else if ( (*it)->child_asPane ) {
+            collectLayoutTabs(*( (*it)->child_asPane ), out);
+        }
+    }
+}
+
+static void
 restoreSplitterRecursive(Gui* gui,
                          Splitter* splitter,
                          const SplitterSerialization & serialization)
@@ -195,6 +218,43 @@ Gui::restoreLayout(bool wipePrevious,
     if (enableOldProjectCompatibility) {
         createDefaultLayout1();
     } else {
+        ///A layout only stores tab NAMES, not the tabs themselves. A 3D
+        ///viewport tab referenced by the layout must already exist when
+        ///restoreTabWidget looks it up, otherwise it is silently skipped and
+        ///its pane comes up empty. Project loads pre-create these from the
+        ///project file; layout import / default-layout loading does not, so
+        ///recreate the missing ones here.
+        {
+            std::list<std::string> layoutTabs;
+            for (std::list<ApplicationWindowSerialization*>::const_iterator it = layoutSerialization._windows.begin();
+                 it != layoutSerialization._windows.end(); ++it) {
+                if ( (*it)->child_asPane ) {
+                    collectLayoutTabs(*( (*it)->child_asPane ), layoutTabs);
+                } else if ( (*it)->child_asSplitter ) {
+                    collectLayoutTabs(*( (*it)->child_asSplitter ), layoutTabs);
+                }
+            }
+            static const std::string kViewport3DPrefix("viewport3d");
+            const RegisteredTabs & registered = getRegisteredTabs();
+            for (std::list<std::string>::const_iterator it = layoutTabs.begin(); it != layoutTabs.end(); ++it) {
+                if ( it->size() <= kViewport3DPrefix.size() ||
+                     it->compare(0, kViewport3DPrefix.size(), kViewport3DPrefix) != 0 ) {
+                    continue;
+                }
+                if ( registered.find(*it) != registered.end() ) {
+                    continue;
+                }
+                Viewport3DTab* v = addNewViewport3D();
+                v->setScriptName(*it);
+                const int idx = std::atoi(it->c_str() + kViewport3DPrefix.size());
+                if (idx >= _imp->_nextViewport3DIndex) {
+                    _imp->_nextViewport3DIndex = idx + 1;
+                }
+                v->setLabel(std::string("3D Viewport") + std::to_string(idx));
+                registerTab(v, v);
+            }
+        }
+
         std::list<ApplicationWindowSerialization*> floatingDockablePanels;
         QScreen* desktop = QGuiApplication::primaryScreen();
         QRect screen = desktop->availableGeometry();
