@@ -330,6 +330,12 @@ public:
     virtual void appendToScriptEditor(const std::string& str);
     virtual void printAutoDeclaredVariable(const std::string& str);
 
+    /**
+     * @brief Select the given nodes in the node graph. GUI-only hint used by
+     * importer buttons; a no-op in the headless/background instance.
+     **/
+    virtual void selectNodesInNodeGraph(const NodesList& /*nodes*/) {}
+
     void getFrameRange(double* first, double* last) const;
 
     virtual void setLastViewerUsingTimeline(const NodePtr& /*node*/) {}

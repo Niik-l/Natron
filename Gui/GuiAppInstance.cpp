@@ -935,6 +935,38 @@ GuiAppInstance::toggleAutoHideGraphInputs()
 }
 
 void
+GuiAppInstance::selectNodesInNodeGraph(const NodesList& nodes)
+{
+    Gui* gui = getGui();
+    if (!gui) {
+        return;
+    }
+
+    NodeGraph* graph = 0;
+    NodesGuiList selected;
+    for (NodesList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        if (!*it) {
+            continue;
+        }
+        NodeGuiIPtr gi = (*it)->getNodeGui();
+        NodeGuiPtr ng = std::dynamic_pointer_cast<NodeGui>(gi);
+        if (!ng) {
+            continue;
+        }
+        if (!graph) {
+            graph = ng->getDagGui();
+        }
+        if (ng->getDagGui() == graph) {
+            selected.push_back(ng);
+        }
+    }
+    if (!graph) {
+        return;
+    }
+    graph->setSelection(selected);
+}
+
+void
 GuiAppInstance::appendToScriptEditor(const std::string& str)
 {
     _imp->_gui->appendToScriptEditor(str);
