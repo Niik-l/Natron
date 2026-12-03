@@ -647,6 +647,10 @@ struct ReadGeoPrivate
     // files; the handler re-scans the file and spawns the matching 3D nodes.
     KnobButtonWPtr importCamerasBtn;
     KnobButtonWPtr importLightsBtn;
+    // "Blender Convention USD": interpret USD light/transform values the way
+    // Blender's USD importer does (so the render matches Blender). Active for
+    // usd* files; OFF = standard USD interpretation.
+    KnobBoolWPtr blenderConventionUsd;
     KnobBoolWPtr reverseNormals;
     KnobStringWPtr info;
 
@@ -978,6 +982,18 @@ ReadGeo::initializeKnobs()
                              "Scene3D."));
         page->addKnob(k);
         _imp->importLightsBtn = k;
+    }
+
+    {
+        KnobBoolPtr k = AppManager::createKnob<KnobBool>(this, tr("Blender Convention USD"));
+        k->setName("blenderConventionUsd");
+        k->setDefaultValue(true);
+        k->setHintToolTip(tr("Interpret USD lights the way Blender's USD importer does, "
+                             "so the imported look matches Blender (the common source of "
+                             "USD assets). Active for .usd/.usda/.usdc/.usdz. Turn off for "
+                             "the standard USD interpretation."));
+        page->addKnob(k);
+        _imp->blenderConventionUsd = k;
     }
 
     // --- Object-hierarchy (multi-emit) controls — hidden while Output Single
@@ -1561,6 +1577,22 @@ ReadGeo::loadGeoFromFile(const std::string& path)
 {
     // Serialise (re)loads against getMeshData readers on render threads.
     std::unique_lock<std::mutex> lk(_meshMutex);
+
+    // "Blender Convention USD" is active only for USD files: hide it for other
+    // formats (its value is preserved, so switching back re-applies it).
+    {
+        std::string ext;
+        const std::size_t dot = path.find_last_of('.');
+        if (dot != std::string::npos) {
+            ext = path.substr(dot);
+            for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+        }
+        const bool isUsd = (ext == ".usd" || ext == ".usda" ||
+                            ext == ".usdc" || ext == ".usdz");
+        if (KnobBoolPtr bk = _imp->blenderConventionUsd.lock()) {
+            bk->setSecret(!isUsd);
+        }
+    }
 
     // GUI-only progress bridge: heavy scene builds start a ProgressPanel task
     // inside loadSceneGeo; this callback pumps the GUI safely by releasing the
@@ -5554,7 +5586,13 @@ ReadGeo::importUsdSceneObjects(bool wantCameras)
     std::vector<GeoArchiveCameraData> cameras;
     std::vector<GeoArchiveLightData> lights;
     std::string err;
-    if (!listUsdSceneObjects(filePath, &cameras, &lights, err)) {
+    UsdConvention convention = UsdConvention::Standard;
+    if (KnobBoolPtr bk = _imp->blenderConventionUsd.lock()) {
+        if (bk->getValue()) {
+            convention = UsdConvention::Blender;
+        }
+    }
+    if (!listUsdSceneObjects(filePath, &cameras, &lights, err, convention)) {
         setPersistentMessage(eMessageTypeError,
             std::string("Import Cameras/Lights: ") + err);
         return;

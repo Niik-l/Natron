@@ -320,3 +320,4 @@ tools/mcp/
 tools/geoio-tests/
 tools/mask-tests/
 tools/trace-tests/
+tools/usd-scene-tests/

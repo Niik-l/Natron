@@ -1,4 +1,4 @@
-/* ***** BEGIN LICENSE BLOCK *****
+﻿/* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
  * (C) 2018-2023 The Natron developers
  *
@@ -136,6 +136,38 @@ usdResolveAssetPath(const std::string& baseDir, const std::string& ref)
     return std::string();
 }
 
+// Read a plain asset-path property straight from a Shader struct's generic
+// property map (fallback when the typed field is not wired by this tinyusdz
+// build, e.g. flattened HumanFemale or a non-UsdUVTexture shader chain).
+bool
+usdPrimAssetPath(const Shader* sh, const char* name, std::string* out)
+{
+    if (!sh) return false;
+    std::map<std::string, Property>::const_iterator it = sh->props.find(name);
+    if (it == sh->props.end()) return false;
+    const Attribute& a = it->second.get_attribute();
+    nonstd::optional<tinyusdz::value::AssetPath> av =
+        a.get_value<tinyusdz::value::AssetPath>();
+    if (!av) return false;
+    *out = av->GetAssetPath();
+    return !out->empty();
+}
+
+// Connections for a shader input, read from the UsdPreviewSurface struct's
+// generic property map (used when the typed field's connection list is empty).
+std::vector<Path>
+usdGenericConnections(const UsdPreviewSurface* ps, const char* input)
+{
+    std::vector<Path> out;
+    if (!ps) return out;
+    std::map<std::string, Property>::const_iterator it =
+        ps->props.find(input);
+    if (it == ps->props.end()) return out;
+    const Attribute& a = it->second.get_attribute();
+    out = a.connections();
+    return out;
+}
+
 // Follow a shader input's connection(s) to a UsdUVTexture and return its
 // resolved `file` path (empty when the input is a constant, not connected, or
 // the source is not a UV texture).
@@ -150,22 +182,35 @@ usdConnectedTextureFile(const Stage& stage, const std::vector<Path>& conns,
     if (!stage.find_prim_at_path(Path(shaderPath, ""), p) || !p) {
         return std::string();
     }
-    // The connected prim is typed "Shader"; its concrete struct (UsdUVTexture)
-    // lives in Shader::value - same pattern as usdResolvePreviewSurface.
+    // The connected prim is typed "Shader". Prefer the concrete UsdUVTexture
+    // struct's `file`; fall back to the generic property map when the typed
+    // struct is not populated for this file.
     const Shader* sh = p->as<Shader>();
     const UsdUVTexture* tex = sh ? sh->value.as<UsdUVTexture>() : NULL;
-    if (!tex || !tex->file.authored() || tex->file.is_blocked()) {
-        return std::string();
+    std::string raw;
+    bool fileAuthored = false;
+    if (tex && tex->file.authored() && !tex->file.is_blocked()) {
+        fileAuthored = true;
+        const nonstd::optional<Animatable<tinyusdz::value::AssetPath> > pv =
+            tex->file.get_value();
+        if (pv) {
+            tinyusdz::value::AssetPath ap;
+            if (pv.value().get(0.0, &ap)) raw = ap.GetAssetPath();
+        }
     }
-    // tex->file is a plain TypedAttribute, whose get_value() is an optional.
-    const nonstd::optional<Animatable<tinyusdz::value::AssetPath> > pv =
-        tex->file.get_value();
-    if (!pv) return std::string();
-    tinyusdz::value::AssetPath ap;
-    if (!pv.value().get(0.0, &ap)) {
-        return std::string();
+    if (raw.empty()) {
+        usdPrimAssetPath(sh, "inputs:file", &raw);
     }
-    return usdResolveAssetPath(baseDir, ap.GetAssetPath());
+    if (std::getenv("NATRON_DEBUG_GEOIO")) {
+        int hasFile = (sh && sh->props.find("inputs:file") != sh->props.end()) ? 1 : 0;
+        std::fprintf(stderr,
+                     "[GEOIO-TEX] path='%s' tex=%d fileAuth=%d id='%s' nprops=%zu hasFile=%d raw='%s'\n",
+                     shaderPath.c_str(), tex ? 1 : 0, fileAuthored ? 1 : 0,
+                     sh ? sh->info_id.c_str() : "", sh ? sh->props.size() : 0,
+                     hasFile, raw.c_str());
+    }
+    if (raw.empty()) return std::string();
+    return usdResolveAssetPath(baseDir, raw);
 }
 
 // Read a plain (non-fallback) asset attribute, e.g. DomeLight::file.
@@ -231,7 +276,8 @@ usdBindingTarget(const Relationship& rel)
 // must outlive the call. Returns the shader prim's UsdPreviewSurface pointer
 // or NULL.
 const UsdPreviewSurface*
-usdResolvePreviewSurface(const Stage& stage, const GeomMesh& mesh)
+usdResolvePreviewSurface(const Stage& stage, const GeomMesh& mesh,
+                         const Prim** outShaderPrim = NULL)
 {
     if (!mesh.materialBinding.has_value()) {
         return NULL;
@@ -261,6 +307,9 @@ usdResolvePreviewSurface(const Stage& stage, const GeomMesh& mesh)
     const Shader* shader = shaderPrim->as<Shader>();
     if (!shader) {
         return NULL;
+    }
+    if (outShaderPrim) {
+        *outShaderPrim = shaderPrim;
     }
     return shader->value.as<UsdPreviewSurface>();
 }
@@ -305,8 +354,18 @@ usdFillMaterial(GeoImportMaterial& mat, const UsdPreviewSurface& ps,
 
     // --- Texture networks (UsdPreviewSurface inputs connected to UsdUVTexture)
     // Follow each input's connection to a UsdUVTexture and resolve its file.
+    // The typed connection list is empty for some graphs (e.g. HumanFemale), so
+    // fall back to the shader prim's generic property map.
+    std::vector<Path> diffuseConns = ps.diffuseColor.get_connections();
+    if (diffuseConns.empty()) {
+        diffuseConns = usdGenericConnections(&ps, "inputs:diffuseColor");
+    }
+    if (std::getenv("NATRON_DEBUG_GEOIO")) {
+        std::fprintf(stderr, "[GEOIO-MAT] typed=%zu gen=%zu\n",
+                     ps.diffuseColor.get_connections().size(), diffuseConns.size());
+    }
     const std::string diffuseTex =
-        usdConnectedTextureFile(stage, ps.diffuseColor.get_connections(), baseDir);
+        usdConnectedTextureFile(stage, diffuseConns, baseDir);
     if (!diffuseTex.empty()) {
         mat.diffuseMapPath = diffuseTex;
         // No scalar tint authored alongside the connection: use white so the
@@ -321,8 +380,12 @@ usdFillMaterial(GeoImportMaterial& mat, const UsdPreviewSurface& ps,
     // those as tangent-space normals produces sharp black shading artifacts.
     // Real normal maps (name contains normal/nrm/bump) are imported normally.
     {
+        std::vector<Path> normalConns = ps.normal.get_connections();
+        if (normalConns.empty()) {
+            normalConns = usdGenericConnections(&ps, "inputs:normal");
+        }
         const std::string normalTex =
-            usdConnectedTextureFile(stage, ps.normal.get_connections(), baseDir);
+            usdConnectedTextureFile(stage, normalConns, baseDir);
         if (!normalTex.empty() && normalTex != diffuseTex) {
             std::string low = normalTex;
             std::transform(low.begin(), low.end(), low.begin(),
@@ -337,10 +400,18 @@ usdFillMaterial(GeoImportMaterial& mat, const UsdPreviewSurface& ps,
         }
     }
 
+    std::vector<Path> roughConns = ps.roughness.get_connections();
+    if (roughConns.empty()) {
+        roughConns = usdGenericConnections(&ps, "inputs:roughness");
+    }
+    std::vector<Path> metalConns = ps.metallic.get_connections();
+    if (metalConns.empty()) {
+        metalConns = usdGenericConnections(&ps, "inputs:metallic");
+    }
     const std::string roughTex =
-        usdConnectedTextureFile(stage, ps.roughness.get_connections(), baseDir);
+        usdConnectedTextureFile(stage, roughConns, baseDir);
     const std::string metalTex =
-        usdConnectedTextureFile(stage, ps.metallic.get_connections(), baseDir);
+        usdConnectedTextureFile(stage, metalConns, baseDir);
     if (!roughTex.empty() && roughTex == metalTex) {
         // Packed metallic-roughness texture: G=roughness, B=metallic.
         mat.metallicRoughnessMapPath = roughTex;
@@ -355,8 +426,12 @@ usdFillMaterial(GeoImportMaterial& mat, const UsdPreviewSurface& ps,
         mat.ormMetallicEnabled = true;
     }
 
+    std::vector<Path> opacityConns = ps.opacity.get_connections();
+    if (opacityConns.empty()) {
+        opacityConns = usdGenericConnections(&ps, "inputs:opacity");
+    }
     const std::string opacityTex =
-        usdConnectedTextureFile(stage, ps.opacity.get_connections(), baseDir);
+        usdConnectedTextureFile(stage, opacityConns, baseDir);
     if (!opacityTex.empty()) {
         if (opacityTex == diffuseTex) {
             // Opacity carried by the base-color texture's own alpha channel.
@@ -952,6 +1027,25 @@ loadUsdArchiveImport(const std::string& path, void** outStage)
 
 namespace {
 
+// Fallback read of a scalar light input straight from the generic property
+// map. Some light structs in the vendored tinyusdz do not wire every typed
+// field (e.g. DistantLight::intensity comes back unauthored), but the raw
+// `inputs:*` property is always present - the same workaround the DomeLight
+// texture-file path already relies on.
+template <typename L>
+bool
+usdLightFloatProp(const L* lt, const char* name, float* out)
+{
+    if (!lt) return false;
+    std::map<std::string, Property>::const_iterator it = lt->props.find(name);
+    if (it == lt->props.end()) return false;
+    const Attribute& a = it->second.get_attribute();
+    nonstd::optional<float> fv = a.get_value<float>();
+    if (!fv) return false;
+    *out = *fv;
+    return true;
+}
+
 // Common UsdLux light inputs (color / intensity / exposure) live on both
 // BoundableLight and NonboundableLight with identical member names - the
 // concrete light structs derive from one of them, so this template reads them
@@ -968,8 +1062,10 @@ usdFillLightCommon(const L* lt, GeoArchiveLightData& l)
         l.color[2] = col.b;
     }
     float f = 0.f;
-    if (usdStaticValue(lt->intensity, &f)) l.intensity = f;
-    if (usdStaticValue(lt->exposure, &f)) l.exposure = f;
+    if (usdLightFloatProp(lt, "inputs:intensity", &f)) l.intensity = f;
+    else if (usdStaticValue(lt->intensity, &f)) l.intensity = f;
+    if (usdLightFloatProp(lt, "inputs:exposure", &f)) l.exposure = f;
+    else if (usdStaticValue(lt->exposure, &f)) l.exposure = f;
 }
 
 void
@@ -1042,7 +1138,8 @@ usdFillCamera(const tinyusdz::GeomCamera& cam, const std::string& name,
 
 void
 usdFillLight(const Prim& prim, const std::string& name, const float world[16],
-             const std::string& baseDir, GeoArchiveLightData& l)
+             const std::string& baseDir, GeoArchiveLightData& l,
+             UsdConvention convention)
 {
     l.name = name;
     std::memcpy(l.world, world, sizeof(l.world));
@@ -1061,7 +1158,37 @@ usdFillLight(const Prim& prim, const std::string& name, const float world[16],
         const tinyusdz::DistantLight* p = prim.as<tinyusdz::DistantLight>();
         if (p) {
             usdFillLightCommon(p, l);
-            if (usdStaticValue(p->angle, &f) && f > 0.0f) l.angle = f;
+            // UsdLux DistantLight.angle is the angular diameter in DEGREES
+            // (default 0.53 = sun-like). Read it from the typed field, else the
+            // generic property map, else the USD default.
+            float angDeg = 0.53f;
+            if (usdLightFloatProp(p, "inputs:angle", &f) && f > 0.0f) {
+                angDeg = f;
+            } else if (usdStaticValue(p->angle, &f) && f > 0.0f) {
+                angDeg = f;
+            }
+            l.angle = (double)angDeg;
+            if (convention == UsdConvention::Blender) {
+                // Replicate Blender's USD DistantLight import look. Blender
+                // maps intensity -> energy (x4) and treats the light as a
+                // finite-angular-size source whose effective irradiance scales
+                // with the solid angle of the angular diameter, i.e.
+                //   E_blender = kBlender * intensity * 2^exposure * angle_deg^2
+                // (kBlender fitted from the B1 calibration). Natron's Cycles
+                // bridge turns a Light3D distant intensity into an effective
+                // irradiance that is QUADRATIC in the intensity (it sets both
+                // ccl::Light::strength and the emission shader strength to the
+                // same scale - a bridge bug, see REPORT: CyclesRenderer fix
+                // needed), i.e. E_natron = kNatron * intensity^2. Pre-compensate
+                // with the square root so the final irradiance lands on
+                // E_blender.
+                const double kBlender = 4.511e-3; // E per (intensity * angle_deg^2)
+                const double kNatron = 115.0;     // E per Light3D distant intensity^2
+                const double I = l.intensity * std::pow(2.0, l.exposure);
+                const double E = kBlender * I * (double)angDeg * (double)angDeg;
+                l.intensity = std::sqrt(std::max(0.0, E / kNatron));
+                l.exposure = 0.0;
+            }
         }
     } else if (typeName == "DomeLight") {
         l.kind = GEO_ARCHIVE_LIGHT_DOME;
@@ -1114,6 +1241,22 @@ usdFillLight(const Prim& prim, const std::string& name, const float world[16],
             usdFillLightCommon(p, l);
             if (usdStaticValue(p->radius, &f) && f > 1e-6f) l.radius = f;
         }
+        if (convention == UsdConvention::Blender) {
+            // Replicate Blender's Sphere/Point import look. Blender maps
+            // intensity -> energy (x pi, linear); Natron's Cycles bridge is
+            // quadratic in intensity (it sets both the light strength and the
+            // emission shader strength). Calibrated at intensity 1 on a plane
+            // 10 units away: E_blender = 8.439e-3, E_natron = 8.427e-2, so the
+            // per-unit ratio k_b/k_n = 0.1001. Point-light irradiance falls off
+            // as 1/d^2 in both renderers (same Cycles), so the ratio is
+            // distance-independent: intensity_natron = sqrt((k_b/k_n)*I).
+            const double kBlenderPoint = 8.439e-3;
+            const double kNatronPoint = 8.427e-2;
+            const double I = l.intensity * std::pow(2.0, l.exposure);
+            const double E = kBlenderPoint * I;
+            l.intensity = std::sqrt(std::max(0.0, E / kNatronPoint));
+            l.exposure = 0.0;
+        }
     }
 }
 
@@ -1137,6 +1280,7 @@ struct UsdSceneObjWalk
 {
     std::vector<GeoArchiveCameraData>* cameras;
     std::vector<GeoArchiveLightData>* lights;
+    UsdConvention convention = UsdConvention::Standard;
     double metersPerUnit = 1.0;
     std::string baseDir;   // directory of the USD file (texture resolution)
 
@@ -1174,7 +1318,7 @@ struct UsdSceneObjWalk
         }
         if (lights && usdIsLightTypeName(typeName)) {
             GeoArchiveLightData l;
-            usdFillLight(prim, name, world, baseDir, l);
+            usdFillLight(prim, name, world, baseDir, l, convention);
             lights->push_back(l);
         }
 
@@ -1191,7 +1335,8 @@ bool
 listUsdSceneObjects(const std::string& path,
                     std::vector<GeoArchiveCameraData>* cameras,
                     std::vector<GeoArchiveLightData>* lights,
-                    std::string& err)
+                    std::string& err,
+                    UsdConvention convention)
 {
     err.clear();
     if (cameras) cameras->clear();
@@ -1218,6 +1363,7 @@ listUsdSceneObjects(const std::string& path,
     UsdSceneObjWalk walk;
     walk.cameras = cameras;
     walk.lights = lights;
+    walk.convention = convention;
     {
         const std::size_t slash = path.find_last_of("/\\");
         walk.baseDir = (slash == std::string::npos) ? std::string()
@@ -1468,7 +1614,8 @@ bool
 listUsdSceneObjects(const std::string& /*path*/,
                     std::vector<GeoArchiveCameraData>* cameras,
                     std::vector<GeoArchiveLightData>* lights,
-                    std::string& err)
+                    std::string& err,
+                    UsdConvention /*convention*/)
 {
     if (cameras) cameras->clear();
     if (lights) lights->clear();
@@ -1479,3 +1626,4 @@ listUsdSceneObjects(const std::string& /*path*/,
 NATRON_NAMESPACE_EXIT
 
 #endif // NATRON_HAVE_USD
+

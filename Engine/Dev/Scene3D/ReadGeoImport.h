@@ -403,6 +403,15 @@ struct GeoArchiveLightData
     std::string textureFile;       // DomeLight inputs:texture:file (resolved)
 };
 
+/** How USD light/transform values are interpreted on import.
+ *  Standard = the file's authored values as-is (Natron's historical behavior).
+ *  Blender  = replicate the look Blender's USD importer produces for the same
+ *             file (the "Blender Convention USD" knob). */
+enum class UsdConvention {
+    Standard,
+    Blender,
+};
+
 /** Parse `path` and collect its UsdGeomCamera prims + UsdLux light prims.
  *  The Stage is opened and freed inside the call (the caller only wants the
  *  rest-pose objects). Returns false with `err` filled on parse failure; a
@@ -412,7 +421,8 @@ struct GeoArchiveLightData
 bool listUsdSceneObjects(const std::string& path,
                          std::vector<GeoArchiveCameraData>* cameras,
                          std::vector<GeoArchiveLightData>* lights,
-                         std::string& err);
+                         std::string& err,
+                         UsdConvention convention = UsdConvention::Standard);
 
 // --- shared per-frame runtime (GeoArchiveRuntime, ReadGeoImport.cpp) -------
 //
