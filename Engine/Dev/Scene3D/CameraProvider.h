@@ -42,6 +42,14 @@ public:
     virtual double getCameraNear(double time) const { (void)time; return 0.1; }
     virtual double getCameraFar(double time) const { (void)time; return 10000.0; }
 
+    // Lens shift, normalized to the horizontal/vertical aperture (Blender's
+    // shift_x/shift_y, USD apertureOffset/aperture). 0 = centred.
+    virtual double getCameraLensShiftX(double /*time*/) const { return 0.0; }
+    virtual double getCameraLensShiftY(double /*time*/) const { return 0.0; }
+    // 0 = independent H/V apertures (Natron default), 1 = horizontal sensor
+    // fit (V derived from project aspect), 2 = vertical fit.
+    virtual int getCameraSensorFit(double /*time*/) const { return 0; }
+
     // Depth of Field
     virtual bool getCameraDOFEnabled(double /*time*/) const { return false; }
     virtual double getCameraFStop(double /*time*/) const { return 2.8; }

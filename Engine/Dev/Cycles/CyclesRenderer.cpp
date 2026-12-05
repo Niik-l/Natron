@@ -917,6 +917,17 @@ materialColorspaceToCycles(const std::string& choice)
     return ccl::ustring(choice);
 }
 
+// SeparateColor output socket for a 0=R/1=G/2=B channel index.
+static const char*
+separateColorChannelName(int channel)
+{
+    switch (channel) {
+        case 0: return "Red";
+        case 2: return "Blue";
+        default: return "Green";
+    }
+}
+
 // Pure white emitter, used for reflection-matte objects in the second render
 // pass. A flat constant emission reads as a clean matte both directly and in
 // reflections, with no dependence on scene lighting.
@@ -939,7 +950,8 @@ static ccl::Shader*
 createMaterialShader(ccl::Scene* scene, MaterialProvider* matProvider, double time,
                      bool particleColorTint = false,
                      float particleEmissionStrength = -1.0f,
-                     const MeshData* faceColorMesh = nullptr)
+                     const MeshData* faceColorMesh = nullptr,
+                     bool faceColorTint = false)
 {
     // Resolve: if a Material3D is connected, use it instead of inline knobs
     MaterialProvider* mat = matProvider;
@@ -968,6 +980,11 @@ createMaterialShader(ccl::Scene* scene, MaterialProvider* matProvider, double ti
     double r, g, b;
     mat->getMaterialBaseColor(time, r, g, b);
     principled->set_base_color(ccl::make_float3((float)r, (float)g, (float)b));
+    // USD displayColor: the file's diffuseColor is a UsdPrimvarReader_float3,
+    // imported into the mesh's per-corner "geo_face_color" attribute (Blender
+    // shades it with an ATTRIBUTE node). Use that instead of the scalar/texture.
+    const bool baseFromVCol = mat->getMaterialBaseColorFromVertexColor() &&
+                              faceColorMesh && faceColorMesh->hasVertexColors;
     principled->set_roughness((float)mat->getMaterialRoughness(time));
     principled->set_metallic((float)mat->getMaterialMetallic(time));
     principled->set_specular_ior_level((float)mat->getMaterialSpecular(time));
@@ -997,7 +1014,9 @@ createMaterialShader(ccl::Scene* scene, MaterialProvider* matProvider, double ti
         const int n = matLogCounter.fetch_add(1);
         double rr, gg, bb;
         mat->getMaterialBaseColor(time, rr, gg, bb);
-        std::        fprintf(stderr, "[CYCMAT] #%d base=(%.3f,%.3f,%.3f) rough=%.3f metal=%.3f tex='%s' texIm=%d texA=%d op=%.3f opMap=%d opInv=%d trs=%.3f ior=%.3f\n",
+        const std::string roughMapDbg = resolveTextureFrame(mat->getMaterialRoughnessMapFile(), frame);
+        const std::string metalMapDbg = resolveTextureFrame(mat->getMaterialMetallicMapFile(), frame);
+        std::        fprintf(stderr, "[CYCMAT] #%d base=(%.3f,%.3f,%.3f) rough=%.3f metal=%.3f tex='%s' texIm=%d texA=%d op=%.3f opMap=%d opInv=%d trs=%.3f ior=%.3f diffCS='%s' roughMap='%s' metalMap='%s'\n",
                      n, rr, gg, bb, mat->getMaterialRoughness(time), mat->getMaterialMetallic(time),
                      texFile.c_str(), texFile.empty() ? 0 : 1,
                      mat->getMaterialTextureUsesAlpha() ? 1 : 0,
@@ -1005,7 +1024,9 @@ createMaterialShader(ccl::Scene* scene, MaterialProvider* matProvider, double ti
                      resolveTextureFrame(mat->getMaterialOpacityMapFile(), frame).empty() ? 0 : 1,
                      mat->getMaterialOpacityInvert() ? 1 : 0,
                      mat->getMaterialTransmission(time),
-                     mat->getMaterialIOR(time));
+                     mat->getMaterialIOR(time),
+                     mat->getMaterialDiffuseColorspace().c_str(),
+                     roughMapDbg.c_str(), metalMapDbg.c_str());
     }
     if (!texFile.empty()) {
         baseTex = graph->create_node<ccl::ImageTextureNode>();
@@ -1021,9 +1042,28 @@ createMaterialShader(ccl::Scene* scene, MaterialProvider* matProvider, double ti
             }
         }
         graph->connect(texCoord->output("UV"), baseTex->input("Vector"));
-        if (!particleColorTint) {
-            graph->connect(baseTex->output("Color"), principled->input("Base Color"));
+        if (!particleColorTint && !baseFromVCol) {
+            // Base-color factor × texture (glTF baseColorFactor, FBX map value,
+            // USD diffuseColor tint): the scalar multiplies the texture instead
+            // of being discarded. White (the common file case) links directly.
+            const bool tint = (std::abs(r - 1.0) > 1e-4 ||
+                               std::abs(g - 1.0) > 1e-4 ||
+                               std::abs(b - 1.0) > 1e-4);
+            if (tint) {
+                ccl::VectorMathNode* baseMul = graph->create_node<ccl::VectorMathNode>();
+                baseMul->set_math_type(ccl::NODE_VECTOR_MATH_MULTIPLY);
+                baseMul->set_vector2(ccl::make_float3((float)r, (float)g, (float)b));
+                graph->connect(baseTex->output("Color"), baseMul->input("Vector1"));
+                graph->connect(baseMul->output("Vector"), principled->input("Base Color"));
+            } else {
+                graph->connect(baseTex->output("Color"), principled->input("Base Color"));
+            }
         }
+    }
+    if (baseFromVCol) {
+        ccl::AttributeNode* vcolAttr = graph->create_node<ccl::AttributeNode>();
+        vcolAttr->set_attribute(ccl::ustring("geo_face_color"));
+        graph->connect(vcolAttr->output("Color"), principled->input("Base Color"));
     }
 
     // Particle tint: multiply the per-particle vertex color into the base
@@ -1034,7 +1074,8 @@ createMaterialShader(ccl::Scene* scene, MaterialProvider* matProvider, double ti
     // same multiply pattern with their own attribute — placed BEFORE the
     // particle tint block; the two never combine (different node kinds).
     ccl::AttributeNode* faceColorAttr = nullptr;
-    if (faceColorMesh && faceColorMesh->hasVertexColors) {
+    if (faceColorTint && faceColorMesh && faceColorMesh->hasVertexColors &&
+        faceColorMesh->vertexColorsAreMaterial && !baseFromVCol) {
         // NOTE: not "vertex_color" — reserved std-attribute name that never
         // matches a plain named attribute (same trap as "particle_color").
         faceColorAttr = graph->create_node<ccl::AttributeNode>();
@@ -1122,14 +1163,16 @@ createMaterialShader(ccl::Scene* scene, MaterialProvider* matProvider, double ti
         graph->connect(texCoord->output("UV"), roughTex->input("Vector"));
         ccl::SeparateColorNode* roughSep = graph->create_node<ccl::SeparateColorNode>();
         graph->connect(roughTex->output("Color"), roughSep->input("Color"));
+        ccl::ShaderOutput* roughChan =
+            roughSep->output(separateColorChannelName(mat->getMaterialRoughnessMapChannel()));
         if (packedOrm) {
             ccl::MathNode* roughMul = graph->create_node<ccl::MathNode>();
             roughMul->set_math_type(ccl::NODE_MATH_MULTIPLY);
             roughMul->set_value2((float)mat->getMaterialRoughness(time));
-            graph->connect(roughSep->output("Green"), roughMul->input("Value1"));
+            graph->connect(roughChan, roughMul->input("Value1"));
             graph->connect(roughMul->output("Value"), principled->input("Roughness"));
         } else {
-            graph->connect(roughSep->output("Green"), principled->input("Roughness"));
+            graph->connect(roughChan, principled->input("Roughness"));
         }
     }
 
@@ -1186,14 +1229,16 @@ createMaterialShader(ccl::Scene* scene, MaterialProvider* matProvider, double ti
         graph->connect(texCoord->output("UV"), metalTex->input("Vector"));
         ccl::SeparateColorNode* metalSep = graph->create_node<ccl::SeparateColorNode>();
         graph->connect(metalTex->output("Color"), metalSep->input("Color"));
+        ccl::ShaderOutput* metalChan =
+            metalSep->output(separateColorChannelName(mat->getMaterialMetallicMapChannel()));
         if (packedOrm) {
             ccl::MathNode* metalMul = graph->create_node<ccl::MathNode>();
             metalMul->set_math_type(ccl::NODE_MATH_MULTIPLY);
             metalMul->set_value2((float)mat->getMaterialMetallic(time));
-            graph->connect(metalSep->output("Blue"), metalMul->input("Value1"));
+            graph->connect(metalChan, metalMul->input("Value1"));
             graph->connect(metalMul->output("Value"), principled->input("Metallic"));
         } else {
-            graph->connect(metalSep->output("Blue"), principled->input("Metallic"));
+            graph->connect(metalChan, principled->input("Metallic"));
         }
     }
 
@@ -1483,7 +1528,8 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
                                      const MotionBlurParams* motionBlur,
                                      const IntegratorParams* integrator,
                                      MaterialProvider* materialOverride,
-                                     const std::set<std::string>* holdoutObjects)
+                                     const std::set<std::string>* holdoutObjects,
+                                     double lensShiftX, double lensShiftY)
 {
     if (!_impl->initialized) return;
 
@@ -1602,7 +1648,11 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
             double ltx, lty, ltz, lr, lg, lb, lint, lexp;
             light3d->getLightParams(time, ltx, lty, ltz, lr, lg, lb, lint, lexp);
             lint *= pow(2.0, lexp);
-            float strengthScale = (float)lint * 10.0f;
+            // Match Blender/Hydra light units: a UsdLux non-distant intensity is
+            // radiance, so the Cycles strength is intensity * PI. The background
+            // node is the actual emitter (the Light below carries strength 1), so
+            // this one factor is the whole emitted radiance (linear in intensity).
+            float strengthScale = (float)lint * (float)M_PI;
             std::string envMap = light3d->getEnvironmentMap();
 
             ccl::Shader* bgShader = scene->default_background;
@@ -1749,10 +1799,24 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
 
             ccl::Light* light = scene->create_node<ccl::Light>();
             light->set_light_type(mapLightType(ltype));
-            float strengthScale = (float)lint * 10.0f;
+            // UsdLux/Hydra light-unit mapping, identical to Blender's USD import:
+            // DistantLight intensity is illuminance (Cycles strength x4); every
+            // other type is radiance (x PI). The light color lives in the Cycles
+            // strength and the emission shader stays at unit strength below, so
+            // irradiance is LINEAR in the Light3D intensity. Previously both the
+            // light strength and the emission strength were set to I*10, making
+            // E proportional to I^2 (the "quadratic bridge").
+            const float unitScale = (ltype == Light3D::eLightDistant)
+                                        ? 4.0f : (float)M_PI;
+            const float strengthScale = (float)lint * unitScale;
             light->set_strength(ccl::make_float3((float)lr * strengthScale,
                                                   (float)lg * strengthScale,
                                                   (float)lb * strengthScale));
+            // UsdLux lights use radiance semantics (schema default normalize =
+            // false): emitter size/area scale the total power, matching Blender.
+            // Cycles' default (true) divided the radiance by the emitter area, so
+            // point radius and RectLight area were normalized out of the result.
+            light->set_normalize(false);
             // Area lights use the rectangle sizes below with an overall size of
             // 1.0; Point/Spot use the Light3D Radius knob (soft shadows). Imported
             // USD SphereLight/DiskLight/CylinderLight map their authored radius
@@ -1765,11 +1829,26 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
                 if (rr > 1e-6) emitterSize = (float)rr;
             }
             light->set_size(emitterSize);
+            // Blender models Point/Spot soft size as an ad-hoc oriented disk,
+            // not a solid sphere (Cycles' "is_sphere" true). Single lights look
+            // identical either way, but an emitter inside a lamp fixture leaks
+            // differently: the sphere pokes out and reads far brighter. Match
+            // Blender so the authored classroom radius does not over-brighten.
+            if (ltype == Light3D::eLightPoint || ltype == Light3D::eLightSpot) {
+                light->set_is_sphere(false);
+            }
             light->set_use_mis(true);
             light->set_cast_shadow(std::getenv("NATRON_CYCLES_NOSHADOW") ? false : true);
             if (ltype == Light3D::eLightSpot) {
                 light->set_spot_angle((float)light3d->getSpotAngle(time) * (float)M_PI / 180.0f);
                 light->set_spot_smooth((float)light3d->getSpotSmooth(time));
+            }
+            if (ltype == Light3D::eLightDistant) {
+                // UsdLux DistantLight inputs:angle is the sun's angular diameter;
+                // Light3D stores it (degrees) in spotAngle. With normalize=false
+                // the angular size sets the solid angle and therefore irradiance
+                // (E proportional to angle^2), matching Blender's USD import.
+                light->set_angle((float)light3d->getSpotAngle(time) * (float)M_PI / 180.0f);
             }
             if (ltype == Light3D::eLightArea) {
                 light->set_sizeu((float)light3d->getAreaSizeU(time));
@@ -1798,10 +1877,13 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
                 bgNode->set_strength(strengthScale);
                 lGraph->connect(bgNode->output("Background"), lGraph->output()->input("Surface"));
             } else {
-                // Regular light: emission shader
+                // Regular light: white emitter at unit strength. The color and
+                // intensity live in ccl::Light::strength above; setting the
+                // emission strength to the intensity too (the old code) squared
+                // both the intensity and the color in the kernel.
                 ccl::EmissionNode* lEmission = lGraph->create_node<ccl::EmissionNode>();
-                lEmission->set_color(ccl::make_float3((float)lr, (float)lg, (float)lb));
-                lEmission->set_strength(strengthScale);
+                lEmission->set_color(ccl::make_float3(1.0f, 1.0f, 1.0f));
+                lEmission->set_strength(1.0f);
                 lGraph->connect(lEmission->output("Emission"), lGraph->output()->input("Surface"));
             }
 
@@ -1930,11 +2012,17 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
 
             // Override viewplane so horizontal extent at z=1 = tan(fovH/2) instead of
             // aspect * tan(fovV/2). Vertical stays at ±1 (= tan(fovV/2) after fov scale).
+            // Lens shift moves the viewplane centre by shift × (full width/height),
+            // matching Blender's camera shift_x/shift_y (no parallax).
             const float halfRatio = tanf(fovHf * 0.5f) / tanf(fovVf * 0.5f);
-            cam->viewplane.left   = -halfRatio;
-            cam->viewplane.right  =  halfRatio;
-            cam->viewplane.bottom = -1.0f;
-            cam->viewplane.top    =  1.0f;
+            const float shiftX = (float)lensShiftX;
+            const float shiftY = (float)lensShiftY;
+            const float cx = 2.0f * halfRatio * shiftX;
+            const float cy = 2.0f * shiftY;
+            cam->viewplane.left   = -halfRatio + cx;
+            cam->viewplane.right  =  halfRatio + cx;
+            cam->viewplane.bottom = -1.0f + cy;
+            cam->viewplane.top    =  1.0f + cy;
 
             // Sensor metadata (in METERS — Cycles defaults are 0.036 / 0.024 for FF35).
             // Not used in projection math; exposed to OSL/shader Camera Data nodes.
@@ -3270,7 +3358,12 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
             MaterialProvider* entryMat = (entryArch && sn.archiveEntryIdx >= 0)
                 ? entryArch->getEntryMaterialProvider(sn.archiveEntryIdx) : nullptr;
             if (entryMat) {
-                objShader = createMaterialShader(scene, entryMat, time);
+                // Pass the mesh so a primvar-driven base color can bind the
+                // per-corner displayColor attribute (USD hair/iris/pupil).
+                objShader = createMaterialShader(scene, entryMat, time,
+                                                 /*particleColorTint*/ false,
+                                                 /*particleEmissionStrength*/ -1.0f,
+                                                 (meshData && vcolOn) ? meshData.get() : nullptr);
             } else if (srcNode) {
                 MaterialProvider* matProv = dynamic_cast<MaterialProvider*>(srcNode->getEffectInstance().get());
                 if (matProv) {
@@ -3299,7 +3392,8 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
                         objShader = createMaterialShader(scene, matProv, time,
                                                          /*particleColorTint*/ false,
                                                          /*particleEmissionStrength*/ -1.0f,
-                                                         (vcolOn && sn.type == eSceneNodeMesh) ? meshData.get() : nullptr);
+                                                         (vcolOn && sn.type == eSceneNodeMesh) ? meshData.get() : nullptr,
+                                                         /*faceColorTint*/ true);
                     }
                 }
             }
@@ -3317,7 +3411,8 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
             objShader = createMaterialShader(scene, fallbackMat, time,
                                              /*particleColorTint*/ false,
                                              /*particleEmissionStrength*/ -1.0f,
-                                             (vcolOn ? meshData.get() : nullptr));
+                                             (vcolOn ? meshData.get() : nullptr),
+                                             /*faceColorTint*/ true);
             std::vector<ccl::Shader*> slotShaders;
             slotShaders.push_back(objShader);
             if (scDebugEnabled()) {
@@ -3806,10 +3901,14 @@ CyclesRenderer::renderToBufferWithCamera(const SceneGraph& sg,
                                           DeepPixelData* outDeep,
                                           int deepMaxSamples,
                                           float deepMergeThreshold,
-                                          float deepAlphaMergeThreshold)
+                                          float deepAlphaMergeThreshold,
+                                          double lensShiftX, double lensShiftY)
 {
     initialize(width, height, samples);
-    syncSceneWithCamera(sg, camTX, camTY, camTZ, camRX, camRY, camRZ, focalLength, hAperture, vAperture, time);
+    syncSceneWithCamera(sg, camTX, camTY, camTZ, camRX, camRY, camRZ,
+                        focalLength, hAperture, vAperture, time,
+                        std::vector<std::string>(), nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, lensShiftX, lensShiftY);
 
     // Deep output: enable the film-side kernel feature and install the deep
     // driver BEFORE the render starts — PathTrace::render() syncs the deep
@@ -3908,7 +4007,8 @@ CyclesRenderer::renderToBufferWithCameraMultiPass(const SceneGraph& sg,
                                                    DeepPixelData* outDeep,
                                                    int deepMaxSamples,
                                                    float deepMergeThreshold,
-                                                   float deepAlphaMergeThreshold)
+                                                   float deepAlphaMergeThreshold,
+                                                   double lensShiftX, double lensShiftY)
 {
     initialize(width, height, samples);
 
@@ -4005,7 +4105,7 @@ CyclesRenderer::renderToBufferWithCameraMultiPass(const SceneGraph& sg,
     syncSceneWithCamera(sg, camTX, camTY, camTZ, camRX, camRY, camRZ,
                         focalLength, hAperture, vAperture, time, effectiveRequested,
                         visibilityMap, activeLights, dof, motionBlur, integrator,
-                        materialOverride, holdoutObjects);
+                        materialOverride, holdoutObjects, lensShiftX, lensShiftY);
 
     // Build the full list of pass names for the output driver.
     // This includes the requested standard passes plus any light group Combined passes.
@@ -4270,9 +4370,9 @@ CyclesRenderer::renderToBufferWithCameraMultiPass(const SceneGraph& sg,
         std::vector<std::string> mattePasses;
         mattePasses.push_back("Combined");
         syncSceneWithCamera(sg, camTX, camTY, camTZ, camRX, camRY, camRZ,
-                            focalLength, hAperture, vAperture, time, mattePasses,
-                            visibilityMap, activeLights, dof, motionBlur, integrator,
-                            materialOverride, holdoutObjects);
+                        focalLength, hAperture, vAperture, time, mattePasses,
+                        visibilityMap, activeLights, dof, motionBlur, integrator,
+                        materialOverride, holdoutObjects, lensShiftX, lensShiftY);
 
         std::map<std::string, std::vector<float>> matteBuffers;
         std::vector<std::string> matteAll;

@@ -86,7 +86,18 @@ struct GeoImportMaterial
     // normal texture, staged into the .glm side folder like the diffuse map.
     // Empty = the file carries none (FBX imports leave these unset).
     std::string metallicRoughnessMapPath;
+    // Which channel of metallicRoughnessMapPath carries the value (0=R, 1=G,
+    // 2=B). glTF packs G=roughness/B=metallic; USD/Gltf may connect any
+    // `outputs:r/g/b` channel, so the importer records it per input.
+    int roughnessMapChannel = 1;
+    int metallicMapChannel = 2;
     std::string normalMapPath;
+    // UsdPreviewSurface diffuseColor driven by a UsdPrimvarReader_float3
+    // (varname="displayColor"): the base color is the mesh's per-corner
+    // displayColor primvar, NOT the scalar above. Cycles links the mesh's
+    // "geo_face_color" attribute instead (matching Blender's ATTRIBUTE node);
+    // the scalar is set to white so it never tints the vertex colors.
+    bool baseColorFromVertexColor = false;
     // Whether metallicRoughnessMapPath's BLUE channel may drive the metallic
     // input. glTF says yes (the file guarantees B is metallic); FBX texture
     // conventions do NOT — for FBX builtin Phong ufbx fills the ORM slot from
@@ -384,6 +395,11 @@ struct GeoArchiveCameraData
     double nearClip = 0.1;
     double farClip = 1000000.0;
     bool orthographic = false;
+    // Normalized lens shift (apertureOffset / aperture) and sensor fit
+    // (0=Independent, 1=Horizontal, 2=Vertical; Blender's USD import uses H).
+    double shiftX = 0.0;
+    double shiftY = 0.0;
+    int sensorFit = 0;
 };
 
 struct GeoArchiveLightData
@@ -403,15 +419,6 @@ struct GeoArchiveLightData
     std::string textureFile;       // DomeLight inputs:texture:file (resolved)
 };
 
-/** How USD light/transform values are interpreted on import.
- *  Standard = the file's authored values as-is (Natron's historical behavior).
- *  Blender  = replicate the look Blender's USD importer produces for the same
- *             file (the "Blender Convention USD" knob). */
-enum class UsdConvention {
-    Standard,
-    Blender,
-};
-
 /** Parse `path` and collect its UsdGeomCamera prims + UsdLux light prims.
  *  The Stage is opened and freed inside the call (the caller only wants the
  *  rest-pose objects). Returns false with `err` filled on parse failure; a
@@ -421,8 +428,7 @@ enum class UsdConvention {
 bool listUsdSceneObjects(const std::string& path,
                          std::vector<GeoArchiveCameraData>* cameras,
                          std::vector<GeoArchiveLightData>* lights,
-                         std::string& err,
-                         UsdConvention convention = UsdConvention::Standard);
+                         std::string& err);
 
 // --- shared per-frame runtime (GeoArchiveRuntime, ReadGeoImport.cpp) -------
 //

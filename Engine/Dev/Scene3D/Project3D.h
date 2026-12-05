@@ -121,6 +121,9 @@ public:
                             double& rx, double& ry, double& rz,
                             double& focal, double& hAperture, double& vAperture) const;
 
+    /** Lens shift of the projector camera, normalized to the apertures. */
+    void getProjectorLensShift(double time, double& shiftX, double& shiftY) const;
+
     int getProjectOn(double time) const;       // ProjectOn
     bool getCropToFrame(double time) const;     // true = transparent outside the plate frame
     double getNearClip(double time) const;

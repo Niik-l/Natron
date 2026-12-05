@@ -42,11 +42,15 @@ void computeFovs(double focalLength,
 
 // Build an OpenGL-style column-major float[16] perspective projection matrix
 // using the independent fovH/fovV derived from both apertures. Does NOT use
-// image aspect — by intent.
+// image aspect — by intent. `shiftX`/`shiftY` are the normalized lens shift
+// (fraction of the horizontal/vertical aperture, matching Blender's camera
+// shift_x/shift_y and UsdGeomCamera's aperture offsets / aperture); they move
+// the frustum off-centre without introducing parallax.
 void composeProjectionMatrix(double focalLength,
                              double hAperture, double vAperture,
                              float nearZ, float farZ,
-                             float out[16]);
+                             float out[16],
+                             double shiftX = 0.0, double shiftY = 0.0);
 
 } // namespace CameraMath
 

@@ -169,7 +169,8 @@ public:
                              const MotionBlurParams* motionBlur = nullptr,
                              const IntegratorParams* integrator = nullptr,
                              MaterialProvider* materialOverride = nullptr,
-                             const std::set<std::string>* holdoutObjects = nullptr);
+                             const std::set<std::string>* holdoutObjects = nullptr,
+                             double lensShiftX = 0.0, double lensShiftY = 0.0);
 
     /**
      * @brief Start rendering (non-blocking). Cycles renders on its own thread.
@@ -241,7 +242,8 @@ public:
                                    DeepPixelData* outDeep = nullptr,
                                    int deepMaxSamples = 32,
                                    float deepMergeThreshold = 0.001f,
-                                   float deepAlphaMergeThreshold = 0.01f);
+                                   float deepAlphaMergeThreshold = 0.01f,
+                                   double lensShiftX = 0.0, double lensShiftY = 0.0);
 
     /**
      * @brief Render to memory buffers (blocking) with multiple AOV passes and light groups.
@@ -269,7 +271,8 @@ public:
                                             DeepPixelData* outDeep = nullptr,
                                             int deepMaxSamples = 32,
                                             float deepMergeThreshold = 0.001f,
-                                            float deepAlphaMergeThreshold = 0.01f);
+                                            float deepAlphaMergeThreshold = 0.01f,
+                                            double lensShiftX = 0.0, double lensShiftY = 0.0);
 
     /**
      * @brief Set the number of samples for the next render.

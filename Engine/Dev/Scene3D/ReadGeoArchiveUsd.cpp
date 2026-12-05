@@ -86,6 +86,7 @@ using tinyusdz::TypedAttribute;
 using tinyusdz::TypedAttributeWithFallback;
 using tinyusdz::UsdPreviewSurface;
 using tinyusdz::UsdUVTexture;
+using tinyusdz::UsdPrimvarReader_float3;
 using tinyusdz::Xformable;
 
 // Convert tinyusdz's row-vector matrix4d (translation in the last ROW,
@@ -211,6 +212,70 @@ usdConnectedTextureFile(const Stage& stage, const std::vector<Path>& conns,
     }
     if (raw.empty()) return std::string();
     return usdResolveAssetPath(baseDir, raw);
+}
+
+// Output channel of a UsdUVTexture reference, e.g. `.outputs:r` -> 0,
+// `.outputs:g` -> 1, `.outputs:b` -> 2. -1 when not an explicit channel.
+int
+usdConnectedTextureChannel(const std::vector<Path>& conns)
+{
+    if (conns.empty()) return -1;
+    std::string prop = conns.front().prop_part();
+    if (prop.empty()) return -1;
+    if (prop.front() == '.') prop.erase(0, 1);
+    std::string low = prop;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    const std::string prefix = "outputs:";
+    if (low.size() <= prefix.size() ||
+        low.compare(0, prefix.size(), prefix) != 0) {
+        return -1;
+    }
+    const std::string name = low.substr(prefix.size());
+    if (name == "r" || name == "red") return 0;
+    if (name == "g" || name == "green") return 1;
+    if (name == "b" || name == "blue") return 2;
+    return -1;
+}
+
+// Follow a shader input's connection(s) to a UsdPrimvarReader_float3 and
+// return its `inputs:varname` (e.g. "displayColor"). Empty/false when the
+// input is a constant or connects to a texture/other shader.
+bool
+usdConnectedPrimvarName(const Stage& stage, const std::vector<Path>& conns,
+                        std::string* out)
+{
+    out->clear();
+    if (conns.empty()) return false;
+    const std::string shaderPath = conns.front().prim_part();
+    if (shaderPath.empty()) return false;
+    const Prim* p = NULL;
+    if (!stage.find_prim_at_path(Path(shaderPath, ""), p) || !p) {
+        return false;
+    }
+    const Shader* sh = p->as<Shader>();
+    if (!sh) return false;
+    const UsdPrimvarReader_float3* pr = sh->value.as<UsdPrimvarReader_float3>();
+    if (pr && pr->varname.authored() && !pr->varname.is_blocked()) {
+        const nonstd::optional<Animatable<std::string> > pv = pr->varname.get_value();
+        if (pv) {
+            pv.value().get(0.0, out);
+        }
+    }
+    if (out->empty()) {
+        std::map<std::string, Property>::const_iterator it = sh->props.find("inputs:varname");
+        if (it != sh->props.end()) {
+            const Attribute& a = it->second.get_attribute();
+            if (auto sv = a.get_value<std::string>()) {
+                *out = *sv;
+            }
+        }
+    }
+    if (std::getenv("NATRON_DEBUG_GEOIO")) {
+        std::fprintf(stderr, "[GEOIO-PRV] path='%s' id='%s' varname='%s'\n",
+                     shaderPath.c_str(), sh->info_id.c_str(), out->c_str());
+    }
+    return !out->empty();
 }
 
 // Read a plain (non-fallback) asset attribute, e.g. DomeLight::file.
@@ -373,6 +438,16 @@ usdFillMaterial(GeoImportMaterial& mat, const UsdPreviewSurface& ps,
         if (!diffuseAuthored) {
             mat.baseColor[0] = mat.baseColor[1] = mat.baseColor[2] = 1.0;
         }
+    } else {
+        // No texture: check for a primvar-driven color (UsdPrimvarReader_float3
+        // with varname). HumanFemale's hair/iris/pupil materials use
+        // displayColor; Blender imports that as a per-mesh color attribute.
+        std::string varname;
+        if (usdConnectedPrimvarName(stage, diffuseConns, &varname) &&
+            varname == "displayColor") {
+            mat.baseColorFromVertexColor = true;
+            mat.baseColor[0] = mat.baseColor[1] = mat.baseColor[2] = 1.0;
+        }
     }
 
     // Normal maps: only accept textures whose FILENAME looks like a normal map.
@@ -412,6 +487,12 @@ usdFillMaterial(GeoImportMaterial& mat, const UsdPreviewSurface& ps,
         usdConnectedTextureFile(stage, roughConns, baseDir);
     const std::string metalTex =
         usdConnectedTextureFile(stage, metalConns, baseDir);
+    // Honour the explicit UsdUVTexture output channel (outputs:r/g/b) instead
+    // of assuming glTF's G=roughness/B=metallic packing.
+    const int roughChan = usdConnectedTextureChannel(roughConns);
+    const int metalChan = usdConnectedTextureChannel(metalConns);
+    if (roughChan >= 0) mat.roughnessMapChannel = roughChan;
+    if (metalChan >= 0) mat.metallicMapChannel = metalChan;
     if (!roughTex.empty() && roughTex == metalTex) {
         // Packed metallic-roughness texture: G=roughness, B=metallic.
         mat.metallicRoughnessMapPath = roughTex;
@@ -591,9 +672,80 @@ usdBuildMesh(const GeomMesh& gm, MeshData* mesh, double t)
         }
     }
 
+    // Per-corner vertex colors from primvars:displayColor. A UsdPreviewSurface
+    // diffuseColor driven by UsdPrimvarReader_float3("displayColor") reads this
+    // (HumanFemale hair/iris/pupil); Blender imports it as a color attribute.
+    std::vector<float> cornerColor;
+    {
+        const std::vector<tinyusdz::value::color3f> flat = gm.get_displayColors(t);
+        if (!flat.empty()) {
+            const Interpolation interp = gm.get_displayColorsInterpolation();
+            const std::size_t faceCount = counts.size();
+            if ((interp == Interpolation::FaceVarying || interp == Interpolation::Varying) &&
+                flat.size() == cornerTotal) {
+                cornerColor.resize(cornerTotal * 3);
+                for (std::size_t i = 0; i < cornerTotal; ++i) {
+                    cornerColor[i * 3]     = flat[i].r;
+                    cornerColor[i * 3 + 1] = flat[i].g;
+                    cornerColor[i * 3 + 2] = flat[i].b;
+                }
+            } else if ((interp == Interpolation::Vertex || interp == Interpolation::Varying) &&
+                       flat.size() == numVerts) {
+                cornerColor.resize(cornerTotal * 3);
+                for (std::size_t i = 0; i < cornerTotal; ++i) {
+                    const int32_t vi = indices[i];
+                    if (vi >= 0 && (std::size_t)vi < flat.size()) {
+                        cornerColor[i * 3]     = flat[(std::size_t)vi].r;
+                        cornerColor[i * 3 + 1] = flat[(std::size_t)vi].g;
+                        cornerColor[i * 3 + 2] = flat[(std::size_t)vi].b;
+                    }
+                }
+            } else if (interp == Interpolation::Uniform && flat.size() == faceCount) {
+                cornerColor.resize(cornerTotal * 3);
+                std::size_t k = 0;
+                for (std::size_t f = 0; f < faceCount; ++f) {
+                    const int32_t c = counts[f];
+                    if (c < 3) continue;
+                    for (int32_t i = 0; i < c; ++i) {
+                        cornerColor[k * 3]     = flat[f].r;
+                        cornerColor[k * 3 + 1] = flat[f].g;
+                        cornerColor[k * 3 + 2] = flat[f].b;
+                        ++k;
+                    }
+                }
+            } else if (flat.size() == cornerTotal) {
+                cornerColor.resize(cornerTotal * 3);
+                for (std::size_t i = 0; i < cornerTotal; ++i) {
+                    cornerColor[i * 3]     = flat[i].r;
+                    cornerColor[i * 3 + 1] = flat[i].g;
+                    cornerColor[i * 3 + 2] = flat[i].b;
+                }
+            } else if (flat.size() == numVerts) {
+                cornerColor.resize(cornerTotal * 3);
+                for (std::size_t i = 0; i < cornerTotal; ++i) {
+                    const int32_t vi = indices[i];
+                    if (vi >= 0 && (std::size_t)vi < flat.size()) {
+                        cornerColor[i * 3]     = flat[(std::size_t)vi].r;
+                        cornerColor[i * 3 + 1] = flat[(std::size_t)vi].g;
+                        cornerColor[i * 3 + 2] = flat[(std::size_t)vi].b;
+                    }
+                }
+            } else {
+                // Constant (or a size we do not understand): replicate the first.
+                cornerColor.resize(cornerTotal * 3);
+                for (std::size_t i = 0; i < cornerTotal; ++i) {
+                    cornerColor[i * 3]     = flat.front().r;
+                    cornerColor[i * 3 + 1] = flat.front().g;
+                    cornerColor[i * 3 + 2] = flat.front().b;
+                }
+            }
+        }
+    }
+
     mesh->faceCounts.clear();
     mesh->faceIndices.clear();
     if (!cornerUV.empty()) mesh->uvs.clear();
+    if (!cornerColor.empty()) mesh->vertexColors.clear();
 
     std::size_t src = 0;
     for (std::size_t f = 0; f < counts.size(); ++f) {
@@ -619,6 +771,12 @@ usdBuildMesh(const GeomMesh& gm, MeshData* mesh, double t)
                 mesh->uvs.push_back(cornerUV[ci * 2]);
                 mesh->uvs.push_back(cornerUV[ci * 2 + 1]);
             }
+            if (!cornerColor.empty()) {
+                const std::size_t ci = src + (std::size_t)i;
+                mesh->vertexColors.push_back(cornerColor[ci * 3]);
+                mesh->vertexColors.push_back(cornerColor[ci * 3 + 1]);
+                mesh->vertexColors.push_back(cornerColor[ci * 3 + 2]);
+            }
         }
         src += (std::size_t)c;
     }
@@ -630,6 +788,7 @@ usdBuildMesh(const GeomMesh& gm, MeshData* mesh, double t)
     mesh->numFaces = mesh->faceCounts.size();
     mesh->hasUVs = !mesh->uvs.empty();
     mesh->texCoordComponents = mesh->hasUVs ? 2 : 0;
+    mesh->hasVertexColors = !mesh->vertexColors.empty();
     geoArchiveMatIdentity(mesh->transform);
 
     if (gm.orientation.get_value() == Orientation::LeftHanded) {
@@ -1110,6 +1269,18 @@ usdFillCamera(const tinyusdz::GeomCamera& cam, const std::string& name,
     }
     (void)mpu; // lens is unit-normalised above; clips still use it below
 
+    // UsdGeomCamera aperture offsets are in the same units as the apertures.
+    // Normalize them to fractions of the aperture (Natron's/Blender's lens
+    // shift convention). The ratio is scale-invariant, so the raw values work
+    // for both mm-authored and scene-unit-authored lenses.
+    float offx = 0.f, offy = 0.f;
+    if (!usdStaticValue(cam.horizontalApertureOffset, &offx)) offx = 0.f;
+    if (!usdStaticValue(cam.verticalApertureOffset, &offy)) offy = 0.f;
+    if (ah && ha > 1e-9f) c.shiftX = (double)offx / (double)ha;
+    if (av && va > 1e-9f) c.shiftY = (double)offy / (double)va;
+    // Blender's USD importer sets camera sensor_fit = HORIZONTAL.
+    c.sensorFit = 1;
+
     // clippingRange is in scene units -> Natron world is metres (rootMatrix
     // already scales geometry by metersPerUnit).
     tinyusdz::value::float2 cr;
@@ -1138,8 +1309,7 @@ usdFillCamera(const tinyusdz::GeomCamera& cam, const std::string& name,
 
 void
 usdFillLight(const Prim& prim, const std::string& name, const float world[16],
-             const std::string& baseDir, GeoArchiveLightData& l,
-             UsdConvention convention)
+             const std::string& baseDir, GeoArchiveLightData& l)
 {
     l.name = name;
     std::memcpy(l.world, world, sizeof(l.world));
@@ -1152,27 +1322,6 @@ usdFillLight(const Prim& prim, const std::string& name, const float world[16],
             usdFillLightCommon(p, l);
             if (usdStaticValue(p->width, &f) && f > 1e-6f) l.width = f;
             if (usdStaticValue(p->height, &f) && f > 1e-6f) l.height = f;
-        }
-        if (convention == UsdConvention::Blender) {
-            // Replicate Blender's area-light look. USD RectLight intensity is a
-            // RADIANCE (nits): Blender's rendered irradiance is proportional to
-            // intensity * emitter area. Natron's Cycles bridge is (a) QUADRATIC
-            // in intensity (it sets both ccl::Light::strength and the
-            // emission-shader strength, and the kernel multiplies them - see
-            // sample.h) and (b) normalises the area out, so its irradiance is
-            // independent of the rectangle size. The B1 calibration (2x2 rect,
-            // 5 m) gives E_natron/E_blender = 7.82 at intensity 1. Pre-compensate:
-            //   E_natron = kNatron * I^2
-            //   E_blender = kBlender * I * 2^exp * (A/4)
-            //   I_natron = sqrt(I * 2^exp * (A/4) / 7.82)
-            const double kAreaNatronOverBlender = 7.82;
-            const double calibArea = 4.0; // 2 x 2 in the B1 calibration
-            double area = l.width * l.height;
-            if (!(area > 1e-9)) area = calibArea;
-            const double I = l.intensity * std::pow(2.0, l.exposure);
-            l.intensity = std::sqrt(std::max(0.0,
-                I * (area / calibArea) / kAreaNatronOverBlender));
-            l.exposure = 0.0;
         }
     } else if (typeName == "DistantLight") {
         l.kind = GEO_ARCHIVE_LIGHT_DISTANT;
@@ -1188,28 +1337,12 @@ usdFillLight(const Prim& prim, const std::string& name, const float world[16],
             } else if (usdStaticValue(p->angle, &f) && f > 0.0f) {
                 angDeg = f;
             }
-            l.angle = (double)angDeg;
-            if (convention == UsdConvention::Blender) {
-                // Replicate Blender's USD DistantLight import look. Blender
-                // maps intensity -> energy (x4) and treats the light as a
-                // finite-angular-size source whose effective irradiance scales
-                // with the solid angle of the angular diameter, i.e.
-                //   E_blender = kBlender * intensity * 2^exposure * angle_deg^2
-                // (kBlender fitted from the B1 calibration). Natron's Cycles
-                // bridge turns a Light3D distant intensity into an effective
-                // irradiance that is QUADRATIC in the intensity (it sets both
-                // ccl::Light::strength and the emission shader strength to the
-                // same scale - a bridge bug, see REPORT: CyclesRenderer fix
-                // needed), i.e. E_natron = kNatron * intensity^2. Pre-compensate
-                // with the square root so the final irradiance lands on
-                // E_blender.
-                const double kBlender = 4.511e-3; // E per (intensity * angle_deg^2)
-                const double kNatron = 115.0;     // E per Light3D distant intensity^2
-                const double I = l.intensity * std::pow(2.0, l.exposure);
-                const double E = kBlender * I * (double)angDeg * (double)angDeg;
-                l.intensity = std::sqrt(std::max(0.0, E / kNatron));
-                l.exposure = 0.0;
-            }
+            // Blender's USD importer treats DistantLight inputs:angle as the
+            // sun's angular RADIUS: its Cycles light receives twice this value
+            // (0.526 deg in the file -> 1.052 deg). Cycles' Light::angle is the
+            // full angular diameter, so store 2*angle to reproduce Blender's
+            // irradiance, which scales with the square of that diameter.
+            l.angle = (double)angDeg * 2.0;
         }
     } else if (typeName == "DomeLight") {
         l.kind = GEO_ARCHIVE_LIGHT_DOME;
@@ -1262,30 +1395,6 @@ usdFillLight(const Prim& prim, const std::string& name, const float world[16],
             usdFillLightCommon(p, l);
             if (usdStaticValue(p->radius, &f) && f > 1e-6f) l.radius = f;
         }
-        if (convention == UsdConvention::Blender) {
-            // Replicate Blender's Sphere/Point import look. Blender maps
-            // intensity -> energy (x pi, linear); Natron's Cycles bridge is
-            // quadratic in intensity (it sets both the light strength and the
-            // emission shader strength, and the kernel multiplies them).
-            // Calibrated at intensity 1, radius 0.5, on a plane 10 units away:
-            // E_blender = 8.439e-3, E_natron = 8.427e-2. Point-light
-            // irradiance falls off as 1/d^2 in both renderers, so the ratio is
-            // distance-independent. It scales with the authored sphere radius
-            // squared (measured 0.18 -> x7.7 and 0.08 -> x39.5 vs 0.5). The
-            // emitter size only softens shadows (it does not change the total
-            // irradiance in either renderer), so no size term here.
-            const double kBlenderPoint = 8.439e-3;
-            const double kNatronPoint = 8.427e-2;
-            const double refRadius = 0.5;
-            double rr = l.radius;
-            if (!(rr > 1e-6)) rr = refRadius;
-            const double rb = rr / refRadius;
-            const double radiusScale = rb * rb;
-            const double I = l.intensity * std::pow(2.0, l.exposure);
-            const double E = kBlenderPoint * radiusScale * I;
-            l.intensity = std::sqrt(std::max(0.0, E / kNatronPoint));
-            l.exposure = 0.0;
-        }
     }
 }
 
@@ -1309,7 +1418,6 @@ struct UsdSceneObjWalk
 {
     std::vector<GeoArchiveCameraData>* cameras;
     std::vector<GeoArchiveLightData>* lights;
-    UsdConvention convention = UsdConvention::Standard;
     double metersPerUnit = 1.0;
     std::string baseDir;   // directory of the USD file (texture resolution)
 
@@ -1347,7 +1455,7 @@ struct UsdSceneObjWalk
         }
         if (lights && usdIsLightTypeName(typeName)) {
             GeoArchiveLightData l;
-            usdFillLight(prim, name, world, baseDir, l, convention);
+            usdFillLight(prim, name, world, baseDir, l);
             lights->push_back(l);
         }
 
@@ -1364,8 +1472,7 @@ bool
 listUsdSceneObjects(const std::string& path,
                     std::vector<GeoArchiveCameraData>* cameras,
                     std::vector<GeoArchiveLightData>* lights,
-                    std::string& err,
-                    UsdConvention convention)
+                    std::string& err)
 {
     err.clear();
     if (cameras) cameras->clear();
@@ -1392,7 +1499,6 @@ listUsdSceneObjects(const std::string& path,
     UsdSceneObjWalk walk;
     walk.cameras = cameras;
     walk.lights = lights;
-    walk.convention = convention;
     {
         const std::size_t slash = path.find_last_of("/\\");
         walk.baseDir = (slash == std::string::npos) ? std::string()
@@ -1643,8 +1749,7 @@ bool
 listUsdSceneObjects(const std::string& /*path*/,
                     std::vector<GeoArchiveCameraData>* cameras,
                     std::vector<GeoArchiveLightData>* lights,
-                    std::string& err,
-                    UsdConvention /*convention*/)
+                    std::string& err)
 {
     if (cameras) cameras->clear();
     if (lights) lights->clear();

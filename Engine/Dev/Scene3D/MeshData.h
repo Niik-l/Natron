@@ -71,6 +71,10 @@ struct MeshData
     // only when hasVertexColors; consumers without support ignore it.
     std::vector<float> vertexColors; // r,g,b per face-corner
     bool hasVertexColors;
+    // True when vertexColors are the merged loader's per-part material colors
+    // (tint the node material); false for USD primvars:displayColor (bind only
+    // where the file's material asks for the primvar, not globally).
+    bool vertexColorsAreMaterial;
 
     // Per-face material index into the loader's file-material table (the
     // merged single-mesh payload of a multi-material file —
@@ -89,7 +93,7 @@ struct MeshData
     // bumpMeshVersion() afterwards; a freshly built MeshData needs nothing.
     unsigned long long version;
 
-    MeshData() : texCoordComponents(0), hasUVs(false), hasVertexColors(false), numVertices(0), numFaces(0), version(0)
+    MeshData() : texCoordComponents(0), hasUVs(false), hasVertexColors(false), vertexColorsAreMaterial(false), numVertices(0), numFaces(0), version(0)
     {
         for (int i = 0; i < 16; ++i) transform[i] = (i % 5 == 0) ? 1.0f : 0.0f; // identity
     }

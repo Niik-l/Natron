@@ -260,6 +260,18 @@ Project3D::getProjectorCamera(double time,
     return true;
 }
 
+void
+Project3D::getProjectorLensShift(double time, double& shiftX, double& shiftY) const
+{
+    shiftX = 0.0;
+    shiftY = 0.0;
+    EffectInstancePtr camEff = skipDots(getInput(1));
+    CameraProvider* cam = camEff ? dynamic_cast<CameraProvider*>(camEff.get()) : NULL;
+    if (!cam) return;
+    shiftX = cam->getCameraLensShiftX(time);
+    shiftY = cam->getCameraLensShiftY(time);
+}
+
 int
 Project3D::getProjectOn(double time) const
 {
@@ -305,8 +317,10 @@ Project3D::getProjectorViewProj(double time, float outVP[16]) const
     float view[16], proj[16];
     p3dBuildViewMatrix(tx, ty, tz, rx, ry, rz, view);
     const float nearC = (float)getNearClip(time);
+    double shiftX = 0.0, shiftY = 0.0;
+    getProjectorLensShift(time, shiftX, shiftY);
     CameraMath::composeProjectionMatrix(focal, hAp, vAp, (nearC > 1e-4f ? nearC : 0.1f),
-                                        (float)getFarClip(time), proj);
+                                        (float)getFarClip(time), proj, shiftX, shiftY);
     p3dMat4Mul(outVP, proj, view);  // outVP = proj * view (world -> projector clip)
     return true;
 }

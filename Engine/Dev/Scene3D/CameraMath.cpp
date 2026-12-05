@@ -31,7 +31,8 @@ computeFovs(double focalLength, double hAperture, double vAperture,
 
 void
 composeProjectionMatrix(double focalLength, double hAperture, double vAperture,
-                        float nearZ, float farZ, float out[16])
+                        float nearZ, float farZ, float out[16],
+                        double shiftX, double shiftY)
 {
     double fovHrad, fovVrad;
     computeFovs(focalLength, hAperture, vAperture, fovHrad, fovVrad);
@@ -44,6 +45,11 @@ composeProjectionMatrix(double focalLength, double hAperture, double vAperture,
     std::memset(out, 0, 16 * sizeof(float));
     out[0]  = fX;
     out[5]  = fY;
+    // Off-centre frustum terms for lens shift. A shift of +sx moves the
+    // viewplane centre by sx·(full width); in the normalized projection this
+    // is the standard A=(r+l)/(r-l)=2·sx, B=(t+b)/(t-b)=2·sy.
+    out[8]  = 2.0f * (float)shiftX;
+    out[9]  = 2.0f * (float)shiftY;
     out[10] = (farZ + nearZ) / (nearZ - farZ);
     out[11] = -1.0f;
     out[14] = (2.0f * farZ * nearZ) / (nearZ - farZ);

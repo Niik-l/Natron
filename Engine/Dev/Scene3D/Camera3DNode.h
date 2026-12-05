@@ -111,6 +111,9 @@ public:
     virtual double getCameraFocalLength(double time) const OVERRIDE;
     virtual double getCameraHAperture(double time) const OVERRIDE;
     virtual double getCameraVAperture(double time) const OVERRIDE;
+    virtual double getCameraLensShiftX(double time) const OVERRIDE;
+    virtual double getCameraLensShiftY(double time) const OVERRIDE;
+    virtual int getCameraSensorFit(double time) const OVERRIDE;
     virtual double getCameraNear(double time) const OVERRIDE;
     virtual double getCameraFar(double time) const OVERRIDE;
 
@@ -135,6 +138,9 @@ private:
     // + the project format. Called from knobChanged on aperture-knob changes,
     // and once at the end of initializeKnobs.
     void refreshAspectInfo();
+    // Apply the Sensor Fit choice by deriving the non-fixed aperture from the
+    // project aspect (Horizontal keeps H, Vertical keeps V; Independent no-op).
+    void applySensorFit();
 
     // Enable/disable the Translate/Rotate knobs from the Lock Transform state.
     // Called from knobChanged and re-applied on project load (onKnobsLoaded).

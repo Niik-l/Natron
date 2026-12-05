@@ -58,6 +58,10 @@ struct Camera3DNodePrivate
     KnobDoubleWPtr focalLength;
     KnobDoubleWPtr hAperture;
     KnobDoubleWPtr vAperture;
+    KnobDoubleWPtr lensShiftX;
+    KnobDoubleWPtr lensShiftY;
+    KnobChoiceWPtr sensorFit;
+    bool applyingSensorFit = false;
 
     // Clipping
     KnobDoubleWPtr nearClip;
@@ -306,6 +310,38 @@ Camera3DNode::initializeKnobs()
         k->setDefaultValue(defaultVAp); k->setAnimationEnabled(true);
         k->setMinimum(1.0); k->setDisplayMinimum(5.0); k->setDisplayMaximum(70.0);
         lensPage->addKnob(k); _imp->vAperture = k;
+    }
+    {
+        KnobDoublePtr k = AppManager::createKnob<KnobDouble>(this, tr("Lens Shift X"));
+        k->setName("lensShiftX"); k->setDefaultValue(0.0); k->setAnimationEnabled(true);
+        k->setMinimum(-2.0); k->setMaximum(2.0);
+        k->setDisplayMinimum(-0.5); k->setDisplayMaximum(0.5);
+        k->setHintToolTip(tr("Horizontal lens shift (fractions of the H aperture; Blender shift_x / "
+                             "UsdGeomCamera horizontalApertureOffset). Moves the frustum off-centre "
+                             "without parallax."));
+        lensPage->addKnob(k); _imp->lensShiftX = k;
+    }
+    {
+        KnobDoublePtr k = AppManager::createKnob<KnobDouble>(this, tr("Lens Shift Y"));
+        k->setName("lensShiftY"); k->setDefaultValue(0.0); k->setAnimationEnabled(true);
+        k->setMinimum(-2.0); k->setMaximum(2.0);
+        k->setDisplayMinimum(-0.5); k->setDisplayMaximum(0.5);
+        k->setHintToolTip(tr("Vertical lens shift (fractions of the V aperture; Blender shift_y / "
+                             "UsdGeomCamera verticalApertureOffset)."));
+        lensPage->addKnob(k); _imp->lensShiftY = k;
+    }
+    {
+        KnobChoicePtr k = AppManager::createKnob<KnobChoice>(this, tr("Sensor Fit"));
+        k->setName("sensorFit"); k->setAnimationEnabled(false);
+        std::vector<ChoiceOption> entries;
+        entries.push_back(ChoiceOption("Independent", "", "Use the H and V apertures as authored (Natron default)."));
+        entries.push_back(ChoiceOption("Horizontal", "", "Keep the H aperture; derive the V aperture from the project aspect (Blender sensor_fit=HORIZONTAL)."));
+        entries.push_back(ChoiceOption("Vertical", "", "Keep the V aperture; derive the H aperture from the project aspect (Blender sensor_fit=VERTICAL)."));
+        k->populateChoices(entries);
+        k->setDefaultValue(0);
+        k->setHintToolTip(tr("How the sensor apertures relate to the project aspect. Independent keeps both "
+                             "apertures (legacy Natron); Horizontal/Vertical derive the other axis like Blender."));
+        lensPage->addKnob(k); _imp->sensorFit = k;
     }
     {
         KnobDoublePtr k = AppManager::createKnob<KnobDouble>(this, tr("Near Clip"));
@@ -558,10 +594,13 @@ Camera3DNode::onKnobsLoaded()
 {
     // Re-apply the lock's enabled/disabled state after project load.
     applyTransformLock();
+    // Re-apply the sensor fit (an imported camera may carry Horizontal/Vertical
+    // while the project format is the source of truth for the derived axis).
+    refreshAspectInfo();
 }
 
 bool
-Camera3DNode::knobChanged(KnobI* k, ValueChangedReasonEnum /*reason*/,
+Camera3DNode::knobChanged(KnobI* k, ValueChangedReasonEnum reason,
                           ViewSpec /*view*/, double /*time*/,
                           bool /*originatedFromMainThread*/)
 {
@@ -577,6 +616,21 @@ Camera3DNode::knobChanged(KnobI* k, ValueChangedReasonEnum /*reason*/,
     KnobIPtr hapKnob = _imp->hAperture.lock();
     KnobIPtr vapKnob = _imp->vAperture.lock();
     KnobIPtr matchKnob = _imp->matchAspectButton.lock();
+    KnobIPtr fitKnob = _imp->sensorFit.lock();
+
+    // Sensor Fit change -> derive the non-fixed aperture from the project.
+    // (Only on an explicit choice; imported cameras keep their authored
+    // apertures so knob-value parity is preserved.)
+    if (fitKnob && k == fitKnob.get()) {
+        // Only derive the aperture on an explicit user choice. Import/project
+        // load set the knob without touching the authored apertures.
+        if (reason == eValueChangedReasonUserEdited ||
+            reason == eValueChangedReasonNatronGuiEdited) {
+            applySensorFit();
+        }
+        refreshAspectInfo();
+        return true;
+    }
 
     // "Match Project Aspect" button → compute new V Aperture from project format.
     if (matchKnob && k == matchKnob.get()) {
@@ -605,6 +659,36 @@ Camera3DNode::knobChanged(KnobI* k, ValueChangedReasonEnum /*reason*/,
     }
 
     return false;
+}
+
+void
+Camera3DNode::applySensorFit()
+{
+    if (_imp->applyingSensorFit) return;
+    KnobChoicePtr fitK = _imp->sensorFit.lock();
+    if (!fitK) return;
+    const int fit = fitK->getValue();
+    if (fit == 0) return;
+    AppInstancePtr app = getApp();
+    if (!app || !app->getProject()) return;
+    Format fmt;
+    app->getProject()->getProjectDefaultFormat(&fmt);
+    const double pw = (double)fmt.width();
+    const double ph = (double)fmt.height();
+    if (!(pw > 0.0 && ph > 0.0)) return;
+    KnobDoublePtr hap = _imp->hAperture.lock();
+    KnobDoublePtr vap = _imp->vAperture.lock();
+    if (!hap || !vap) return;
+
+    _imp->applyingSensorFit = true;
+    if (fit == 1) {
+        // Horizontal fit: keep H, derive V from the project aspect.
+        vap->setValue(hap->getValue() * (ph / pw));
+    } else if (fit == 2) {
+        // Vertical fit: keep V, derive H from the project aspect.
+        hap->setValue(vap->getValue() * (pw / ph));
+    }
+    _imp->applyingSensorFit = false;
 }
 
 void
@@ -841,6 +925,27 @@ double
 Camera3DNode::getCameraVAperture(double time) const
 {
     return _imp->vAperture.lock()->getValueAtTime(time);
+}
+
+double
+Camera3DNode::getCameraLensShiftX(double time) const
+{
+    KnobDoublePtr k = _imp->lensShiftX.lock();
+    return k ? k->getValueAtTime(time) : 0.0;
+}
+
+double
+Camera3DNode::getCameraLensShiftY(double time) const
+{
+    KnobDoublePtr k = _imp->lensShiftY.lock();
+    return k ? k->getValueAtTime(time) : 0.0;
+}
+
+int
+Camera3DNode::getCameraSensorFit(double /*time*/) const
+{
+    KnobChoicePtr k = _imp->sensorFit.lock();
+    return k ? k->getValue() : 0;
 }
 
 double

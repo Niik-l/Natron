@@ -179,9 +179,13 @@ Light3D::initializeKnobs()
     {
         KnobDoublePtr k = AppManager::createKnob<KnobDouble>(this, tr("Spot Angle"));
         k->setName("spotAngle"); k->setDefaultValue(45.0); k->setAnimationEnabled(true);
-        k->setMinimum(1.0); k->setMaximum(180.0);
+        // Also carries the distant/sun angular diameter, which is often well
+        // under 1 deg (0.526 deg for a sun-like source), so do not clamp at 1.
+        k->setMinimum(0.01); k->setMaximum(180.0);
         k->setDisplayMinimum(1.0); k->setDisplayMaximum(180.0);
-        k->setHintToolTip(tr("Spot light cone angle in degrees. Only used for Spot light type."));
+        k->setHintToolTip(tr("Spot light cone angle, or the sun's full angular diameter for "
+                             "a Distant light, in degrees. (Imported USD DistantLight angles "
+                             "are doubled to match Blender's importer.)"));
         lightPage->addKnob(k); _imp->spotAngle = k;
     }
     {

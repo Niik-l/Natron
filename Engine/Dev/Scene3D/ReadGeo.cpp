@@ -397,10 +397,13 @@ struct RGEntryMaterialAdapter : public MaterialProvider
     std::string getMaterialRoughnessMapFile() const OVERRIDE { return mat->metallicRoughnessMapPath; }
     std::string getMaterialMetallicMapFile() const OVERRIDE
     { return mat->ormMetallicEnabled ? mat->metallicRoughnessMapPath : std::string(); }
+    int getMaterialRoughnessMapChannel() const OVERRIDE { return mat->roughnessMapChannel; }
+    int getMaterialMetallicMapChannel() const OVERRIDE { return mat->metallicMapChannel; }
     std::string getMaterialNormalMapFile() const OVERRIDE { return mat->normalMapPath; }
     std::string getMaterialOpacityMapFile() const OVERRIDE { return mat->opacityMapPath; }
     double getMaterialOpacity(double) const OVERRIDE { return mat->opacity; }
     bool getMaterialTextureUsesAlpha() const OVERRIDE { return mat->textureUsesAlpha; }
+    bool getMaterialBaseColorFromVertexColor() const OVERRIDE { return mat->baseColorFromVertexColor; }
     std::string getMaterialDiffuseColorspace() const OVERRIDE { return "sRGB"; }
 };
 
@@ -453,10 +456,13 @@ struct RGMergedSlotMaterialAdapter : public MaterialProvider
     { return texLive() ? node->getMaterialTextureFile() : file.getMaterialTextureFile(); }
     std::string getMaterialRoughnessMapFile() const OVERRIDE { return file.getMaterialRoughnessMapFile(); }
     std::string getMaterialMetallicMapFile() const OVERRIDE { return file.getMaterialMetallicMapFile(); }
+    int getMaterialRoughnessMapChannel() const OVERRIDE { return file.getMaterialRoughnessMapChannel(); }
+    int getMaterialMetallicMapChannel() const OVERRIDE { return file.getMaterialMetallicMapChannel(); }
     std::string getMaterialNormalMapFile() const OVERRIDE { return file.getMaterialNormalMapFile(); }
     std::string getMaterialOpacityMapFile() const OVERRIDE { return file.getMaterialOpacityMapFile(); }
     double getMaterialOpacity(double time) const OVERRIDE { return file.getMaterialOpacity(time); }
     bool getMaterialTextureUsesAlpha() const OVERRIDE { return file.getMaterialTextureUsesAlpha(); }
+    bool getMaterialBaseColorFromVertexColor() const OVERRIDE { return file.getMaterialBaseColorFromVertexColor(); }
     std::string getMaterialDiffuseColorspace() const OVERRIDE { return file.getMaterialDiffuseColorspace(); }
 };
 
@@ -647,10 +653,6 @@ struct ReadGeoPrivate
     // files; the handler re-scans the file and spawns the matching 3D nodes.
     KnobButtonWPtr importCamerasBtn;
     KnobButtonWPtr importLightsBtn;
-    // "Blender Convention USD": interpret USD light/transform values the way
-    // Blender's USD importer does (so the render matches Blender). Active for
-    // usd* files; OFF = standard USD interpretation.
-    KnobBoolWPtr blenderConventionUsd;
     KnobBoolWPtr reverseNormals;
     KnobStringWPtr info;
 
@@ -982,18 +984,6 @@ ReadGeo::initializeKnobs()
                              "Scene3D."));
         page->addKnob(k);
         _imp->importLightsBtn = k;
-    }
-
-    {
-        KnobBoolPtr k = AppManager::createKnob<KnobBool>(this, tr("Blender Convention USD"));
-        k->setName("blenderConventionUsd");
-        k->setDefaultValue(true);
-        k->setHintToolTip(tr("Interpret USD lights the way Blender's USD importer does, "
-                             "so the imported look matches Blender (the common source of "
-                             "USD assets). Active for .usd/.usda/.usdc/.usdz. Turn off for "
-                             "the standard USD interpretation."));
-        page->addKnob(k);
-        _imp->blenderConventionUsd = k;
     }
 
     // --- Object-hierarchy (multi-emit) controls — hidden while Output Single
@@ -1577,22 +1567,6 @@ ReadGeo::loadGeoFromFile(const std::string& path)
 {
     // Serialise (re)loads against getMeshData readers on render threads.
     std::unique_lock<std::mutex> lk(_meshMutex);
-
-    // "Blender Convention USD" is active only for USD files: hide it for other
-    // formats (its value is preserved, so switching back re-applies it).
-    {
-        std::string ext;
-        const std::size_t dot = path.find_last_of('.');
-        if (dot != std::string::npos) {
-            ext = path.substr(dot);
-            for (char& c : ext) c = (char)std::tolower((unsigned char)c);
-        }
-        const bool isUsd = (ext == ".usd" || ext == ".usda" ||
-                            ext == ".usdc" || ext == ".usdz");
-        if (KnobBoolPtr bk = _imp->blenderConventionUsd.lock()) {
-            bk->setSecret(!isUsd);
-        }
-    }
 
     // GUI-only progress bridge: heavy scene builds start a ProgressPanel task
     // inside loadSceneGeo; this callback pumps the GUI safely by releasing the
@@ -3261,6 +3235,7 @@ appendArchiveMesh(const MeshData& src, const float world[16], MeshData* dst,
             dst->vertexColors.push_back(partColor[2]);
         }
         dst->hasVertexColors = true;
+        dst->vertexColorsAreMaterial = true;
     }
 
     const bool srcUVs = src.hasUVs && src.texCoordComponents == 2;
@@ -5586,13 +5561,7 @@ ReadGeo::importUsdSceneObjects(bool wantCameras)
     std::vector<GeoArchiveCameraData> cameras;
     std::vector<GeoArchiveLightData> lights;
     std::string err;
-    UsdConvention convention = UsdConvention::Standard;
-    if (KnobBoolPtr bk = _imp->blenderConventionUsd.lock()) {
-        if (bk->getValue()) {
-            convention = UsdConvention::Blender;
-        }
-    }
-    if (!listUsdSceneObjects(filePath, &cameras, &lights, err, convention)) {
+    if (!listUsdSceneObjects(filePath, &cameras, &lights, err)) {
         setPersistentMessage(eMessageTypeError,
             std::string("Import Cameras/Lights: ") + err);
         return;
@@ -5757,6 +5726,9 @@ ReadGeo::importUsdSceneObjects(bool wantCameras)
             rgSetDouble(cam, "focalLength", c.focalLength);
             rgSetDouble(cam, "hAperture", c.hAperture);
             rgSetDouble(cam, "vAperture", c.vAperture);
+            rgSetDouble(cam, "lensShiftX", c.shiftX);
+            rgSetDouble(cam, "lensShiftY", c.shiftY);
+            rgSetChoice(cam, "sensorFit", c.sensorFit);
             rgSetDouble(cam, "nearClip", c.nearClip);
             rgSetDouble(cam, "farClip", c.farClip);
             rgSetChoice(cam, "projectionType", c.orthographic ? 1 : 0);

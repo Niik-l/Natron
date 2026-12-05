@@ -314,12 +314,15 @@ UVProject::rewriteUVs(const std::vector<float>& verts,
         const double focal  = cam->getCameraFocalLength(camTime);
         const double hAp    = cam->getCameraHAperture(camTime);
         const double vAp    = cam->getCameraVAperture(camTime);
+        const double shiftX = cam->getCameraLensShiftX(camTime);
+        const double shiftY = cam->getCameraLensShiftY(camTime);
         const double nearC  = cam->getCameraNear(camTime);
         const double farC   = cam->getCameraFar(camTime);
 
         float view[16], proj[16];
         buildCameraView(tx, ty, tz, rx, ry, rz, view);
-        CameraMath::composeProjectionMatrix(focal, hAp, vAp, (float)nearC, (float)farC, proj);
+        CameraMath::composeProjectionMatrix(focal, hAp, vAp, (float)nearC, (float)farC, proj,
+                                            shiftX, shiftY);
 
         // MVP = proj * view * world.
         float viewWorld[16], mvp[16];

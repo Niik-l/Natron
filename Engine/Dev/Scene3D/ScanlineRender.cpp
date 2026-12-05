@@ -750,7 +750,8 @@ static void
 buildProjectionForMode(int projMode,
                        double focalLength, double hAperture, double vAperture,
                        double orthoWidth, double ovScaleX, double ovScaleY,
-                       float nearZ, float farZ, float out[16])
+                       float nearZ, float farZ, float out[16],
+                       double shiftX = 0.0, double shiftY = 0.0)
 {
     if (projMode == 1) {
         // Orthographic: symmetric parallel frustum. Width is user-set (world
@@ -769,7 +770,8 @@ buildProjectionForMode(int projMode,
         // Perspective (default). Overscan scales each aperture so the extra
         // pixels reveal more scene at the same per-pixel angular size.
         CameraMath::composeProjectionMatrix(focalLength, hAperture * ovScaleX,
-                                            vAperture * ovScaleY, nearZ, farZ, out);
+                                            vAperture * ovScaleY, nearZ, farZ, out,
+                                            shiftX, shiftY);
     }
 }
 
@@ -2149,9 +2151,12 @@ buildProjLayerFromProject3D(Project3D* proj, double time, ViewIdx view, int op, 
 
     const float pNear = (float)proj->getNearClip(time);
     const float pFar  = (float)proj->getFarClip(time);
+    double pShiftX = 0.0, pShiftY = 0.0;
+    proj->getProjectorLensShift(time, pShiftX, pShiftY);
     float pView[16], pProj[16];
     buildViewMatrix(tx, ty, tz, rx, ry, rz, pView);
-    CameraMath::composeProjectionMatrix(focal, hAp, vAp, (pNear > 1e-4f ? pNear : 0.1f), pFar, pProj);
+    CameraMath::composeProjectionMatrix(focal, hAp, vAp, (pNear > 1e-4f ? pNear : 0.1f), pFar, pProj,
+                                        pShiftX, pShiftY);
     mat4Mul(out.VP, pProj, pView);  // world -> projector clip
     out.forward[0] = -pView[2];
     out.forward[1] = -pView[6];
@@ -2797,6 +2802,7 @@ ScanlineRender::render(const RenderActionArgs& args)
 
     double camTX = 0, camTY = 0, camTZ = 5, camRX = 0, camRY = 0, camRZ = 0;
     double camFL = 50.0, camHA = 24.576, camVA = 18.672;
+    double camShiftX = 0.0, camShiftY = 0.0;
     float camNear = 0.1f, camFar = 10000.0f;
 
     if (cam) {
@@ -2804,6 +2810,8 @@ ScanlineRender::render(const RenderActionArgs& args)
         camFL = cam->getCameraFocalLength(args.time);
         camHA = cam->getCameraHAperture(args.time);
         camVA = cam->getCameraVAperture(args.time);
+        camShiftX = cam->getCameraLensShiftX(args.time);
+        camShiftY = cam->getCameraLensShiftY(args.time);
         camNear = (float)cam->getCameraNear(args.time);
         camFar = (float)cam->getCameraFar(args.time);
     }
@@ -3195,7 +3203,8 @@ ScanlineRender::render(const RenderActionArgs& args)
     // motion when sensor aspect != image aspect.
     float viewMatrix[16], projMatrix[16];
     buildViewMatrix(camTX, camTY, camTZ, camRX, camRY, camRZ, viewMatrix);
-    buildProjectionForMode(projMode, camFL, camHA, camVA, orthoWidth, ovScaleX, ovScaleY, camNear, camFar, projMatrix);
+    buildProjectionForMode(projMode, camFL, camHA, camVA, orthoWidth, ovScaleX, ovScaleY,
+                           camNear, camFar, projMatrix, camShiftX, camShiftY);
 
     // --- Motion blur setup ---
     int motionSamples = _imp->motionSamples.lock() ? _imp->motionSamples.lock()->getValue() : 1;
@@ -3350,19 +3359,22 @@ ScanlineRender::render(const RenderActionArgs& args)
         double pTx = (double)camTX, pTy = (double)camTY, pTz = (double)camTZ;
         double pRx = (double)camRX, pRy = (double)camRY, pRz = (double)camRZ;
         double pFL = (double)camFL, pHA = (double)camHA, pVA = (double)camVA;
+        double pShiftX = camShiftX, pShiftY = camShiftY;
         double pNear = (double)camNear, pFar = (double)camFar;
         if (cam) {
             cam->getCameraPosition(prevTime, pTx, pTy, pTz, pRx, pRy, pRz);
             pFL   = cam->getCameraFocalLength(prevTime);
             pHA   = cam->getCameraHAperture(prevTime);
             pVA   = cam->getCameraVAperture(prevTime);
+            pShiftX = cam->getCameraLensShiftX(prevTime);
+            pShiftY = cam->getCameraLensShiftY(prevTime);
             pNear = cam->getCameraNear(prevTime);
             pFar  = cam->getCameraFar(prevTime);
         }
         buildViewMatrix((float)pTx, (float)pTy, (float)pTz,
                         (float)pRx, (float)pRy, (float)pRz, prevViewMatrix);
         buildProjectionForMode(projMode, pFL, pHA, pVA, orthoWidth, ovScaleX, ovScaleY,
-                               (float)pNear, (float)pFar, prevProjMatrix);
+                               (float)pNear, (float)pFar, prevProjMatrix, pShiftX, pShiftY);
         mat4Mul(prevProjViewMatrix, prevProjMatrix, prevViewMatrix);
     }
 
@@ -3491,12 +3503,14 @@ ScanlineRender::render(const RenderActionArgs& args)
             const double sFL   = cam->getCameraFocalLength(sampleTime);
             const double sHA   = cam->getCameraHAperture(sampleTime);
             const double sVA   = cam->getCameraVAperture(sampleTime);
+            const double sShiftX = cam->getCameraLensShiftX(sampleTime);
+            const double sShiftY = cam->getCameraLensShiftY(sampleTime);
             const double sNear = cam->getCameraNear(sampleTime);
             const double sFar  = cam->getCameraFar(sampleTime);
             buildViewMatrix((float)sTx, (float)sTy, (float)sTz,
                             (float)sRx, (float)sRy, (float)sRz, viewMatrix);
             buildProjectionForMode(projMode, sFL, sHA, sVA, orthoWidth, ovScaleX, ovScaleY,
-                                   (float)sNear, (float)sFar, projMatrix);
+                                   (float)sNear, (float)sFar, projMatrix, sShiftX, sShiftY);
             mat4Mul(projViewMatrix, projMatrix, viewMatrix);
         }
 

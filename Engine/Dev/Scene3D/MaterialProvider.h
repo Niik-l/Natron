@@ -43,6 +43,13 @@ public:
     virtual double getMaterialIOR(double time) const = 0;
     virtual std::string getMaterialTextureFile() const = 0;
 
+    /**
+     * @brief Base color comes from the mesh's per-corner "geo_face_color"
+     * attribute (a USD displayColor primvar), not the scalar/texture above.
+     * File importers that support primvar-driven UsdPreviewSurface inputs set
+     * this; consumers link the mesh attribute instead of a flat color. */
+    virtual bool getMaterialBaseColorFromVertexColor() const { return false; }
+
     // The material's own name when it came from a file (glTF / FBX material name), for the
     // Cryptomatte material layer. Empty: a node material, named after its node instead.
     virtual std::string getMaterialName() const { return std::string(); }
@@ -63,6 +70,9 @@ public:
     virtual std::string getMaterialNormalMapFile() const { return std::string(); }
     virtual std::string getMaterialRoughnessMapFile() const { return std::string(); }
     virtual std::string getMaterialMetallicMapFile() const { return std::string(); }
+    /** Channel carrying roughness/metallic in those map files (0=R,1=G,2=B). */
+    virtual int getMaterialRoughnessMapChannel() const { return 1; }
+    virtual int getMaterialMetallicMapChannel() const { return 2; }
     virtual std::string getMaterialEmissionMapFile() const { return std::string(); }
     virtual std::string getMaterialTransmissionMapFile() const { return std::string(); }
     virtual double getMaterialNormalStrength(double /*time*/) const { return 1.0; }

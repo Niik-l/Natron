@@ -1658,6 +1658,8 @@ Viewport3D::paintGL()
         const double focal = lookCam->getCameraFocalLength(time);
         const double hAp = lookCam->getCameraHAperture(time);
         const double vAp = lookCam->getCameraVAperture(time);
+        const double shiftX = lookCam->getCameraLensShiftX(time);
+        const double shiftY = lookCam->getCameraLensShiftY(time);
         const float near_ = (float)lookCam->getCameraNear(time);
         const float far_ = (float)lookCam->getCameraFar(time);
 
@@ -1677,7 +1679,8 @@ Viewport3D::paintGL()
         out[15] = 1.f;
 
         // Projection — both apertures, no aspect (matches ScanlineRender).
-        CameraMath::composeProjectionMatrix(focal, hAp, vAp, near_, far_, _imp->cameraProjection);
+        CameraMath::composeProjectionMatrix(focal, hAp, vAp, near_, far_, _imp->cameraProjection,
+                                            shiftX, shiftY);
 
         // Camera gate — letterbox the 3D draw region to the camera sensor aspect
         // so the wireframe matches ScanlineRender's output bit-perfectly. Without
