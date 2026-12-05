@@ -808,6 +808,11 @@ bool available(std::string* why)
     if (why) {
         *why = g.device ? g.adapterName : g.initError;
     }
+    if (getenv("NATRON_DEFOCUS_DEBUG")) {
+        std::fprintf(stderr, "[DEFOCUS] available=%d adapter='%s' err='%s'\n",
+                     g.device != nullptr, g.adapterName.c_str(), g.initError.c_str());
+        std::fflush(stderr);
+    }
     return g.device != nullptr;
 }
 
