@@ -113,6 +113,10 @@ def main():
         for cfg in configs:
             copy_tree(os.path.join(ocio_src, cfg), os.path.join(ocio_dst, cfg))
     copy_tree(os.path.join(E, "etc", "fonts"), os.path.join(res, "etc", "fonts"))
+    # CFBundleIconFile is Icon.icns; without the file Finder shows a generic icon
+    icon = os.path.join(root, "Gui", "Resources", "Images", "natronIcon.icns")
+    if os.path.exists(icon):
+        shutil.copy2(icon, os.path.join(res, "Icon.icns"))
     # fontconfig still needs the env's font files on some setups
     fonts_conf = os.path.join(res, "etc", "fonts", "fonts.conf")
     if os.path.exists(fonts_conf):

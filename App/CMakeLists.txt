@@ -60,6 +60,14 @@ if(NATRON_FASTVOLUME AND APPLE)
         COMMENT "Copying libwgpu_native.dylib next to Natron")
 endif()
 if(APPLE)
+    # The .app icon: CFBundleIconFile points at Icon.icns but the file has to be
+    # copied into Contents/Resources, otherwise Finder shows the generic app icon.
+    add_custom_command(TARGET Natron POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:Natron>/Resources"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/Gui/Resources/Images/natronIcon.icns"
+            "$<TARGET_BUNDLE_CONTENT_DIR:Natron>/Resources/Icon.icns"
+        COMMENT "Copying the application icon into the bundle")
     set_target_properties(Natron PROPERTIES
         MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_BUNDLE_NAME "${PROJECT_NAME}"
