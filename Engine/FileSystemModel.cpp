@@ -1567,8 +1567,18 @@ FileGathererThread::abortGathering()
 
     QMutexLocker k(&_imp->abortRequestsMutex);
     ++_imp->abortRequests;
+    // The gatherer only checks for an abort between directory entries; a huge or
+    // slow directory (a file dialog pointed at "/" or a network mount) can spend
+    // tens of seconds inside QDir::entryInfoList() before it looks. Waiting
+    // forever here froze the whole GUI when the file dialog was closed (macOS
+    // hang report: SequenceFileDialog dtor -> FileSystemModel dtor ->
+    // quitGatherer -> QWaitCondition::wait). Bound the wait instead.
+    QDeadlineTimer deadline(5000);
     while (_imp->abortRequests > 0) {
-        _imp->abortRequestsCond.wait(k.mutex());
+        if ( !_imp->abortRequestsCond.wait(k.mutex(), deadline) ) {
+            _imp->abortRequests = 0;
+            break;
+        }
     }
 }
 
@@ -1591,9 +1601,19 @@ FileGathererThread::quitGatherer()
     }
     {
         QMutexLocker k(&_imp->mustQuitMutex);
+        QDeadlineTimer deadline(5000);
         while (_imp->mustQuit) {
-            _imp->mustQuitCond.wait(k.mutex());
+            if ( !_imp->mustQuitCond.wait(k.mutex(), deadline) ) {
+                // Still stuck in a scan: do not hang the destructor (and the
+                // GUI) forever. Stop the thread and carry on.
+                _imp->mustQuit = false;
+                break;
+            }
         }
+    }
+    if ( isRunning() ) {
+        terminate();
+        wait(2000);
     }
 }
 
