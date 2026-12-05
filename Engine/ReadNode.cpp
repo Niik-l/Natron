@@ -704,6 +704,10 @@ ReadNodePrivate::createReadNode(bool throwErrors,
         if (throwErrors) {
             QString message = tr("Could not find a decoder to read %1 file format")
             .arg( QString::fromUtf8( ext.c_str() ) );
+            if ( (ext == "spz") || (ext == "splat") || (ext == "ply") || (ext == "ksplat") ) {
+                message += tr("\n\nThis is a 3D Gaussian splat scene: use the ReadSplats node "
+                              "(Image/3D menu or the Node Graph tab menu), not Read.");
+            }
             throw std::runtime_error( message.toStdString() );
         }
         defaultFallback = true;
