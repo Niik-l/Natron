@@ -1134,18 +1134,24 @@ AppManagerPrivate::initGl(bool checkRenderingReq)
     }
 
 
-    if (!GLAD_GL_ARB_texture_float) {
-        glHasTextureFloat = false;
-    } else {
-        glHasTextureFloat = true;
-    }
+    // Core profile (3.2+) provides VBO/PBO/FBO/VAO and float textures as
+    // core functionality, so the ARB extension flags glad reports are false
+    // even though the features exist (glGetString(GL_EXTENSIONS) is empty in
+    // core profiles). Treat 3.2+ as satisfying those legacy requirements.
+    const bool core32 = (GLVersion.major > 3) || (GLVersion.major == 3 && GLVersion.minor >= 2);
+    const bool haveTextureFloat = GLAD_GL_ARB_texture_float || core32;
+    const bool haveVBO = GLAD_GL_ARB_vertex_buffer_object || core32;
+    const bool havePBO = GLAD_GL_ARB_pixel_buffer_object || core32;
+    const bool haveFBO = GLAD_GL_ARB_framebuffer_object || GLAD_GL_EXT_framebuffer_object || core32;
+    const bool haveVAO = GLAD_GL_ARB_vertex_array_object || GLAD_GL_APPLE_vertex_array_object || core32;
+    glHasTextureFloat = haveTextureFloat;
 
 
     if ( !glLoaded ||
         GLVersion.major < NATRON_OPENGL_VERSION_REQUIRED_MAJOR ||
         (GLVersion.major == NATRON_OPENGL_VERSION_REQUIRED_MAJOR && GLVersion.minor < NATRON_OPENGL_VERSION_REQUIRED_MINOR) ||
-        !GLAD_GL_ARB_pixel_buffer_object ||
-        !GLAD_GL_ARB_vertex_buffer_object) {
+        !havePBO ||
+        !haveVBO) {
 
         viewerReq.error = tr("Failed to load OpenGL.");
         addOpenGLRequirementsString(viewerReq.error, eOpenGLRequirementsTypeViewer);
@@ -1159,9 +1165,7 @@ AppManagerPrivate::initGl(bool checkRenderingReq)
     }
 
     if (checkRenderingReq) {
-        if (!GLAD_GL_ARB_texture_float ||
-            (!GLAD_GL_ARB_framebuffer_object && !GLAD_GL_EXT_framebuffer_object) ||
-            (!GLAD_GL_ARB_vertex_array_object && !GLAD_GL_APPLE_vertex_array_object))
+        if (!haveTextureFloat || !haveFBO || !haveVAO)
         {
             renderingReq.error += QLatin1String("<p>");
             renderingReq.error += tr("Failed to load OpenGL.");

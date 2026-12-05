@@ -41,6 +41,7 @@
 #include <iostream>
 
 #include <QCoreApplication>
+#include <QSurfaceFormat>
 
 #ifdef DEBUG
 #include "Global/FloatingPointExceptions.h"
@@ -76,6 +77,20 @@ int main(int argc, char *argv[])
                                                            boost_adaptbx::floating_point::exception_trapping::invalid |
                                                            boost_adaptbx::floating_point::exception_trapping::overflow);
 #endif
+
+    // macOS: every QOpenGLWidget in the window must use the same format, or Qt
+    // falls back to unshared contexts and cannot composite the widgets' FBO
+    // textures (the 3D viewport renders but the screen stays black). Request a
+    // core 4.1 default before QApplication is created.
+    {
+        QSurfaceFormat fmt;
+        fmt.setRenderableType(QSurfaceFormat::OpenGL);
+        fmt.setVersion(4, 1);
+        fmt.setProfile(QSurfaceFormat::CoreProfile);
+        fmt.setDepthBufferSize(24);
+        fmt.setStencilBufferSize(8);
+        QSurfaceFormat::setDefaultFormat(fmt);
+    }
 
 #ifdef Q_OS_WIN
     // Setup Windows console output

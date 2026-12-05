@@ -226,13 +226,18 @@ makeAttribsFromFBConfig(const FramebufferConfig& pixelFormatAttrs,
     }
     attributes.push_back(kCGLPFAClosestPolicy);
     attributes.push_back(kCGLPFAAccelerated);
-    /* Request an OpenGL 3.2 profile if one is available */
-    GLint version_major, version_minor;
-    CGLGetVersion(&version_major, &version_minor);
-    if (version_major > 1 || (version_major == 1 && version_minor >= 3)) {
+    /* Always request an explicit profile. CGLGetVersion() returns the CGL API
+       version (1.2), not the OS version, so it must not gate the profile. */
+    {
         attributes.push_back(kCGLPFAOpenGLProfile);
         if (coreProfile) {
-            attributes.push_back( (CGLPixelFormatAttribute) kCGLOGLPVersion_3_2_Core );
+            // macOS caps GL at 4.1 core; ask for it when the caller wants >=4 so
+            // that GLSL 330+ is available (3.2 core only guarantees GLSL 1.50).
+            if (major >= 4) {
+                attributes.push_back( (CGLPixelFormatAttribute) kCGLOGLPVersion_GL4_Core );
+            } else {
+                attributes.push_back( (CGLPixelFormatAttribute) kCGLOGLPVersion_3_2_Core );
+            }
         } else {
             attributes.push_back( (CGLPixelFormatAttribute) kCGLOGLPVersion_Legacy );
         }
