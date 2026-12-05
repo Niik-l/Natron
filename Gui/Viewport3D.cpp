@@ -22,6 +22,7 @@
 // ***** END PYTHON BLOCK *****
 
 #include "Viewport3D.h"
+#include "Gui/GLCompat.h"
 
 #include <cmath>
 #include <cfloat>
@@ -44,6 +45,10 @@ CLANG_DIAG_OFF(uninitialized)
 #include <QMenu>
 #include <QAction>
 #include <QContextMenuEvent>
+#include <QSurfaceFormat>
+#include <QImage>
+#include <QOpenGLContext>
+#include <QShowEvent>
 CLANG_DIAG_ON(deprecated)
 CLANG_DIAG_ON(uninitialized)
 
@@ -1022,6 +1027,22 @@ Viewport3D::Viewport3D(Gui* gui,
     , _imp(new Viewport3DPrivate())
 {
     Q_UNUSED(shareWidget);
+
+    // macOS has no compatibility profile above OpenGL 2.1, but the viewport
+    // needs shaders (GLSL 330/410) and the fixed-function API is emulated by
+    // GLCompat on top of a core context.  Request 4.1 core for this widget
+    // only: the 2D viewers stay on Qt's default (legacy) context.
+    {
+        QSurfaceFormat fmt = format();
+        fmt.setRenderableType(QSurfaceFormat::OpenGL);
+        fmt.setVersion(4, 1);
+        fmt.setProfile(QSurfaceFormat::CoreProfile);
+        fmt.setDepthBufferSize(24);
+        fmt.setStencilBufferSize(8);
+        fmt.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
+        setFormat(fmt);
+    }
+
     setMouseTracking(true);
     setFocusPolicy(Qt::ClickFocus);
     // Don't let Qt auto-fire contextMenuEvent on right-click. We trigger the
@@ -1106,6 +1127,22 @@ Viewport3D::resetCamera()
 void
 Viewport3D::initializeGL()
 {
+    {
+        QOpenGLContext* ctx = context();
+        QSurfaceFormat f = ctx ? ctx->format() : QSurfaceFormat();
+        std::fprintf(stderr, "[VP3D] initializeGL ctx=%p valid=%d ver=%d.%d profile=%d\n",
+                     (void*)ctx, ctx ? (int)ctx->isValid() : -1,
+                     f.majorVersion(), f.minorVersion(), (int)f.profile());
+        std::fflush(stderr);
+    }
+    GLCompat::reset();
+    {
+        const GLubyte* ver = glGetString(GL_VERSION);
+        const GLubyte* sl = glGetString(GL_SHADING_LANGUAGE_VERSION);
+        std::fprintf(stderr, "[Viewport3D] GL_VERSION=%s GLSL=%s\n",
+                     ver ? (const char*)ver : "?", sl ? (const char*)sl : "?");
+        std::fflush(stderr);
+    }
     glEnable(GL_DEPTH_TEST);
     glClearColor(0.15f, 0.15f, 0.15f, 1.0f);
     glEnable(GL_POINT_SMOOTH);
@@ -1152,35 +1189,42 @@ Viewport3D::initializeGL()
         }
         _imp->meshShaderReady = false;
         const char* vtx =
-            "#version 430 compatibility\n"
-            "varying vec2 vUV;\n"
-            "varying float vLit;\n"
-            "varying vec3 vCol;\n"
+            "#version 410 core\n"
+            "layout(location = 0) in vec3 aPos;\n"
+            "layout(location = 1) in vec4 aColor;\n"
+            "layout(location = 2) in vec2 aUV;\n"
+            "layout(location = 3) in vec3 aNormal;\n"
+            "uniform mat4 u_mvp;\n"
+            "uniform mat3 u_normalMatrix;\n"
+            "out vec2 vUV;\n"
+            "out float vLit;\n"
+            "out vec3 vCol;\n"
             "void main() {\n"
-            "    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n"
-            "    vec3 n = gl_NormalMatrix * gl_Normal;\n"
+            "    gl_Position = u_mvp * vec4(aPos, 1.0);\n"
+            "    vec3 n = u_normalMatrix * aNormal;\n"
             "    float len = length(n);\n"
             "    float nl = (len > 1e-8) ? abs(dot(n / len, vec3(0.4082482, 0.5715476, 0.7113249))) : 0.0;\n"
             "    vLit = 0.15 + nl * 0.85;\n"
-            "    vUV = gl_MultiTexCoord0.xy;\n"
-            "    vCol = gl_Color.rgb;\n"   // per-corner face colors when a COLOR_ARRAY is bound
+            "    vUV = aUV;\n"
+            "    vCol = aColor.rgb;\n"
             "}\n";
         const char* frag =
-            "#version 430 compatibility\n"
+            "#version 410 core\n"
             "uniform sampler2D u_tex;\n"
             "uniform int u_mode;\n"
             "uniform vec3 u_baseColor;\n"
-            "varying vec2 vUV;\n"
-            "varying float vLit;\n"
-            "varying vec3 vCol;\n"
+            "in vec2 vUV;\n"
+            "in float vLit;\n"
+            "in vec3 vCol;\n"
+            "out vec4 fragColor;\n"
             "void main() {\n"
             "    float f = ((u_mode & 1) != 0) ? vLit : 1.0;\n"
             "    if ((u_mode & 2) != 0) {\n"
-            "        vec4 t = texture2D(u_tex, vUV);\n"
-            "        gl_FragColor = vec4(t.rgb * f, t.a * 0.95);\n"
+            "        vec4 t = texture(u_tex, vUV);\n"
+            "        fragColor = vec4(t.rgb * f, t.a * 0.95);\n"
             "    } else {\n"
             "        vec3 base = ((u_mode & 4) != 0) ? vCol : u_baseColor;\n"
-            "        gl_FragColor = vec4(base * f, 1.0);\n"
+            "        fragColor = vec4(base * f, 1.0);\n"
             "    }\n"
             "}\n";
         GLuint vs = glCreateShader(GL_VERTEX_SHADER);
@@ -1226,25 +1270,29 @@ Viewport3D::initializeGL()
         }
         _imp->particleShaderReady = false;
         const char* vtxSrc =
-            "#version 430 compatibility\n"
-            "attribute float psize;\n"
-            "uniform float u_pxPerUnit;\n"   // pixels per world unit at depth 1: viewH / (2 tan(fov/2))
-            "uniform float u_maxPx;\n"       // cap so a camera inside the cloud cannot white out the view
-            "varying vec4 vColor;\n"
+            "#version 410 core\n"
+            "layout(location = 0) in vec3 aPos;\n"
+            "layout(location = 1) in vec4 aColor;\n"
+            "layout(location = 4) in float psize;\n"
+            "uniform mat4 u_mvp;\n"
+            "uniform float u_pxPerUnit;\n"
+            "uniform float u_maxPx;\n"
+            "out vec4 vColor;\n"
             "void main() {\n"
-            "    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n"
+            "    gl_Position = u_mvp * vec4(aPos, 1.0);\n"
             "    gl_PointSize = clamp(psize * u_pxPerUnit / max(gl_Position.w, 1e-4), 1.0, u_maxPx);\n"
-            "    vColor = gl_Color;\n"
+            "    vColor = aColor;\n"
             "}\n";
         const char* fragSrc =
-            "#version 430 compatibility\n"
-            "varying vec4 vColor;\n"
+            "#version 410 core\n"
+            "in vec4 vColor;\n"
+            "out vec4 fragColor;\n"
             "void main() {\n"
             "    vec2 pc = gl_PointCoord - vec2(0.5);\n"
             "    float dist = dot(pc, pc);\n"
             "    if (dist > 0.25) discard;\n"
             "    float alpha = 1.0 - smoothstep(0.15, 0.25, dist);\n"
-            "    gl_FragColor = vec4(vColor.rgb, vColor.a * alpha);\n"
+            "    fragColor = vec4(vColor.rgb, vColor.a * alpha);\n"
             "}\n";
 
         GLuint vs = glCreateShader(GL_VERTEX_SHADER);
@@ -1285,8 +1333,29 @@ Viewport3D::initializeGL()
     // On-demand rendering: no auto-refresh timer. The viewport repaints only when
     // something requests it — Gui::redrawAllViewers() (knob/graph changes, same path
     // the 2D viewers use), frame changes, camera navigation, or the Refresh button.
+
+    if (qEnvironmentVariableIsSet("NATRON_3D_LIVE_GRAB")) {
+        QTimer* t = new QTimer(this);
+        connect(t, &QTimer::timeout, this, [this]() {
+            QImage img = grabFramebuffer();
+            if (!img.isNull()) {
+                img.save(QString::fromUtf8("/tmp/vp3d_live.png"));
+            }
+        });
+        t->start(2000);
+    }
 }
 
+
+void
+Viewport3D::showEvent(QShowEvent* e)
+{
+    std::fprintf(stderr, "[VP3D] showEvent\n");
+    std::fflush(stderr);
+    QOpenGLWidget::showEvent(e);
+    // On-demand rendering: force the first frame when the tab becomes visible.
+    update();
+}
 
 void
 Viewport3D::resizeGL(int w, int h)
@@ -1294,6 +1363,11 @@ Viewport3D::resizeGL(int w, int h)
     _imp->viewW = w;
     _imp->viewH = h;
     glViewport(0, 0, w, h);
+    std::fprintf(stderr, "[VP3D] resizeGL %dx%d\n", w, h);
+    std::fflush(stderr);
+    // On-demand rendering: a resize recreates the widget's FBO, so schedule a
+    // repaint or the tab stays black until some other event requests one.
+    update();
 }
 
 
@@ -1598,6 +1672,15 @@ applyDollyToCamera3D(Camera3DNode* cam, double time, const float pivot[3], int d
 void
 Viewport3D::paintGL()
 {
+    {
+        static int s_paintCount = 0;
+        ++s_paintCount;
+        if (s_paintCount <= 5 || (s_paintCount % 120) == 0) {
+            std::fprintf(stderr, "[VP3D] paint #%d %dx%d visible=%d paused=%d\n",
+                         s_paintCount, _imp->viewW, _imp->viewH, (int)isVisible(), (int)_imp->paused);
+            std::fflush(stderr);
+        }
+    }
     ++_imp->paintSerial;
     purgePreviewTextures(_imp->previewGlTextures, _imp->paintSerial, 600);
     _imp->meshCache.purgeIdle(_imp->paintSerial, 600);

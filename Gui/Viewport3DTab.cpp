@@ -673,6 +673,20 @@ Viewport3DTab::onFrameSpinChanged(int value)
 // ==================== Event forwarding ====================
 
 void
+Viewport3DTab::showEvent(QShowEvent* e)
+{
+    std::fprintf(stderr, "[VP3D] tab showEvent\n");
+    std::fflush(stderr);
+    QWidget::showEvent(e);
+    // The viewport renders on demand; when its tab becomes visible, ask for a
+    // frame (unless the user paused it).
+    if (_viewport) {
+        // Paint once on show even if the user paused auto-refreshes.
+        _viewport->update();
+    }
+}
+
+void
 Viewport3DTab::enterEvent(QtCompat::QEnterEvent* e)
 {
     QWidget::enterEvent(e);

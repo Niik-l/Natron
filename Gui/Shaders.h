@@ -42,6 +42,7 @@ extern const char *histogramComputationVertex_vert;
 extern const char *histogramRendering_frag;
 extern const char *histogramRenderingVertex_vert;
 extern const char* minimal_vert;
+extern const char *histogramMaximum_vert;
 extern const char *histogramMaximum_frag;
 
 NATRON_NAMESPACE_EXIT
