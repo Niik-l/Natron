@@ -22,6 +22,13 @@ if(WIN32)
     list(APPEND NatronRenderer_SOURCES ../Natron.rc)
 endif()
 add_executable(NatronRenderer ${NatronRenderer_SOURCES})
+if(NATRON_FASTVOLUME AND APPLE)
+    add_custom_command(TARGET NatronRenderer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${NATRON_WGPU_DIR}/lib/libwgpu_native.dylib"
+            "$<TARGET_FILE_DIR:NatronRenderer>"
+        COMMENT "Copying libwgpu_native.dylib next to NatronRenderer")
+endif()
 target_link_libraries(NatronRenderer
     PRIVATE
         NatronEngine
