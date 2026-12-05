@@ -1153,6 +1153,27 @@ usdFillLight(const Prim& prim, const std::string& name, const float world[16],
             if (usdStaticValue(p->width, &f) && f > 1e-6f) l.width = f;
             if (usdStaticValue(p->height, &f) && f > 1e-6f) l.height = f;
         }
+        if (convention == UsdConvention::Blender) {
+            // Replicate Blender's area-light look. USD RectLight intensity is a
+            // RADIANCE (nits): Blender's rendered irradiance is proportional to
+            // intensity * emitter area. Natron's Cycles bridge is (a) QUADRATIC
+            // in intensity (it sets both ccl::Light::strength and the
+            // emission-shader strength, and the kernel multiplies them - see
+            // sample.h) and (b) normalises the area out, so its irradiance is
+            // independent of the rectangle size. The B1 calibration (2x2 rect,
+            // 5 m) gives E_natron/E_blender = 7.82 at intensity 1. Pre-compensate:
+            //   E_natron = kNatron * I^2
+            //   E_blender = kBlender * I * 2^exp * (A/4)
+            //   I_natron = sqrt(I * 2^exp * (A/4) / 7.82)
+            const double kAreaNatronOverBlender = 7.82;
+            const double calibArea = 4.0; // 2 x 2 in the B1 calibration
+            double area = l.width * l.height;
+            if (!(area > 1e-9)) area = calibArea;
+            const double I = l.intensity * std::pow(2.0, l.exposure);
+            l.intensity = std::sqrt(std::max(0.0,
+                I * (area / calibArea) / kAreaNatronOverBlender));
+            l.exposure = 0.0;
+        }
     } else if (typeName == "DistantLight") {
         l.kind = GEO_ARCHIVE_LIGHT_DISTANT;
         const tinyusdz::DistantLight* p = prim.as<tinyusdz::DistantLight>();
@@ -1245,15 +1266,23 @@ usdFillLight(const Prim& prim, const std::string& name, const float world[16],
             // Replicate Blender's Sphere/Point import look. Blender maps
             // intensity -> energy (x pi, linear); Natron's Cycles bridge is
             // quadratic in intensity (it sets both the light strength and the
-            // emission shader strength). Calibrated at intensity 1 on a plane
-            // 10 units away: E_blender = 8.439e-3, E_natron = 8.427e-2, so the
-            // per-unit ratio k_b/k_n = 0.1001. Point-light irradiance falls off
-            // as 1/d^2 in both renderers (same Cycles), so the ratio is
-            // distance-independent: intensity_natron = sqrt((k_b/k_n)*I).
+            // emission shader strength, and the kernel multiplies them).
+            // Calibrated at intensity 1, radius 0.5, on a plane 10 units away:
+            // E_blender = 8.439e-3, E_natron = 8.427e-2. Point-light
+            // irradiance falls off as 1/d^2 in both renderers, so the ratio is
+            // distance-independent. It scales with the authored sphere radius
+            // squared (measured 0.18 -> x7.7 and 0.08 -> x39.5 vs 0.5). The
+            // emitter size only softens shadows (it does not change the total
+            // irradiance in either renderer), so no size term here.
             const double kBlenderPoint = 8.439e-3;
             const double kNatronPoint = 8.427e-2;
+            const double refRadius = 0.5;
+            double rr = l.radius;
+            if (!(rr > 1e-6)) rr = refRadius;
+            const double rb = rr / refRadius;
+            const double radiusScale = rb * rb;
             const double I = l.intensity * std::pow(2.0, l.exposure);
-            const double E = kBlenderPoint * I;
+            const double E = kBlenderPoint * radiusScale * I;
             l.intensity = std::sqrt(std::max(0.0, E / kNatronPoint));
             l.exposure = 0.0;
         }
