@@ -42,6 +42,7 @@
 #include "Engine/ViewerInstance.h"
 #include "Global/GLIncludes.h" // GLProtectAttrib / GLProtectMatrix
 #include "Gui/Gui.h"
+#include "Gui/GLCompat.h"
 #include "Gui/GuiAppInstance.h"
 #include "Gui/InfoViewerWidget.h"
 
@@ -295,9 +296,10 @@ ViewportVR::requestRedrawVR()
 void
 ViewportVR::initializeGL()
 {
-    // Same GL flavor as the 3D viewport ("#version 430 compatibility"): legacy
-    // varyings + texture2D, fragment output into gl_FragColor, fed by an
-    // immediate-mode fullscreen quad in paintGL. The program is per-context.
+    // Core profile: the fullscreen quad and the wipe overlay go through
+    // Gui/GLCompat (no fixed-function pipeline on macOS > 2.1); the shaders
+    // are GLSL 4.10.
+    Natron::GLCompat::reset();
     if (_program) {
         glDeleteProgram(_program);
         _program = 0;
@@ -308,9 +310,10 @@ ViewportVR::initializeGL()
     glDisable(GL_DEPTH_TEST);
 
     const char* vtx =
-        "#version 430 compatibility\n"
+        "#version 410 core\n"
+        "layout(location = 0) in vec3 aPos;\n"
         "void main() {\n"
-        "    gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0);\n"
+        "    gl_Position = vec4(aPos.xy, 0.0, 1.0);\n"
         "}\n";
     // The engine delivers DISPLAY-MANAGED 8-bit RGBA bytes (channels, gain,
     // gamma, colorspace/OCIO all baked CPU-side because isGPUOcioApplicable is
@@ -324,7 +327,8 @@ ViewportVR::initializeGL()
     // inside the committed window; outside the window the pano is simply
     // "not rendered by this pass" and stays background (black).
     const char* frag =
-        "#version 430 compatibility\n"
+        "#version 410 core\n"
+        "out vec4 fragColor;\n"
         "uniform sampler2D u_texA;\n"
         "uniform sampler2D u_texB;\n"
         "uniform vec2  u_size;\n"
@@ -360,11 +364,11 @@ ViewportVR::initializeGL()
         "    bool inWin = (u_subWindow < 0.5) || (uv.x >= u_uvA0.x && uv.x <= u_uvA1.x && uv.y >= u_uvA0.y && uv.y <= u_uvA1.y);\n"
         "    if (inWin) {\n"
         "        vec2 uvCropA = u_uvA0 + uv * (u_uvA1 - u_uvA0);\n"
-        "        vec4 a = texture2D(u_texA, uvCropA);\n"
+        "        vec4 a = texture(u_texA, uvCropA);\n"
         "        col = a.rgb;\n"
         "        if (u_haveB > 0.5) {\n"
         "            vec2 uvCropB = u_uvB0 + uv * (u_uvB1 - u_uvB0);\n"
-        "            vec4 b = texture2D(u_texB, uvCropB);\n"
+        "            vec4 b = texture(u_texB, uvCropB);\n"
         "            if (u_op == 1) {\n"         // wipe-under: B to the right of the line
         "                col = mix(a.rgb, b.rgb, step(u_wipeX, c.x));\n"
         "            } else if (u_op == 2) {\n" // wipe-over: B to the left of the line
@@ -376,7 +380,7 @@ ViewportVR::initializeGL()
         "            }\n"
         "        }\n"
         "    }\n"
-        "    gl_FragColor = vec4(col, 1.0);\n"
+        "    fragColor = vec4(col, 1.0);\n"
         "}\n";
 
     GLuint vs = glCreateShader(GL_VERTEX_SHADER);
@@ -445,7 +449,16 @@ ViewportVR::resizeGL(int /*w*/, int /*h*/)
 void
 ViewportVR::paintGL()
 {
+    glViewport(0, 0, (GLsizei)(width() * devicePixelRatioF()),
+                     (GLsizei)(height() * devicePixelRatioF()));
     glClear(GL_COLOR_BUFFER_BIT);
+    if (getenv("NATRON_VR_DEBUG")) {
+        std::fprintf(stderr, "[VRP] ready=%d slotA(vis=%d tex=%p) slotB(vis=%d tex=%p) fullFrame=%d op=%d\n",
+                     (int)_programReady, (int)_slots[0].isVisible, (void*)_slots[0].texture.get(),
+                     (int)_slots[1].isVisible, (void*)_slots[1].texture.get(),
+                     (int)_fullFrameProcessing, (int)_compositingOp);
+        std::fflush(stderr);
+    }
     if (!_programReady) {
         return;
     }
@@ -644,10 +657,10 @@ ViewportVR::drawWipeOverlay()
 
     GLProtectAttrib a(GL_ENABLE_BIT | GL_LINE_BIT | GL_CURRENT_BIT | GL_POINT_BIT | GL_COLOR_BUFFER_BIT);
     {
-        GLProtectMatrix p(GL_PROJECTION);
+        glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
         {
-            GLProtectMatrix m(GL_MODELVIEW);
+            glMatrixMode(GL_MODELVIEW);
             glLoadIdentity();
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

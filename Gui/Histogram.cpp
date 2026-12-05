@@ -37,6 +37,9 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_OFF
 #include <QMouseEvent>
 GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
 #include <QDebug>
+#include <cstdio>
+#include <cstdlib>
+
 #include <QApplication>
 #include <QToolButton>
 #include <QActionGroup>
@@ -61,6 +64,24 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
 #include "Gui/Menu.h"
 #include "Gui/NodeGraph.h"
 #include "Gui/Shaders.h"
+
+/* macOS has no compatibility profile above 2.1 and the app runs on a 4.1 core
+   context, where glBegin/glVertex/glColor/glMatrixMode/glOrtho do nothing. The
+   histogram draws its scale, bars and pickers with exactly those calls, so route
+   them through the same compat layer the viewers use. The histogram's own real
+   GL paths (VBO/FBO histogram, textures, buffers) keep the real entry points. */
+#include "Gui/GLCompat.h"
+#undef glEnable
+#undef glDisable
+#undef glGetFloatv
+#undef glPushAttrib
+#undef glPopAttrib
+#undef glBindBuffer
+#undef glDrawArrays
+#undef glDrawElements
+#undef glVertexAttribPointer
+#undef glEnableVertexAttribArray
+#undef glDisableVertexAttribArray
 #include "Gui/TextRenderer.h"
 #include "Gui/ViewerGL.h"
 #include "Gui/ViewerTab.h"
@@ -501,6 +522,11 @@ ImagePtr HistogramPrivate::getHistogramImage(RectI* imagePortion) const
     if (viewer) {
         image = viewer->getViewer()->getLastRenderedImageByMipmapLevel( textureIndex, viewer->getInternalNode()->getMipmapLevelFromZoomFactor() );
     }
+    if (getenv("NATRON_HIST_DEBUG")) {
+        std::fprintf(stderr, "[HIST] actionIndex=%d name='%s' viewer=%p tex=%d image=%p\n",
+                     index, viewerName.c_str(), (void*)viewer, textureIndex, (void*)image.get());
+        std::fflush(stderr);
+    }
 
     if (!useImageRoD) {
         if (viewer) {
@@ -686,6 +712,9 @@ Histogram::initializeGL()
 
     assert( QOpenGLContext::currentContext() == context() );
 
+    // per-context program/VAO/state for the fixed-function emulation
+    Natron::GLCompat::reset();
+
 
 #ifdef NATRON_HISTOGRAM_USING_OPENGL
     _imp->histogramComputingShader.reset( new QOpenGLShaderProgram( context() ) );
@@ -700,6 +729,9 @@ Histogram::initializeGL()
     }
 
     _imp->histogramMaximumShader.reset( new QOpenGLShaderProgram( context() ) );
+    if ( !_imp->histogramMaximumShader->addShaderFromSourceCode(QOpenGLShader::Vertex, histogramMaximum_vert) ) {
+        qDebug() << _imp->histogramMaximumShader->log();
+    }
     if ( !_imp->histogramMaximumShader->addShaderFromSourceCode(QOpenGLShader::Fragment, histogramMaximum_frag) ) {
         qDebug() << _imp->histogramMaximumShader->log();
     }
@@ -1064,7 +1096,7 @@ HistogramPrivate::computeHistogram(Histogram::DisplayModeEnum channel)
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_RECTANGLE_ARB, inputTex);
             histogramMaximumShader->setUniformValue("Tex", 0);
-            textureMap_Polygon(0, 0, wTarget, 1, 0, 0, wTarget, 1);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             histogramMaximumShader->release();
             stopRenderingTo();
             inputTex = histogramReductionsTexture[i];
@@ -1077,7 +1109,7 @@ HistogramPrivate::computeHistogram(Histogram::DisplayModeEnum channel)
         histogramMaximumShader->bind();
         histogramMaximumShader->setUniformValue("Tex", 0);
         startRenderingTo(fboMaximum, attachment, 1, 1);
-        textureMap_Polygon(0, 0, 1, 1, 0, 0, 1, 1);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         histogramMaximumShader->release();
         stopRenderingTo(); // modifies GL_TRANSFORM
         glCheckError();
@@ -1181,10 +1213,14 @@ Histogram::paintGL()
 
     {
         GLProtectAttrib a(GL_TRANSFORM_BIT | GL_COLOR_BUFFER_BIT);
-        GLProtectMatrix p(GL_PROJECTION);
+        // On a core profile GLProtectMatrix's glMatrixMode is a no-op (it is
+        // compiled against the real GL entry points), so select the stacks
+        // explicitly through the compat layer; otherwise glOrtho lands on the
+        // modelview and the histogram is drawn in one quarter of the pane.
+        glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
         glOrtho(zoomLeft, zoomRight, zoomBottom, zoomTop, 1, -1);
-        GLProtectMatrix m(GL_MODELVIEW);
+        glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
         glCheckError();
 

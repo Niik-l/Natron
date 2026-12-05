@@ -32,6 +32,7 @@
 #include <stdexcept>
 
 #include "Global/GLIncludes.h" //!<must be included before QGlWidget because of gl.h and glew.h
+#include "Gui/GLCompat.h"
 #include <QApplication> // qApp
 
 #include <QOpenGLShaderProgram>
@@ -987,7 +988,7 @@ ViewerGL::Implementation::buildOcioShaderIfNeeded()
         OCIO_VIEWER::ConstGPUProcessorRcPtr gpu = proc->getDefaultGPUProcessor();
 
         OCIO_VIEWER::GpuShaderDescRcPtr desc = OCIO_VIEWER::GpuShaderDesc::CreateShaderDesc();
-        desc->setLanguage(OCIO_VIEWER::GPU_LANGUAGE_GLSL_1_2);  // match Natron's legacy viewer GLSL
+        desc->setLanguage(OCIO_VIEWER::GPU_LANGUAGE_GLSL_4_0);  // core-profile viewer
         desc->setFunctionName("OCIODisplay");
         desc->setResourcePrefix("ocio_");
         gpu->extractGpuShaderInfo(desc);
@@ -1078,13 +1079,16 @@ ViewerGL::Implementation::buildOcioShaderIfNeeded()
     // viewer gamma slider behaves identically in 8-bit and 32-bit float. The CPU gamma
     // LUT clamps to [0,1] and is skipped at gamma==1 (HDR preserved); mirror both here.
     std::string frag;
+    frag += "#version 410 core\n";
+    frag += "in vec2 vTexCoord;\n";
+    frag += "out vec4 fragColor;\n";
     frag += "uniform sampler2D Tex;\n";
     frag += "uniform float gain;\n";
     frag += "uniform float offset;\n";
     frag += "uniform float gamma;\n";
     frag += shaderText;
     frag += "\nvoid main() {\n";
-    frag += "    vec4 c = texture2D(Tex, gl_TexCoord[0].st);\n";
+    frag += "    vec4 c = texture(Tex, vTexCoord);\n";
     frag += "    c.rgb = c.rgb * gain + offset;\n";
     frag += "    if (gamma <= 0.0) {\n";
     frag += "        c.rgb = vec3(greaterThanEqual(c.rgb, vec3(1.0)));\n";
@@ -1092,7 +1096,7 @@ ViewerGL::Implementation::buildOcioShaderIfNeeded()
     frag += "        c.rgb = pow(clamp(c.rgb, vec3(0.0), vec3(1.0)), vec3(1.0 / gamma));\n";
     frag += "    }\n";
     frag += "    c = OCIODisplay(c);\n";
-    frag += "    gl_FragColor = c;\n";
+    frag += "    fragColor = c;\n";
     frag += "}\n";
 
     // Create the program parented to the GL context, exactly like shaderRGB.
