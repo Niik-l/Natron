@@ -49,6 +49,8 @@
 
 #include "Engine/CLArgs.h"
 
+#include "Global/MacBundlePaths.h"
+
 #ifdef NATRON_DEV_CRASH_LOG
 #include "DevCrashHandler.h"
 #endif
@@ -70,6 +72,10 @@ int main(int argc, char *argv[])
 {
 #ifdef NATRON_DEV_CRASH_LOG
     Natron::Dev::installCrashHandler();
+#endif
+
+#ifdef __APPLE__
+    Natron::setupMacBundleEnvironment();
 #endif
 
 #ifdef DEBUG
