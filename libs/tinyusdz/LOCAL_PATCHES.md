@@ -36,6 +36,28 @@ Read-only USD support (`ReadGeo`) links a pinned static copy of tinyusdz.
    This feeds Natron's `ReadGeo` Import Lights path, which maps it to the
    `Light3D` Environment Map knob.
 
+4. `src/usda-reader.cc` + `src/usdc-reader.cc` — `RectLight` (UsdLux Rect/
+   Area light) is not registered as a prim type in either reader (Geometry/
+   Portal/Plugin are likewise absent). The parser therefore falls back to a
+   `Model` prim: `prim.as<RectLight>()` fails, `IsXformablePrim(Model)` is
+   false, so `GetLocalTransform` returns identity and the light loses its
+   transform + width/height/intensity. Add in `usda-reader.cc` next to the
+   other lights:
+
+   ```
+   DEFINE_PRIM_TYPE(RectLight, kRectLight, value::TYPE_ID_LUX_RECT);
+   ```
+
+   and in `usdc-reader.cc`'s `RECONSTRUCT_PRIM` block:
+
+   ```
+   RECONSTRUCT_PRIM(RectLight, typeName, prim_name, spec)
+   ```
+
+   plus `RegisterReconstructCallback<RectLight>();` in `usda-reader.cc`'s
+   callback list (defining the trait alone does not register the parser hook).
+   `ReconstructPrim<RectLight>` already exists in `prim-reconstruct.cc`.
+
 ## Natron-side build configuration
 
 `Natron/libs/CMakeLists.txt` adds the subdirectory only when
