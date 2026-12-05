@@ -144,6 +144,14 @@ struct GeoArchiveNodeData
     int parentIndex = -1;   // index into nodes[]; -1 = archive root
     bool isMesh = false;    // true => a mesh piece (meshIndex valid)
     int meshIndex = -1;     // index into meshes[]
+    // Native instancer node (OpenUSD PointInstancer): carries an instancer
+    // record instead of a mesh. Prototype meshes are normal meshes[] entries
+    // referenced by the instancer (the OpenUSD helper emits them without an
+    // owning node); isInstancerPrototype is reserved for formats that do emit
+    // prototype nodes so consumers can skip drawing them standalone.
+    bool isInstancer = false;
+    int instancerIndex = -1;
+    bool isInstancerPrototype = false;
 
     // Rest local transform. For transform nodes: TRS when hasTrs, else the
     // raw composed matrix in localMatrix. glTF/FBX nodes authored as a bare
@@ -211,6 +219,25 @@ struct GeoArchiveMeshData
     int morphNodeIndex = -1;
 };
 
+/** One prototype group of a native instancer: the mesh entries it
+ *  instantiates plus, per instance using this prototype, its local
+ *  column-major transform (N*16 floats). Native instancers are produced by the
+ *  OpenUSD helper for UsdGeomPointInstancer; consumers share one mesh per
+ *  prototype mesh index and create one object per transform. */
+struct GeoArchiveInstancerPrototype
+{
+    std::vector<int> meshIndices;      // into meshes[]
+    std::vector<float> restTransforms; // N*16 column-major; empty = none
+};
+
+/** A native instancer record attached to a node (node.isInstancer). */
+struct GeoArchiveInstancerData
+{
+    std::string name;
+    std::string fullPath;
+    std::vector<GeoArchiveInstancerPrototype> prototypes;
+};
+
 struct GeoArchiveAnimSamplerData
 {
     std::vector<double> times;   // seconds, ascending
@@ -240,6 +267,10 @@ struct GeoArchiveFrameEval
 {
     std::vector<float> nodeLocals;    // nodes.size() * 16, column-major
     std::vector<MeshDataPtr> deformed; // meshes.size() entries (may alias rest)
+    // Per-instancer instance transforms for this frame (N*16 column-major),
+    // parallel to GeoArchiveResult::instancers. Empty entries fall back to the
+    // instancer's restTransforms (static scenes).
+    std::vector<std::vector<float>> instancerTransforms;
 };
 
 /** One non-geometry scene object (camera / light) discovered in the file, kept
@@ -281,6 +312,9 @@ struct GeoArchiveResult
     // Cameras / lights present in the file (listed in the Archive Contents tree;
     // not emitted as geometry). Empty for formats without the concept.
     std::vector<GeoArchiveSceneObject> sceneObjects;
+    // Native instancers (OpenUSD PointInstancer path). Referenced by node
+    // entries carrying isInstancer/instancerIndex. Other formats leave empty.
+    std::vector<GeoArchiveInstancerData> instancers;
     double animTimeBegin = 0.0;   // source-space seconds of anims[0]
     double animTimeEnd = 0.0;
     // True when the loader flipped every rest mesh's winding (reverseWinding
@@ -365,6 +399,32 @@ bool evaluateUsdArchiveFrame(void* stage,
                              GeoArchiveFrameEval& out,
                              std::string& err,
                              const GeoArchiveMorphOverride* morphOverride = NULL);
+
+// --- OpenUSD out-of-process helper (Engine/Dev/OPENUSD-SCOPE.md) -----------
+//
+// The pxr-backed helper (tools/usdhelper/usdhelper.py) composes the stage,
+// samples the requested time, expands PointInstancer into native instancer
+// records and writes a neutral `.usdarc` (tools/usdhelper/NEUTRAL-ARCHIVE.md).
+// Natron parses that into GeoArchiveResult; it never links pxr.
+//
+// Enabled by setting NATRON_USD_OPENUSD=1. The interpreter/script are located
+// from NATRON_USD_HELPER_PY / NATRON_USD_HELPER_SCRIPT (or a bundled default).
+// When disabled/unavailable callers fall back to tinyusdz.
+
+/** True when the OpenUSD helper path is enabled by the environment. */
+bool usdOpenUsdHelperEnabled();
+
+/** Run the helper on `sourcePath` and load its neutral archive. Returns
+ *  ok=false with `err` set on any failure (missing helper, process error,
+ *  malformed archive); callers then fall back to tinyusdz. Implemented in
+ *  ReadGeoArchiveUsdNeutral.cpp. */
+GeoArchiveResult loadUsdArchiveViaOpenUsdHelper(const std::string& sourcePath,
+                                                std::string& err);
+
+/** Parse an existing neutral archive file into GeoArchiveResult (no helper
+ *  process). Exposed for tests/tools. */
+GeoArchiveResult loadUsdNeutralArchive(const std::string& neutralPath,
+                                       std::string& err);
 
 // --- USD cameras & lights (ReadGeo "Import Cameras" / "Import Lights") -----
 //

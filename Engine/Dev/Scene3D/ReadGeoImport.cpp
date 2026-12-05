@@ -612,7 +612,22 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
         data = loadFbxArchiveImport(path, &fbxScene);
     } else if (ext == ".usd" || ext == ".usda" || ext == ".usdc" || ext == ".usdz") {
         isUsd = true;
-        data = loadUsdArchiveImport(path, &usdStage);
+        // OpenUSD (pxr) out-of-process helper when enabled; tinyusdz otherwise
+        // and as the fallback when the helper is missing/fails.
+        if (usdOpenUsdHelperEnabled()) {
+            std::string helperErr;
+            data = loadUsdArchiveViaOpenUsdHelper(path, helperErr);
+            if (!data.ok) {
+                if (std::getenv("NATRON_DEBUG_GEOIO") && !helperErr.empty()) {
+                    std::fprintf(stderr, "[GEOIO] OpenUSD helper unavailable, "
+                                         "falling back to tinyusdz: %s\n",
+                                 helperErr.c_str());
+                }
+                data = loadUsdArchiveImport(path, &usdStage);
+            }
+        } else {
+            data = loadUsdArchiveImport(path, &usdStage);
+        }
     } else {
         err = "Unsupported file extension for the scene-format reader. "
               "Use .glb, .gltf, .fbx, .usd, .usda, .usdc or .usdz.";
