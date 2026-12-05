@@ -1,0 +1,2333 @@
+From 47a3f2e5ab0f1b75be27c669d304adfd1126051a Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Sat, 5 Dec 2026 06:37:01 -0800
+Subject: [PATCH 2/5] macos: core-profile port of the viewers (Gui/GLCompat)
+
+GLCompat emulates the fixed-function API (matrix stacks, immediate mode with
+GL_QUADS/GL_POLYGON, client arrays, textures, alpha test, line stipple,
+push/pop attrib, glVertex2d/2i, glColor3d, glTexCoord2i) on a 4.1 core
+context. State and GL objects are per QOpenGLContext.
+
+- Viewport3D: per-widget core format, 410-core mesh/particle shaders, reset()
+  on initializeGL, repaint on resize/show.
+- ViewerGL/ViewerGLPrivate: GLCompat in both TUs, RGB/black/OCIO shaders on
+  GLSL 4.0, PBO ARB aliases, queued re-render after the core context exists.
+- ViewportVR: 410-core pano shader (aPos quad via GLCompat), explicit matrix
+  modes in the wipe overlay, glViewport in paintGL.
+- Histogram: GLCompat for the scale/bars/pickers, GLSL 4.10 shaders for the
+  GPU path, explicit matrix modes (the panel used to draw in one quarter).
+---
+ Gui/GLCompat.cpp        | 1207 +++++++++++++++++++++++++++++++++++++++
+ Gui/GLCompat.h          |  168 ++++++
+ Gui/Histogram.cpp       |   44 +-
+ Gui/Shaders.cpp         |  226 ++++----
+ Gui/Shaders.h           |    1 +
+ Gui/ViewerGL.cpp        |   26 +-
+ Gui/ViewerGLPrivate.cpp |   10 +-
+ Gui/Viewport3D.cpp      |  133 ++++-
+ Gui/Viewport3D.h        |    1 +
+ Gui/Viewport3DTab.cpp   |   14 +
+ Gui/Viewport3DTab.h     |    1 +
+ Gui/ViewportVR.cpp      |   35 +-
+ 12 files changed, 1695 insertions(+), 171 deletions(-)
+ create mode 100644 Gui/GLCompat.cpp
+ create mode 100644 Gui/GLCompat.h
+
+diff --git a/Gui/GLCompat.cpp b/Gui/GLCompat.cpp
+new file mode 100644
+index 0000000..8f7450b
+--- /dev/null
++++ b/Gui/GLCompat.cpp
+@@ -0,0 +1,1207 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * This file is part of Natron <https://natrongithub.github.io/>.
++ *
++ * Fixed-function compatibility layer on top of OpenGL 4.1 core.
++ * See Gui/GLCompat.h for the rationale.
++ * ***** END LICENSE BLOCK ***** */
++
++#define NATRON_GUI_GLCOMPAT_NO_MACROS
++#include "Gui/GLCompat.h"
++#include <QOpenGLContext>
++
++#include <cmath>
++#include <cstddef>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <algorithm>
++#include <map>
++#include <vector>
++
++namespace Natron {
++namespace GLCompat {
++namespace {
++
++// --------------------------------------------------------------------------
++// 4x4 matrices, column-major (same layout as GL)
++// --------------------------------------------------------------------------
++struct Mat4 {
++    GLfloat m[16];
++};
++
++void
++setIdentity(Mat4& a)
++{
++    std::memset(a.m, 0, sizeof(a.m));
++    a.m[0] = a.m[5] = a.m[10] = a.m[15] = 1.0f;
++}
++
++Mat4
++multiply(const Mat4& a, const Mat4& b)
++{
++    Mat4 r;
++    for (int c = 0; c < 4; ++c) {
++        for (int row = 0; row < 4; ++row) {
++            GLfloat s = 0.0f;
++            for (int k = 0; k < 4; ++k) {
++                s += a.m[k * 4 + row] * b.m[c * 4 + k];
++            }
++            r.m[c * 4 + row] = s;
++        }
++    }
++    return r;
++}
++
++void
++makeTranslation(Mat4& r, GLfloat x, GLfloat y, GLfloat z)
++{
++    setIdentity(r);
++    r.m[12] = x;
++    r.m[13] = y;
++    r.m[14] = z;
++}
++
++void
++makeScale(Mat4& r, GLfloat x, GLfloat y, GLfloat z)
++{
++    setIdentity(r);
++    r.m[0] = x;
++    r.m[5] = y;
++    r.m[10] = z;
++}
++
++void
++makeRotation(Mat4& r, GLfloat angleDeg, GLfloat x, GLfloat y, GLfloat z)
++{
++    GLfloat len = std::sqrt(x * x + y * y + z * z);
++    if (len < 1e-8f) {
++        setIdentity(r);
++        return;
++    }
++    x /= len;
++    y /= len;
++    z /= len;
++    const GLfloat a = angleDeg * (GLfloat)(3.14159265358979323846 / 180.0);
++    const GLfloat c = std::cos(a);
++    const GLfloat s = std::sin(a);
++    const GLfloat t = 1.0f - c;
++    setIdentity(r);
++    r.m[0]  = t * x * x + c;
++    r.m[1]  = t * x * y + s * z;
++    r.m[2]  = t * x * z - s * y;
++    r.m[4]  = t * x * y - s * z;
++    r.m[5]  = t * y * y + c;
++    r.m[6]  = t * y * z + s * x;
++    r.m[8]  = t * x * z + s * y;
++    r.m[9]  = t * y * z - s * x;
++    r.m[10] = t * z * z + c;
++}
++
++void
++normalMatrix3(const Mat4& mv, GLfloat out[9])
++{
++    // inverse-transpose of the upper-left 3x3
++    const GLfloat a00 = mv.m[0], a01 = mv.m[4], a02 = mv.m[8];
++    const GLfloat a10 = mv.m[1], a11 = mv.m[5], a12 = mv.m[9];
++    const GLfloat a20 = mv.m[2], a21 = mv.m[6], a22 = mv.m[10];
++    const GLfloat det = a00 * (a11 * a22 - a12 * a21)
++                      - a01 * (a10 * a22 - a12 * a20)
++                      + a02 * (a10 * a21 - a11 * a20);
++    if (std::fabs(det) < 1e-12f) {
++        out[0] = 1.0f; out[1] = 0.0f; out[2] = 0.0f;
++        out[3] = 0.0f; out[4] = 1.0f; out[5] = 0.0f;
++        out[6] = 0.0f; out[7] = 0.0f; out[8] = 1.0f;
++        return;
++    }
++    const GLfloat inv = 1.0f / det;
++    const GLfloat i00 =  (a11 * a22 - a12 * a21) * inv;
++    const GLfloat i01 = -(a01 * a22 - a02 * a21) * inv;
++    const GLfloat i02 =  (a01 * a12 - a02 * a11) * inv;
++    const GLfloat i10 = -(a10 * a22 - a12 * a20) * inv;
++    const GLfloat i11 =  (a00 * a22 - a02 * a20) * inv;
++    const GLfloat i12 = -(a00 * a12 - a02 * a10) * inv;
++    const GLfloat i20 =  (a10 * a21 - a11 * a20) * inv;
++    const GLfloat i21 = -(a00 * a21 - a01 * a20) * inv;
++    const GLfloat i22 =  (a00 * a11 - a01 * a10) * inv;
++    // transpose
++    out[0] = i00; out[1] = i10; out[2] = i20;
++    out[3] = i01; out[4] = i11; out[5] = i21;
++    out[6] = i02; out[7] = i12; out[8] = i22;
++}
++
++// --------------------------------------------------------------------------
++// Client-array / state tracking
++// --------------------------------------------------------------------------
++struct ClientArray {
++    bool enabled;
++    GLint size;
++    GLenum type;
++    GLsizei stride;
++    const void* ptr;
++    GLuint vbo;   // GL_ARRAY_BUFFER binding when the pointer was set (0 = client memory)
++
++    ClientArray()
++        : enabled(false), size(0), type(GL_FLOAT), stride(0), ptr(0), vbo(0)
++    {}
++};
++
++struct Vertex {
++    GLfloat pos[3];
++    GLfloat col[4];
++    GLfloat uv[2];
++};
++
++struct State {
++    Mat4 projection;
++    Mat4 modelview;
++    std::vector<Mat4> projStack;
++    std::vector<Mat4> mvStack;
++    GLenum matrixMode;
++
++    GLfloat color[4];
++    GLfloat texCoord[2];
++    GLfloat normal[3];
++
++    bool texture2D;
++    bool alphaTest;
++    GLenum alphaFunc;
++    GLfloat alphaRef;
++    bool lineStipple;
++    GLint stippleFactor;
++    GLushort stipplePattern;
++
++    ClientArray vtx;
++    ClientArray col;
++    ClientArray uv;
++    ClientArray nrm;
++
++    GLuint arrayBuffer;
++    GLuint elementBuffer;
++
++    bool inBegin;
++    GLenum beginMode;
++    std::vector<Vertex> verts;
++
++    State()
++        : matrixMode(GL_MODELVIEW)
++        , texture2D(false)
++        , alphaTest(false)
++        , alphaFunc(GL_ALWAYS)
++        , alphaRef(0.0f)
++        , lineStipple(false)
++        , stippleFactor(1)
++        , stipplePattern(0xFFFF)
++        , arrayBuffer(0)
++        , elementBuffer(0)
++        , inBegin(false)
++        , beginMode(GL_POINTS)
++    {
++        setIdentity(projection);
++        setIdentity(modelview);
++        color[0] = color[1] = color[2] = color[3] = 1.0f;
++        texCoord[0] = texCoord[1] = 0.0f;
++        normal[0] = normal[1] = 0.0f;
++        normal[2] = 1.0f;
++    }
++};
++
++struct ExtraAttrib {
++    bool enabled;
++    GLint size;
++    GLenum type;
++    GLboolean normalized;
++    GLsizei stride;
++    const void* ptr;
++    GLuint vbo;
++
++    ExtraAttrib()
++        : enabled(false), size(0), type(GL_FLOAT), normalized(GL_FALSE)
++        , stride(0), ptr(0), vbo(0)
++    {}
++};
++
++// Every GL object and the fixed-function state belong to one OpenGL context.
++// Viewport3D widgets do NOT share contexts on macOS (Qt falls back to an
++// unshared context when formats differ), so keeping these in globals made the
++// second viewport reuse handles created in the first context and render black.
++struct Ctx {
++    State state;
++    std::vector<State> attribStack;
++    std::map<GLuint, ExtraAttrib> extra;
++    GLuint program;
++    GLuint vao;
++    GLuint immVbo;
++    GLuint tempVbo[4];
++    GLuint tempEbo;
++    GLint locMvp, locUseTex, locAlphaTest, locAlphaFunc, locAlphaRef;
++    GLint locStipple, locStippleFactor, locStipplePattern, locTex;
++
++    Ctx()
++        : program(0), vao(0), immVbo(0), tempEbo(0)
++        , locMvp(-1), locUseTex(-1), locAlphaTest(-1), locAlphaFunc(-1), locAlphaRef(-1)
++        , locStipple(-1), locStippleFactor(-1), locStipplePattern(-1), locTex(-1)
++    {
++        tempVbo[0] = tempVbo[1] = tempVbo[2] = tempVbo[3] = 0;
++    }
++};
++
++std::map<QOpenGLContext*, Ctx*> g_contexts;
++
++Ctx&
++ctx()
++{
++    QOpenGLContext* c = QOpenGLContext::currentContext();
++    Ctx*& p = g_contexts[c];
++    if (!p) {
++        p = new Ctx();
++    }
++    return *p;
++}
++
++// --------------------------------------------------------------------------
++// Shaders
++// --------------------------------------------------------------------------
++const char* kCompatVS =
++    "#version 410 core\n"
++    "layout(location = 0) in vec3 aPos;\n"
++    "layout(location = 1) in vec4 aColor;\n"
++    "layout(location = 2) in vec2 aUV;\n"
++    "uniform mat4 u_mvp;\n"
++    "out vec4 vColor;\n"
++    "out vec2 vUV;\n"
++    "void main() {\n"
++    "    gl_Position = u_mvp * vec4(aPos, 1.0);\n"
++    "    vColor = aColor;\n"
++    "    vUV = aUV;\n"
++    "}\n";
++
++const char* kCompatFS =
++    "#version 410 core\n"
++    "in vec4 vColor;\n"
++    "in vec2 vUV;\n"
++    "uniform sampler2D u_tex;\n"
++    "uniform int u_useTex;\n"
++    "uniform int u_alphaTest;\n"
++    "uniform int u_alphaFunc;\n"
++    "uniform float u_alphaRef;\n"
++    "uniform int u_stipple;\n"
++    "uniform int u_stippleFactor;\n"
++    "uniform int u_stipplePattern;\n"
++    "out vec4 fragColor;\n"
++    "void main() {\n"
++    "    vec4 c = vColor;\n"
++    "    if (u_useTex != 0) c *= texture(u_tex, vUV);\n"
++    "    if (u_alphaTest != 0) {\n"
++    "        bool pass = true;\n"
++    "        if (u_alphaFunc == 0x0200) pass = false;\n"
++    "        else if (u_alphaFunc == 0x0201) pass = (c.a <  u_alphaRef);\n"
++    "        else if (u_alphaFunc == 0x0202) pass = (c.a == u_alphaRef);\n"
++    "        else if (u_alphaFunc == 0x0203) pass = (c.a <= u_alphaRef);\n"
++    "        else if (u_alphaFunc == 0x0204) pass = (c.a >  u_alphaRef);\n"
++    "        else if (u_alphaFunc == 0x0205) pass = (c.a != u_alphaRef);\n"
++    "        else if (u_alphaFunc == 0x0206) pass = (c.a >= u_alphaRef);\n"
++    "        else if (u_alphaFunc == 0x0207) pass = true;\n"
++    "        if (!pass) discard;\n"
++    "    }\n"
++    "    if (u_stipple != 0) {\n"
++    "        int f = max(u_stippleFactor, 1);\n"
++    "        int bit = (int(gl_FragCoord.x) + int(gl_FragCoord.y)) / f;\n"
++    "        if (((u_stipplePattern >> (bit & 15)) & 1) == 0) discard;\n"
++    "    }\n"
++    "    fragColor = c;\n"
++    "}\n";
++
++GLuint
++compileShader(GLenum stage, const char* src, const char* name)
++{
++    GLuint sh = glCreateShader(stage);
++    glShaderSource(sh, 1, &src, NULL);
++    glCompileShader(sh);
++    GLint ok = 0;
++    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
++    if (!ok) {
++        char log[2048] = { 0 };
++        GLsizei n = 0;
++        glGetShaderInfoLog(sh, (GLsizei)sizeof(log) - 1, &n, log);
++        std::fprintf(stderr, "[GLCompat] %s compile failed:\n%s\n", name, log);
++        std::fflush(stderr);
++        glDeleteShader(sh);
++        return 0;
++    }
++    return sh;
++}
++
++GLuint
++ensureProgram()
++{
++    if (ctx().program) {
++        return ctx().program;
++    }
++    GLuint vs = compileShader(GL_VERTEX_SHADER, kCompatVS, "compat vertex");
++    GLuint fs = compileShader(GL_FRAGMENT_SHADER, kCompatFS, "compat fragment");
++    if (!vs || !fs) {
++        if (vs) glDeleteShader(vs);
++        if (fs) glDeleteShader(fs);
++        return 0;
++    }
++    ctx().program = glCreateProgram();
++    glAttachShader(ctx().program, vs);
++    glAttachShader(ctx().program, fs);
++    glLinkProgram(ctx().program);
++    glDeleteShader(vs);
++    glDeleteShader(fs);
++    GLint ok = 0;
++    glGetProgramiv(ctx().program, GL_LINK_STATUS, &ok);
++    if (!ok) {
++        char log[2048] = { 0 };
++        GLsizei n = 0;
++        glGetProgramInfoLog(ctx().program, (GLsizei)sizeof(log) - 1, &n, log);
++        std::fprintf(stderr, "[GLCompat] program link failed:\n%s\n", log);
++        std::fflush(stderr);
++        glDeleteProgram(ctx().program);
++        ctx().program = 0;
++        return 0;
++    }
++    ctx().locMvp = glGetUniformLocation(ctx().program, "u_mvp");
++    ctx().locUseTex = glGetUniformLocation(ctx().program, "u_useTex");
++    ctx().locAlphaTest = glGetUniformLocation(ctx().program, "u_alphaTest");
++    ctx().locAlphaFunc = glGetUniformLocation(ctx().program, "u_alphaFunc");
++    ctx().locAlphaRef = glGetUniformLocation(ctx().program, "u_alphaRef");
++    ctx().locStipple = glGetUniformLocation(ctx().program, "u_stipple");
++    ctx().locStippleFactor = glGetUniformLocation(ctx().program, "u_stippleFactor");
++    ctx().locStipplePattern = glGetUniformLocation(ctx().program, "u_stipplePattern");
++    ctx().locTex = glGetUniformLocation(ctx().program, "u_tex");
++    glUseProgram(ctx().program);
++    if (ctx().locTex >= 0) {
++        glUniform1i(ctx().locTex, 0);
++    }
++    glUseProgram(0);
++    if (!ctx().vao) {
++        glGenVertexArrays(1, &ctx().vao);
++    }
++    return ctx().program;
++}
++
++void
++ensureVao()
++{
++    if (!ctx().vao) {
++        glGenVertexArrays(1, &ctx().vao);
++    }
++}
++
++void
++setMatrixUniforms(GLuint prog)
++{
++    if (!prog) {
++        return;
++    }
++    GLint locMvp = glGetUniformLocation(prog, "u_mvp");
++    if (locMvp >= 0) {
++        Mat4 mvp = multiply(ctx().state.projection, ctx().state.modelview);
++        glUniformMatrix4fv(locMvp, 1, GL_FALSE, mvp.m);
++    }
++    GLint locN = glGetUniformLocation(prog, "u_normalMatrix");
++    if (locN >= 0) {
++        GLfloat n[9];
++        normalMatrix3(ctx().state.modelview, n);
++        glUniformMatrix3fv(locN, 1, GL_FALSE, n);
++    }
++}
++
++GLsizei
++typeSize(GLenum t)
++{
++    switch (t) {
++        case GL_UNSIGNED_BYTE:
++        case GL_BYTE: return 1;
++        case GL_SHORT:
++        case GL_UNSIGNED_SHORT:
++        case GL_HALF_FLOAT: return 2;
++        case GL_INT:
++        case GL_UNSIGNED_INT:
++        case GL_FLOAT: return 4;
++        case GL_DOUBLE: return 8;
++        default: return 4;
++    }
++}
++
++size_t
++maxIndexValue(const void* indices, GLenum type, GLsizei count)
++{
++    size_t mx = 0;
++    if (!indices || count <= 0) {
++        return 0;
++    }
++    if (type == GL_UNSIGNED_INT) {
++        const GLuint* p = (const GLuint*)indices;
++        for (GLsizei i = 0; i < count; ++i) {
++            if ((size_t)p[i] > mx) mx = p[i];
++        }
++    } else if (type == GL_UNSIGNED_SHORT) {
++        const GLushort* p = (const GLushort*)indices;
++        for (GLsizei i = 0; i < count; ++i) {
++            if ((size_t)p[i] > mx) mx = p[i];
++        }
++    } else if (type == GL_UNSIGNED_BYTE) {
++        const GLubyte* p = (const GLubyte*)indices;
++        for (GLsizei i = 0; i < count; ++i) {
++            if ((size_t)p[i] > mx) mx = p[i];
++        }
++    }
++    return mx;
++}
++
++void
++bindClientArray(GLuint loc,
++                const ClientArray& a,
++                bool normalized,
++                GLint first,
++                GLsizei count,
++                bool indexed,
++                const void* indices,
++                GLenum indexType,
++                GLsizei indexCount)
++{
++    if (!a.enabled) {
++        return;
++    }
++    GLsizei stride = a.stride;
++    if (stride == 0) {
++        stride = (GLsizei)a.size * typeSize(a.type);
++    }
++    GLuint vbo = a.vbo;
++    const void* offset = a.ptr;
++
++    if (vbo == 0) {
++        size_t bytes;
++        if (indexed) {
++            bytes = (maxIndexValue(indices, indexType, indexCount) + 1) * (size_t)stride;
++        } else {
++            bytes = (size_t)(first + count) * (size_t)stride;
++        }
++        if (bytes == 0) {
++            bytes = 1;
++        }
++        if (!ctx().tempVbo[loc]) {
++            glGenBuffers(1, &ctx().tempVbo[loc]);
++        }
++        glBindBuffer(GL_ARRAY_BUFFER, ctx().tempVbo[loc]);
++        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, a.ptr, GL_STREAM_DRAW);
++        vbo = ctx().tempVbo[loc];
++        offset = (const void*)((size_t)0 + (indexed ? 0 : (size_t)first * (size_t)stride));
++    } else if (!indexed && first > 0) {
++        offset = (const void*)((const char*)a.ptr + (size_t)first * (size_t)stride);
++    }
++
++    glBindBuffer(GL_ARRAY_BUFFER, vbo);
++    glVertexAttribPointer(loc, a.size, a.type, normalized ? GL_TRUE : GL_FALSE, stride, offset);
++    glEnableVertexAttribArray(loc);
++}
++
++void
++applyExtras()
++{
++    for (std::map<GLuint, ExtraAttrib>::const_iterator it = ctx().extra.begin(); it != ctx().extra.end(); ++it) {
++        const ExtraAttrib& e = it->second;
++        if (!e.enabled) {
++            continue;
++        }
++        if (e.vbo) {
++            glBindBuffer(GL_ARRAY_BUFFER, e.vbo);
++        }
++        glVertexAttribPointer(it->first, e.size, e.type, e.normalized, e.stride, e.ptr);
++        glEnableVertexAttribArray(it->first);
++    }
++}
++
++void
++disableExtras()
++{
++    for (std::map<GLuint, ExtraAttrib>::const_iterator it = ctx().extra.begin(); it != ctx().extra.end(); ++it) {
++        if (it->second.enabled) {
++            glDisableVertexAttribArray(it->first);
++        }
++    }
++}
++
++void
++drawImpl(GLenum mode,
++         GLint first,
++         GLsizei count,
++         bool indexed,
++         GLenum indexType,
++         const void* indices,
++         GLsizei indexCount)
++{
++    const bool hasLegacy = ctx().state.vtx.enabled || ctx().state.col.enabled
++                        || ctx().state.uv.enabled || ctx().state.nrm.enabled;
++
++    if (std::getenv("NATRON_DEBUG_GLCOMPAT")) {
++        GLint cp = 0;
++        glGetIntegerv(GL_CURRENT_PROGRAM, &cp);
++        std::fprintf(stderr, "[GLCOMPAT] mode=0x%x first=%d count=%d indexed=%d vtx=%d col=%d uv=%d nrm=%d ebo=%u prog=%d tex2d=%d uvVbo=%u\n",
++                     (unsigned)mode, (int)first, (int)count, (int)indexed,
++                     (int)ctx().state.vtx.enabled, (int)ctx().state.col.enabled,
++                     (int)ctx().state.uv.enabled, (int)ctx().state.nrm.enabled,
++                     (unsigned)ctx().state.elementBuffer, (int)cp,
++                     (int)ctx().state.texture2D, (unsigned)ctx().state.uv.vbo);
++        std::fflush(stderr);
++    }
++
++    if (!hasLegacy && ctx().extra.empty()) {
++        if (indexed) {
++            glDrawElements(mode, count, indexType, indices);
++        } else {
++            glDrawArrays(mode, first, count);
++        }
++        return;
++    }
++
++    GLint prevProg = 0;
++    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
++    GLuint prog = (GLuint)prevProg;
++    bool usingCompat = false;
++    if (prog == 0) {
++        prog = ensureProgram();
++        if (!prog) {
++            return;
++        }
++        glUseProgram(prog);
++        usingCompat = true;
++    }
++    ensureVao();
++    glBindVertexArray(ctx().vao);
++
++    setMatrixUniforms(prog);
++
++    if (usingCompat) {
++        glActiveTexture(GL_TEXTURE0);
++        GLint tex = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
++        glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
++        glUniform1i(ctx().locUseTex, ctx().state.texture2D ? 1 : 0);
++        glUniform1i(ctx().locAlphaTest, ctx().state.alphaTest ? 1 : 0);
++        glUniform1i(ctx().locAlphaFunc, (GLint)ctx().state.alphaFunc);
++        glUniform1f(ctx().locAlphaRef, ctx().state.alphaRef);
++        glUniform1i(ctx().locStipple, ctx().state.lineStipple ? 1 : 0);
++        glUniform1i(ctx().locStippleFactor, ctx().state.stippleFactor);
++        glUniform1i(ctx().locStipplePattern, (GLint)ctx().state.stipplePattern);
++    }
++
++    bindClientArray(0, ctx().state.vtx, false, first, count, indexed, indices, indexType, indexCount);
++    bindClientArray(1, ctx().state.col, ctx().state.col.type == GL_UNSIGNED_BYTE, first, count, indexed, indices, indexType, indexCount);
++    bindClientArray(2, ctx().state.uv, false, first, count, indexed, indices, indexType, indexCount);
++    bindClientArray(3, ctx().state.nrm, ctx().state.nrm.type == GL_BYTE, first, count, indexed, indices, indexType, indexCount);
++
++    if (!ctx().state.vtx.enabled) {
++        glDisableVertexAttribArray(0);
++        glVertexAttrib3f(0, 0.0f, 0.0f, 0.0f);
++    }
++    if (!ctx().state.col.enabled) {
++        glDisableVertexAttribArray(1);
++        glVertexAttrib4f(1, ctx().state.color[0], ctx().state.color[1], ctx().state.color[2], 1.0f);
++    }
++    if (!ctx().state.uv.enabled) {
++        glDisableVertexAttribArray(2);
++        glVertexAttrib2f(2, 0.0f, 0.0f);
++    }
++    if (!ctx().state.nrm.enabled) {
++        glDisableVertexAttribArray(3);
++        glVertexAttrib3f(3, 0.0f, 0.0f, 1.0f);
++    }
++
++    applyExtras();
++
++    if (indexed) {
++        if (ctx().state.elementBuffer) {
++            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx().state.elementBuffer);
++            glDrawElements(mode, count, indexType, indices);
++        } else {
++            const GLsizeiptr bytes = (GLsizeiptr)count * (GLsizeiptr)typeSize(indexType);
++            if (!ctx().tempEbo) {
++                glGenBuffers(1, &ctx().tempEbo);
++            }
++            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx().tempEbo);
++            glBufferData(GL_ELEMENT_ARRAY_BUFFER, bytes, indices, GL_STREAM_DRAW);
++            glDrawElements(mode, count, indexType, 0);
++            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
++        }
++    } else {
++        glDrawArrays(mode, first, count);
++    }
++
++    for (GLuint i = 0; i < 4; ++i) {
++        glDisableVertexAttribArray(i);
++    }
++    disableExtras();
++    glBindVertexArray(0);
++    glBindBuffer(GL_ARRAY_BUFFER, ctx().state.arrayBuffer);
++    if (usingCompat) {
++        glUseProgram((GLuint)prevProg);
++    }
++}
++
++} // anonymous namespace
++
++// --------------------------------------------------------------------------
++// Public API
++// --------------------------------------------------------------------------
++void
++reset()
++{
++    if (ctx().program) {
++        glDeleteProgram(ctx().program);
++        ctx().program = 0;
++    }
++    if (ctx().vao) {
++        glDeleteVertexArrays(1, &ctx().vao);
++        ctx().vao = 0;
++    }
++    if (ctx().immVbo) {
++        glDeleteBuffers(1, &ctx().immVbo);
++        ctx().immVbo = 0;
++    }
++    for (int i = 0; i < 4; ++i) {
++        if (ctx().tempVbo[i]) {
++            glDeleteBuffers(1, &ctx().tempVbo[i]);
++            ctx().tempVbo[i] = 0;
++        }
++    }
++    if (ctx().tempEbo) {
++        glDeleteBuffers(1, &ctx().tempEbo);
++        ctx().tempEbo = 0;
++    }
++    ctx().state = State();
++    ctx().attribStack.clear();
++    ctx().extra.clear();
++    ctx().locMvp = ctx().locUseTex = ctx().locAlphaTest = ctx().locAlphaFunc = -1;
++    ctx().locAlphaRef = ctx().locStipple = ctx().locStippleFactor = ctx().locStipplePattern = ctx().locTex = -1;
++}
++
++void
++begin(GLenum mode)
++{
++    ctx().state.inBegin = true;
++    ctx().state.beginMode = mode;
++    ctx().state.verts.clear();
++}
++
++void
++end()
++{
++    if (!ctx().state.inBegin) {
++        return;
++    }
++    ctx().state.inBegin = false;
++    if (getenv("NATRON_VR_DEBUG")) {
++        std::fprintf(stderr, "[GC] end mode=0x%x verts=%d\n", (unsigned)ctx().state.beginMode,
++                     (int)ctx().state.verts.size());
++        std::fflush(stderr);
++    }
++    if (ctx().state.verts.empty()) {
++        return;
++    }
++
++    GLint prevProg = 0;
++    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
++    GLuint prog = (GLuint)prevProg;
++    bool usingCompat = false;
++    if (prog == 0) {
++        prog = ensureProgram();
++        if (!prog) {
++            ctx().state.verts.clear();
++            return;
++        }
++        glUseProgram(prog);
++        usingCompat = true;
++    }
++    ensureVao();
++    glBindVertexArray(ctx().vao);
++    setMatrixUniforms(prog);
++
++    glActiveTexture(GL_TEXTURE0);
++    GLint tex = 0;
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
++    glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
++    if (usingCompat) {
++        glUniform1i(ctx().locUseTex, ctx().state.texture2D ? 1 : 0);
++        glUniform1i(ctx().locAlphaTest, ctx().state.alphaTest ? 1 : 0);
++        glUniform1i(ctx().locAlphaFunc, (GLint)ctx().state.alphaFunc);
++        glUniform1f(ctx().locAlphaRef, ctx().state.alphaRef);
++        glUniform1i(ctx().locStipple, ctx().state.lineStipple ? 1 : 0);
++        glUniform1i(ctx().locStippleFactor, ctx().state.stippleFactor);
++        glUniform1i(ctx().locStipplePattern, (GLint)ctx().state.stipplePattern);
++    }
++
++    if (!ctx().immVbo) {
++        glGenBuffers(1, &ctx().immVbo);
++    }
++    glBindBuffer(GL_ARRAY_BUFFER, ctx().immVbo);
++
++    const GLsizei stride = (GLsizei)sizeof(Vertex);
++    GLenum mode = ctx().state.beginMode;
++
++    std::vector<Vertex> tri;
++    const Vertex* data = NULL;
++    GLsizei count = 0;
++    GLenum drawMode = mode;
++
++    if (mode == GL_QUADS) {
++        tri.reserve((ctx().state.verts.size() / 4) * 6);
++        for (size_t i = 0; i + 3 < ctx().state.verts.size(); i += 4) {
++            tri.push_back(ctx().state.verts[i + 0]);
++            tri.push_back(ctx().state.verts[i + 1]);
++            tri.push_back(ctx().state.verts[i + 2]);
++            tri.push_back(ctx().state.verts[i + 0]);
++            tri.push_back(ctx().state.verts[i + 2]);
++            tri.push_back(ctx().state.verts[i + 3]);
++        }
++        data = tri.empty() ? NULL : &tri[0];
++        count = (GLsizei)tri.size();
++        drawMode = GL_TRIANGLES;
++    } else if (mode == GL_POLYGON) {
++        // Not a core primitive; the 2D viewer uses it for the image/checker quads.
++        data = &ctx().state.verts[0];
++        count = (GLsizei)ctx().state.verts.size();
++        drawMode = GL_TRIANGLE_FAN;
++    } else {
++        data = &ctx().state.verts[0];
++        count = (GLsizei)ctx().state.verts.size();
++    }
++
++    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * sizeof(Vertex)), data, GL_STREAM_DRAW);
++    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (const void*)offsetof(Vertex, pos));
++    glEnableVertexAttribArray(0);
++    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (const void*)offsetof(Vertex, col));
++    glEnableVertexAttribArray(1);
++    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, (const void*)offsetof(Vertex, uv));
++    glEnableVertexAttribArray(2);
++    glDisableVertexAttribArray(3);
++    glVertexAttrib3f(3, 0.0f, 0.0f, 1.0f);
++    glDrawArrays(drawMode, 0, count);
++
++    glDisableVertexAttribArray(0);
++    glDisableVertexAttribArray(1);
++    glDisableVertexAttribArray(2);
++    glBindVertexArray(0);
++    glBindBuffer(GL_ARRAY_BUFFER, ctx().state.arrayBuffer);
++    if (usingCompat) {
++        glUseProgram((GLuint)prevProg);
++    }
++    ctx().state.verts.clear();
++}
++
++void
++vertex2f(GLfloat x, GLfloat y)
++{
++    vertex3f(x, y, 0.0f);
++}
++
++void
++vertex3f(GLfloat x, GLfloat y, GLfloat z)
++{
++    Vertex v;
++    v.pos[0] = x; v.pos[1] = y; v.pos[2] = z;
++    std::memcpy(v.col, ctx().state.color, sizeof(v.col));
++    v.uv[0] = ctx().state.texCoord[0];
++    v.uv[1] = ctx().state.texCoord[1];
++    ctx().state.verts.push_back(v);
++}
++
++void
++vertex3d(GLdouble x, GLdouble y, GLdouble z)
++{
++    vertex3f((GLfloat)x, (GLfloat)y, (GLfloat)z);
++}
++
++void
++vertex3fv(const GLfloat* v)
++{
++    if (v) {
++        vertex3f(v[0], v[1], v[2]);
++    }
++}
++
++void
++color3f(GLfloat r, GLfloat g, GLfloat b)
++{
++    ctx().state.color[0] = r;
++    ctx().state.color[1] = g;
++    ctx().state.color[2] = b;
++    ctx().state.color[3] = 1.0f;
++}
++
++void
++color4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
++{
++    ctx().state.color[0] = r;
++    ctx().state.color[1] = g;
++    ctx().state.color[2] = b;
++    ctx().state.color[3] = a;
++}
++
++void
++texCoord2f(GLfloat s, GLfloat t)
++{
++    ctx().state.texCoord[0] = s;
++    ctx().state.texCoord[1] = t;
++}
++
++void
++texCoord4f(GLfloat s, GLfloat t, GLfloat /*r*/, GLfloat q)
++{
++    if (std::fabs(q) > 1e-8f && q != 1.0f) {
++        ctx().state.texCoord[0] = s / q;
++        ctx().state.texCoord[1] = t / q;
++    } else {
++        ctx().state.texCoord[0] = s;
++        ctx().state.texCoord[1] = t;
++    }
++}
++
++void
++normal3f(GLfloat /*x*/, GLfloat /*y*/, GLfloat /*z*/)
++{
++}
++
++void
++matrixMode(GLenum mode)
++{
++    ctx().state.matrixMode = mode;
++}
++
++void
++loadIdentity()
++{
++    Mat4& m = (ctx().state.matrixMode == GL_PROJECTION) ? ctx().state.projection : ctx().state.modelview;
++    setIdentity(m);
++}
++
++void
++loadMatrixf(const GLfloat* m)
++{
++    if (!m) {
++        return;
++    }
++    Mat4& dst = (ctx().state.matrixMode == GL_PROJECTION) ? ctx().state.projection : ctx().state.modelview;
++    std::memcpy(dst.m, m, sizeof(dst.m));
++}
++
++void
++multMatrixf(const GLfloat* m)
++{
++    if (!m) {
++        return;
++    }
++    Mat4 tmp;
++    std::memcpy(tmp.m, m, sizeof(tmp.m));
++    Mat4& dst = (ctx().state.matrixMode == GL_PROJECTION) ? ctx().state.projection : ctx().state.modelview;
++    dst = multiply(dst, tmp);
++}
++
++void
++pushMatrix()
++{
++    if (ctx().state.matrixMode == GL_PROJECTION) {
++        ctx().state.projStack.push_back(ctx().state.projection);
++    } else {
++        ctx().state.mvStack.push_back(ctx().state.modelview);
++    }
++}
++
++void
++popMatrix()
++{
++    if (ctx().state.matrixMode == GL_PROJECTION) {
++        if (!ctx().state.projStack.empty()) {
++            ctx().state.projection = ctx().state.projStack.back();
++            ctx().state.projStack.pop_back();
++        }
++    } else {
++        if (!ctx().state.mvStack.empty()) {
++            ctx().state.modelview = ctx().state.mvStack.back();
++            ctx().state.mvStack.pop_back();
++        }
++    }
++}
++
++void
++translatef(GLfloat x, GLfloat y, GLfloat z)
++{
++    Mat4 t;
++    makeTranslation(t, x, y, z);
++    Mat4& dst = (ctx().state.matrixMode == GL_PROJECTION) ? ctx().state.projection : ctx().state.modelview;
++    dst = multiply(dst, t);
++}
++
++void
++rotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z)
++{
++    Mat4 r;
++    makeRotation(r, angle, x, y, z);
++    Mat4& dst = (ctx().state.matrixMode == GL_PROJECTION) ? ctx().state.projection : ctx().state.modelview;
++    dst = multiply(dst, r);
++}
++
++void
++scalef(GLfloat x, GLfloat y, GLfloat z)
++{
++    Mat4 s;
++    makeScale(s, x, y, z);
++    Mat4& dst = (ctx().state.matrixMode == GL_PROJECTION) ? ctx().state.projection : ctx().state.modelview;
++    dst = multiply(dst, s);
++}
++
++void
++ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
++      GLdouble nearVal, GLdouble farVal)
++{
++    Mat4 o;
++    setIdentity(o);
++    o.m[0] = (GLfloat)(2.0 / (right - left));
++    o.m[5] = (GLfloat)(2.0 / (top - bottom));
++    o.m[10] = (GLfloat)(-2.0 / (farVal - nearVal));
++    o.m[12] = (GLfloat)(-(right + left) / (right - left));
++    o.m[13] = (GLfloat)(-(top + bottom) / (top - bottom));
++    o.m[14] = (GLfloat)(-(farVal + nearVal) / (farVal - nearVal));
++    Mat4& dst = (ctx().state.matrixMode == GL_PROJECTION) ? ctx().state.projection : ctx().state.modelview;
++    dst = multiply(dst, o);
++}
++
++void
++frustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
++        GLdouble nearVal, GLdouble farVal)
++{
++    Mat4 f;
++    setIdentity(f);
++    f.m[0] = (GLfloat)(2.0 * nearVal / (right - left));
++    f.m[5] = (GLfloat)(2.0 * nearVal / (top - bottom));
++    f.m[8] = (GLfloat)((right + left) / (right - left));
++    f.m[9] = (GLfloat)((top + bottom) / (top - bottom));
++    f.m[10] = (GLfloat)(-(farVal + nearVal) / (farVal - nearVal));
++    f.m[11] = -1.0f;
++    f.m[14] = (GLfloat)(-(2.0 * farVal * nearVal) / (farVal - nearVal));
++    f.m[15] = 0.0f;
++    Mat4& dst = (ctx().state.matrixMode == GL_PROJECTION) ? ctx().state.projection : ctx().state.modelview;
++    dst = multiply(dst, f);
++}
++
++void
++getFloatv(GLenum pname, GLfloat* out)
++{
++    if (!out) {
++        return;
++    }
++    if (pname == GL_MODELVIEW_MATRIX) {
++        std::memcpy(out, ctx().state.modelview.m, sizeof(ctx().state.modelview.m));
++        return;
++    }
++    if (pname == GL_PROJECTION_MATRIX) {
++        std::memcpy(out, ctx().state.projection.m, sizeof(ctx().state.projection.m));
++        return;
++    }
++    if (pname == GL_TEXTURE_MATRIX) {
++        std::memcpy(out, ctx().state.modelview.m, sizeof(ctx().state.modelview.m));
++        return;
++    }
++    ::glGetFloatv(pname, out);
++}
++
++void
++enable(GLenum cap)
++{
++    switch (cap) {
++        case GL_TEXTURE_2D:      ctx().state.texture2D = true; return;
++        case GL_ALPHA_TEST:      ctx().state.alphaTest = true; return;
++        case GL_LINE_STIPPLE:    ctx().state.lineStipple = true; return;
++        case GL_LIGHTING:
++        case GL_POINT_SMOOTH:
++        case GL_LINE_SMOOTH:
++        case GL_POINT_SPRITE:
++        case GL_COLOR_MATERIAL:
++        case GL_NORMALIZE:
++            return; // no fixed-function lighting / smoothing in core
++        default:
++            break;
++    }
++    ::glEnable(cap);
++}
++
++void
++disable(GLenum cap)
++{
++    switch (cap) {
++        case GL_TEXTURE_2D:      ctx().state.texture2D = false; return;
++        case GL_ALPHA_TEST:      ctx().state.alphaTest = false; return;
++        case GL_LINE_STIPPLE:    ctx().state.lineStipple = false; return;
++        case GL_LIGHTING:
++        case GL_POINT_SMOOTH:
++        case GL_LINE_SMOOTH:
++        case GL_POINT_SPRITE:
++        case GL_COLOR_MATERIAL:
++        case GL_NORMALIZE:
++            return;
++        default:
++            break;
++    }
++    ::glDisable(cap);
++}
++
++void
++alphaFunc(GLenum func, GLclampf ref)
++{
++    ctx().state.alphaFunc = func;
++    ctx().state.alphaRef = ref;
++}
++
++void
++lineStipple(GLint factor, GLushort pattern)
++{
++    ctx().state.stippleFactor = (factor > 0) ? factor : 1;
++    ctx().state.stipplePattern = pattern;
++}
++
++void
++pushAttrib(GLbitfield /*mask*/)
++{
++    ctx().attribStack.push_back(ctx().state);
++}
++
++void
++popAttrib()
++{
++    if (!ctx().attribStack.empty()) {
++        ctx().state = ctx().attribStack.back();
++        ctx().attribStack.pop_back();
++    }
++}
++
++void
++hint(GLenum /*target*/, GLenum /*mode*/)
++{
++    // Legacy hints (line/point smoothing, perspective correction) have no
++    // equivalent in a core profile.
++}
++
++void
++enableClientState(GLenum cap)
++{
++    switch (cap) {
++        case GL_VERTEX_ARRAY:         ctx().state.vtx.enabled = true; return;
++        case GL_COLOR_ARRAY:          ctx().state.col.enabled = true; return;
++        case GL_TEXTURE_COORD_ARRAY:  ctx().state.uv.enabled = true; return;
++        case GL_NORMAL_ARRAY:         ctx().state.nrm.enabled = true; return;
++        default: return;
++    }
++}
++
++void
++disableClientState(GLenum cap)
++{
++    switch (cap) {
++        case GL_VERTEX_ARRAY:         ctx().state.vtx.enabled = false; return;
++        case GL_COLOR_ARRAY:          ctx().state.col.enabled = false; return;
++        case GL_TEXTURE_COORD_ARRAY:  ctx().state.uv.enabled = false; return;
++        case GL_NORMAL_ARRAY:         ctx().state.nrm.enabled = false; return;
++        default: return;
++    }
++}
++
++void
++vertexPointer(GLint size, GLenum type, GLsizei stride, const void* ptr)
++{
++    ctx().state.vtx.size = size;
++    ctx().state.vtx.type = type;
++    ctx().state.vtx.stride = stride;
++    ctx().state.vtx.ptr = ptr;
++    ctx().state.vtx.vbo = ctx().state.arrayBuffer;
++}
++
++void
++colorPointer(GLint size, GLenum type, GLsizei stride, const void* ptr)
++{
++    ctx().state.col.size = size;
++    ctx().state.col.type = type;
++    ctx().state.col.stride = stride;
++    ctx().state.col.ptr = ptr;
++    ctx().state.col.vbo = ctx().state.arrayBuffer;
++}
++
++void
++texCoordPointer(GLint size, GLenum type, GLsizei stride, const void* ptr)
++{
++    ctx().state.uv.size = size;
++    ctx().state.uv.type = type;
++    ctx().state.uv.stride = stride;
++    ctx().state.uv.ptr = ptr;
++    ctx().state.uv.vbo = ctx().state.arrayBuffer;
++}
++
++void
++normalPointer(GLenum type, GLsizei stride, const void* ptr)
++{
++    ctx().state.nrm.size = 3;
++    ctx().state.nrm.type = type;
++    ctx().state.nrm.stride = stride;
++    ctx().state.nrm.ptr = ptr;
++    ctx().state.nrm.vbo = ctx().state.arrayBuffer;
++}
++
++void
++clientActiveTexture(GLenum /*tex*/)
++{
++}
++
++void
++bindBuffer(GLenum target, GLuint buffer)
++{
++    if (target == GL_ARRAY_BUFFER) {
++        ctx().state.arrayBuffer = buffer;
++    } else if (target == GL_ELEMENT_ARRAY_BUFFER) {
++        ctx().state.elementBuffer = buffer;
++    }
++    ::glBindBuffer(target, buffer);
++}
++
++void
++drawArrays(GLenum mode, GLint first, GLsizei count)
++{
++    drawImpl(mode, first, count, false, 0, 0, 0);
++}
++
++void
++drawElements(GLenum mode, GLsizei count, GLenum type, const void* indices)
++{
++    drawImpl(mode, 0, count, true, type, indices, count);
++}
++
++void
++enableVertexAttribArray(GLuint index)
++{
++    ExtraAttrib& e = ctx().extra[index];
++    e.enabled = true;
++}
++
++void
++disableVertexAttribArray(GLuint index)
++{
++    ExtraAttrib& e = ctx().extra[index];
++    e.enabled = false;
++}
++
++void
++vertexAttribPointer(GLuint index, GLint size, GLenum type,
++                    GLboolean normalized, GLsizei stride, const void* ptr)
++{
++    ExtraAttrib& e = ctx().extra[index];
++    e.size = size;
++    e.type = type;
++    e.normalized = normalized;
++    e.stride = stride;
++    e.ptr = ptr;
++    e.vbo = ctx().state.arrayBuffer;
++}
++
++} // namespace GLCompat
++} // namespace Natron
+diff --git a/Gui/GLCompat.h b/Gui/GLCompat.h
+new file mode 100644
+index 0000000..1017de0
+--- /dev/null
++++ b/Gui/GLCompat.h
+@@ -0,0 +1,168 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * This file is part of Natron <https://natrongithub.github.io/>.
++ *
++ * Core-profile compatibility layer for the 3D viewport.
++ *
++ * The viewport was written against the OpenGL fixed-function pipeline
++ * (glBegin/glVertex, glMatrixMode, client arrays, GL_TEXTURE_2D, ...), which
++ * exists on Windows/Linux compatibility contexts but NOT on macOS, where the
++ * highest available profile is 4.1 core.  This header maps that legacy API
++ * onto a small shader-based implementation so Viewport3D.cpp can run unchanged
++ * in a core context.
++ *
++ * Include this ONLY from a translation unit whose GL context is core profile
++ * (currently Gui/Viewport3D.cpp).  It deliberately #defines the legacy GL
++ * entry points so the existing call sites keep working.
++ * ***** END LICENSE BLOCK ***** */
++
++#ifndef NATRON_GUI_GLCOMPAT_H
++#define NATRON_GUI_GLCOMPAT_H
++
++#include "Global/GLIncludes.h"
++
++namespace Natron {
++namespace GLCompat {
++
++// Call once at the start of initializeGL(): drops per-context objects (program,
++// VAO, VBOs) and resets the matrix/state stacks.
++void reset();
++
++// Immediate mode
++void begin(GLenum mode);
++void end();
++void vertex2f(GLfloat x, GLfloat y);
++void vertex3f(GLfloat x, GLfloat y, GLfloat z);
++void vertex3d(GLdouble x, GLdouble y, GLdouble z);
++void vertex3fv(const GLfloat* v);
++void color3f(GLfloat r, GLfloat g, GLfloat b);
++void color4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a);
++void texCoord2f(GLfloat s, GLfloat t);
++void texCoord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q);
++void normal3f(GLfloat x, GLfloat y, GLfloat z);
++
++// Scalar variants the older widgets call (Histogram: glVertex2d/glVertex2i/
++// glColor3d; ViewportVR: glVertex2d).
++inline void vertex2d(GLdouble x, GLdouble y) { vertex2f((GLfloat)x, (GLfloat)y); }
++inline void vertex2i(GLint x, GLint y) { vertex2f((GLfloat)x, (GLfloat)y); }
++inline void color3d(GLdouble r, GLdouble g, GLdouble b) { color3f((GLfloat)r, (GLfloat)g, (GLfloat)b); }
++inline void texCoord2i(GLint s, GLint t) { texCoord2f((GLfloat)s, (GLfloat)t); }
++
++// Matrix stacks (projection / modelview / texture)
++void matrixMode(GLenum mode);
++void loadIdentity();
++void loadMatrixf(const GLfloat* m);
++void multMatrixf(const GLfloat* m);
++void pushMatrix();
++void popMatrix();
++void translatef(GLfloat x, GLfloat y, GLfloat z);
++void rotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z);
++void scalef(GLfloat x, GLfloat y, GLfloat z);
++void ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
++           GLdouble nearVal, GLdouble farVal);
++void frustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
++             GLdouble nearVal, GLdouble farVal);
++void getFloatv(GLenum pname, GLfloat* out);
++
++// State
++void enable(GLenum cap);
++void disable(GLenum cap);
++void alphaFunc(GLenum func, GLclampf ref);
++void lineStipple(GLint factor, GLushort pattern);
++void pushAttrib(GLbitfield mask);
++void popAttrib();
++void hint(GLenum target, GLenum mode);
++
++// Client arrays (legacy, no VAO)
++void enableClientState(GLenum cap);
++void disableClientState(GLenum cap);
++void vertexPointer(GLint size, GLenum type, GLsizei stride, const void* ptr);
++void colorPointer(GLint size, GLenum type, GLsizei stride, const void* ptr);
++void texCoordPointer(GLint size, GLenum type, GLsizei stride, const void* ptr);
++void normalPointer(GLenum type, GLsizei stride, const void* ptr);
++void clientActiveTexture(GLenum tex);
++
++// Buffer / draw
++void bindBuffer(GLenum target, GLuint buffer);
++void drawArrays(GLenum mode, GLint first, GLsizei count);
++void drawElements(GLenum mode, GLsizei count, GLenum type, const void* indices);
++
++// Attribute arrays used directly by the app (e.g. the particle "psize"
++// attribute): recorded and re-applied inside the draw call, because the app
++// never binds a VAO (illegal in core).
++void enableVertexAttribArray(GLuint index);
++void disableVertexAttribArray(GLuint index);
++void vertexAttribPointer(GLuint index, GLint size, GLenum type,
++                         GLboolean normalized, GLsizei stride, const void* ptr);
++
++} // namespace GLCompat
++} // namespace Natron
++
++// --- Map the legacy fixed-function names onto the compat layer -------------
++#ifndef NATRON_GUI_GLCOMPAT_NO_MACROS
++#define glBegin        ::Natron::GLCompat::begin
++#define glEnd          ::Natron::GLCompat::end
++#define glVertex2f     ::Natron::GLCompat::vertex2f
++#define glVertex2d     ::Natron::GLCompat::vertex2d
++#define glVertex2i     ::Natron::GLCompat::vertex2i
++#define glColor3d      ::Natron::GLCompat::color3d
++#define glTexCoord2i   ::Natron::GLCompat::texCoord2i
++#define glVertex3f     ::Natron::GLCompat::vertex3f
++#define glVertex3d     ::Natron::GLCompat::vertex3d
++#define glVertex3fv    ::Natron::GLCompat::vertex3fv
++#define glColor3f      ::Natron::GLCompat::color3f
++#define glColor4f      ::Natron::GLCompat::color4f
++#define glTexCoord2f   ::Natron::GLCompat::texCoord2f
++#define glTexCoord4f   ::Natron::GLCompat::texCoord4f
++#define glNormal3f     ::Natron::GLCompat::normal3f
++
++#define glMatrixMode   ::Natron::GLCompat::matrixMode
++#define glLoadIdentity ::Natron::GLCompat::loadIdentity
++#define glLoadMatrixf  ::Natron::GLCompat::loadMatrixf
++#define glMultMatrixf  ::Natron::GLCompat::multMatrixf
++#define glPushMatrix   ::Natron::GLCompat::pushMatrix
++#define glPopMatrix    ::Natron::GLCompat::popMatrix
++#define glTranslatef   ::Natron::GLCompat::translatef
++#define glRotatef      ::Natron::GLCompat::rotatef
++#define glScalef       ::Natron::GLCompat::scalef
++#define glOrtho        ::Natron::GLCompat::ortho
++#define glFrustum      ::Natron::GLCompat::frustum
++#define glGetFloatv    ::Natron::GLCompat::getFloatv
++
++#define glEnable       ::Natron::GLCompat::enable
++#define glDisable      ::Natron::GLCompat::disable
++#define glAlphaFunc    ::Natron::GLCompat::alphaFunc
++#define glLineStipple  ::Natron::GLCompat::lineStipple
++#define glPushAttrib   ::Natron::GLCompat::pushAttrib
++#define glPopAttrib    ::Natron::GLCompat::popAttrib
++#define glHint         ::Natron::GLCompat::hint
++
++#define glEnableClientState      ::Natron::GLCompat::enableClientState
++#define glDisableClientState     ::Natron::GLCompat::disableClientState
++#define glVertexPointer          ::Natron::GLCompat::vertexPointer
++#define glColorPointer           ::Natron::GLCompat::colorPointer
++#define glTexCoordPointer        ::Natron::GLCompat::texCoordPointer
++#define glNormalPointer          ::Natron::GLCompat::normalPointer
++#define glClientActiveTexture    ::Natron::GLCompat::clientActiveTexture
++
++#define glBindBuffer             ::Natron::GLCompat::bindBuffer
++#define glDrawArrays             ::Natron::GLCompat::drawArrays
++#define glDrawElements           ::Natron::GLCompat::drawElements
++
++#define glEnableVertexAttribArray  ::Natron::GLCompat::enableVertexAttribArray
++#define glDisableVertexAttribArray ::Natron::GLCompat::disableVertexAttribArray
++#define glVertexAttribPointer      ::Natron::GLCompat::vertexAttribPointer
++
++// ARB-suffixed entry points still used by ViewerGL (PBO uploads): map them to
++// their core equivalents.
++#define glBindBufferARB        glBindBuffer
++#define glBufferDataARB        glBufferData
++#define glMapBufferARB         glMapBuffer
++#define glUnmapBufferARB       glUnmapBuffer
++#define glGenBuffersARB        glGenBuffers
++#define glDeleteBuffersARB     glDeleteBuffers
++#define GL_PIXEL_UNPACK_BUFFER_ARB GL_PIXEL_UNPACK_BUFFER
++#define GL_WRITE_ONLY_ARB      GL_WRITE_ONLY
++
++#endif // NATRON_GUI_GLCOMPAT_NO_MACROS
++
++#endif // NATRON_GUI_GLCOMPAT_H
+diff --git a/Gui/Histogram.cpp b/Gui/Histogram.cpp
+index 6f81e59..8433e5a 100644
+--- a/Gui/Histogram.cpp
++++ b/Gui/Histogram.cpp
+@@ -37,6 +37,9 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_OFF
+ #include <QMouseEvent>
+ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
+ #include <QDebug>
++#include <cstdio>
++#include <cstdlib>
++
+ #include <QApplication>
+ #include <QToolButton>
+ #include <QActionGroup>
+@@ -61,6 +64,24 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
+ #include "Gui/Menu.h"
+ #include "Gui/NodeGraph.h"
+ #include "Gui/Shaders.h"
++
++/* macOS has no compatibility profile above 2.1 and the app runs on a 4.1 core
++   context, where glBegin/glVertex/glColor/glMatrixMode/glOrtho do nothing. The
++   histogram draws its scale, bars and pickers with exactly those calls, so route
++   them through the same compat layer the viewers use. The histogram's own real
++   GL paths (VBO/FBO histogram, textures, buffers) keep the real entry points. */
++#include "Gui/GLCompat.h"
++#undef glEnable
++#undef glDisable
++#undef glGetFloatv
++#undef glPushAttrib
++#undef glPopAttrib
++#undef glBindBuffer
++#undef glDrawArrays
++#undef glDrawElements
++#undef glVertexAttribPointer
++#undef glEnableVertexAttribArray
++#undef glDisableVertexAttribArray
+ #include "Gui/TextRenderer.h"
+ #include "Gui/ViewerGL.h"
+ #include "Gui/ViewerTab.h"
+@@ -501,6 +522,11 @@ ImagePtr HistogramPrivate::getHistogramImage(RectI* imagePortion) const
+     if (viewer) {
+         image = viewer->getViewer()->getLastRenderedImageByMipmapLevel( textureIndex, viewer->getInternalNode()->getMipmapLevelFromZoomFactor() );
+     }
++    if (getenv("NATRON_HIST_DEBUG")) {
++        std::fprintf(stderr, "[HIST] actionIndex=%d name='%s' viewer=%p tex=%d image=%p\n",
++                     index, viewerName.c_str(), (void*)viewer, textureIndex, (void*)image.get());
++        std::fflush(stderr);
++    }
+ 
+     if (!useImageRoD) {
+         if (viewer) {
+@@ -686,6 +712,9 @@ Histogram::initializeGL()
+ 
+     assert( QOpenGLContext::currentContext() == context() );
+ 
++    // per-context program/VAO/state for the fixed-function emulation
++    Natron::GLCompat::reset();
++
+ 
+ #ifdef NATRON_HISTOGRAM_USING_OPENGL
+     _imp->histogramComputingShader.reset( new QOpenGLShaderProgram( context() ) );
+@@ -700,6 +729,9 @@ Histogram::initializeGL()
+     }
+ 
+     _imp->histogramMaximumShader.reset( new QOpenGLShaderProgram( context() ) );
++    if ( !_imp->histogramMaximumShader->addShaderFromSourceCode(QOpenGLShader::Vertex, histogramMaximum_vert) ) {
++        qDebug() << _imp->histogramMaximumShader->log();
++    }
+     if ( !_imp->histogramMaximumShader->addShaderFromSourceCode(QOpenGLShader::Fragment, histogramMaximum_frag) ) {
+         qDebug() << _imp->histogramMaximumShader->log();
+     }
+@@ -1064,7 +1096,7 @@ HistogramPrivate::computeHistogram(Histogram::DisplayModeEnum channel)
+             glActiveTexture(GL_TEXTURE0);
+             glBindTexture(GL_TEXTURE_RECTANGLE_ARB, inputTex);
+             histogramMaximumShader->setUniformValue("Tex", 0);
+-            textureMap_Polygon(0, 0, wTarget, 1, 0, 0, wTarget, 1);
++            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+             histogramMaximumShader->release();
+             stopRenderingTo();
+             inputTex = histogramReductionsTexture[i];
+@@ -1077,7 +1109,7 @@ HistogramPrivate::computeHistogram(Histogram::DisplayModeEnum channel)
+         histogramMaximumShader->bind();
+         histogramMaximumShader->setUniformValue("Tex", 0);
+         startRenderingTo(fboMaximum, attachment, 1, 1);
+-        textureMap_Polygon(0, 0, 1, 1, 0, 0, 1, 1);
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+         histogramMaximumShader->release();
+         stopRenderingTo(); // modifies GL_TRANSFORM
+         glCheckError();
+@@ -1181,10 +1213,14 @@ Histogram::paintGL()
+ 
+     {
+         GLProtectAttrib a(GL_TRANSFORM_BIT | GL_COLOR_BUFFER_BIT);
+-        GLProtectMatrix p(GL_PROJECTION);
++        // On a core profile GLProtectMatrix's glMatrixMode is a no-op (it is
++        // compiled against the real GL entry points), so select the stacks
++        // explicitly through the compat layer; otherwise glOrtho lands on the
++        // modelview and the histogram is drawn in one quarter of the pane.
++        glMatrixMode(GL_PROJECTION);
+         glLoadIdentity();
+         glOrtho(zoomLeft, zoomRight, zoomBottom, zoomTop, 1, -1);
+-        GLProtectMatrix m(GL_MODELVIEW);
++        glMatrixMode(GL_MODELVIEW);
+         glLoadIdentity();
+         glCheckError();
+ 
+diff --git a/Gui/Shaders.cpp b/Gui/Shaders.cpp
+index 5fe11d0..1d6df4c 100644
+--- a/Gui/Shaders.cpp
++++ b/Gui/Shaders.cpp
+@@ -30,42 +30,39 @@
+ NATRON_NAMESPACE_ENTER
+ 
+ const char* fragRGB =
++    "#version 410 core\n"
++    "in vec2 vTexCoord;\n"
+     "uniform sampler2D Tex;\n"
+     "uniform float gain;\n"
+     "uniform float offset;\n"
+     "uniform int lut;\n"
+     "uniform float gamma;\n"
++    "out vec4 fragColor;\n"
+     "\n"
+     "float linear_to_srgb(float c) {\n"
+     "    return (c<=0.0031308) ? (12.92*c) : (((1.0+0.055)*pow(c,1.0/2.4))-0.055);\n"
+     "}\n"
+-    "float linear_to_rec709(float c) {"
++    "float linear_to_rec709(float c) {\n"
+     "    return (c<0.018) ? (4.500*c) : (1.099*pow(c,0.45) - 0.099);\n"
+     "}\n"
+-    "float linear_to_bt1886(float c) {"
++    "float linear_to_bt1886(float c) {\n"
+     "    return pow(c,1.0/2.4);\n"
+     "}\n"
+     "void main() {\n"
+-    "    vec4 color_tmp = texture2D(Tex,gl_TexCoord[0].st);\n"
++    "    vec4 color_tmp = texture(Tex, vTexCoord);\n"
+     "    color_tmp.rgb = (color_tmp.rgb * gain) + offset;\n"
+-    "    if (lut == 0) { // srgb\n"
+-// << TO SRGB
++    "    if (lut == 0) {\n"
+     "       color_tmp.r = linear_to_srgb(color_tmp.r);\n"
+     "       color_tmp.g = linear_to_srgb(color_tmp.g);\n"
+     "       color_tmp.b = linear_to_srgb(color_tmp.b);\n"
+-// << END TO SRGB
+-    "   } else if (lut == 2) { // Rec 709\n"
+-// << TO REC 709
++    "   } else if (lut == 2) {\n"
+     "       color_tmp.r = linear_to_rec709(color_tmp.r);\n"
+     "       color_tmp.g = linear_to_rec709(color_tmp.g);\n"
+     "       color_tmp.b = linear_to_rec709(color_tmp.b);\n"
+-// << END TO REC 709
+-    "   } else if (lut == 3) { // BT1886\n"
+-// << TO BT1886
++    "   } else if (lut == 3) {\n"
+     "       color_tmp.r = linear_to_bt1886(color_tmp.r);\n"
+     "       color_tmp.g = linear_to_bt1886(color_tmp.g);\n"
+     "       color_tmp.b = linear_to_bt1886(color_tmp.b);\n"
+-// << END TO BT1886
+     "   }\n"
+     "   if (gamma <= 0.) {\n"
+     "       color_tmp.r = (color_tmp.r >= 1.) ? 1. : 0.;\n"
+@@ -76,155 +73,130 @@ const char* fragRGB =
+     "       color_tmp.g = pow(color_tmp.g, 1./gamma);\n"
+     "       color_tmp.b = pow(color_tmp.b, 1./gamma);\n"
+     "   }\n"
+-    "	gl_FragColor = color_tmp;\n"
+-    "}\n"
+-;
++    "    fragColor = color_tmp;\n"
++    "}\n";
+ const char* vertRGB =
++    "#version 410 core\n"
++    "layout(location = 0) in vec3 aPos;\n"
++    "layout(location = 2) in vec2 aUV;\n"
++    "uniform mat4 u_mvp;\n"
++    "out vec2 vTexCoord;\n"
+     "void main()\n"
+     "{\n"
+-    "   gl_TexCoord[0] = gl_MultiTexCoord0;"
+-    "	gl_Position = ftransform();\n"
+-    "}\n"
+-    "\n"
+-;
++    "   vTexCoord = aUV;\n"
++    "   gl_Position = u_mvp * vec4(aPos, 1.0);\n"
++    "}\n";
+ 
+ /*There's a black texture used for when the user disconnect the viewer
+    It's not just a shader,because we still need coordinates feedback.
+  */
+ const char* blackFrag =
++    "#version 410 core\n"
++    "in vec2 vTexCoord;\n"
+     "uniform sampler2D Tex;\n"
++    "out vec4 fragColor;\n"
+     "void main()\n"
+     "{\n"
+-    "    gl_FragColor = texture2D(Tex,gl_TexCoord[0].st);\n"
++    "    fragColor = texture(Tex, vTexCoord);\n"
+     "}\n";
+-const char *histogramComputation_frag =
+-    "#extension GL_ARB_texture_rectangle : enable\n"
+-    "uniform sampler2DRect Tex;\n"
+-    "uniform int channel;\n"
+-    "void main()\n"
+-    "{\n"
+-    "    gl_FragColor = vec4(1.0,0.0,0.0,1.0);\n"
+-    "}\n"
+-;
+ const char *histogramComputationVertex_vert =
+-    "#extension GL_ARB_texture_rectangle : enable\n"
++    "#version 410 core\n"
++    "layout(location = 0) in vec2 TexCoord;\n"
+     "uniform sampler2DRect Tex;\n"
+     "uniform int channel;\n"
+-    "attribute vec2 TexCoord;\n"
+     "void main()\n"
+     "{\n"
+-    "\n"
+-    "    vec4 c = texture2DRect(Tex, TexCoord.xy  );\n"
+-    "\n"
++    "    vec4 c = texture(Tex, TexCoord.xy);\n"
+     "    float sel = 0.0;\n"
+-    "    if(channel == 0){ // luminance\n"
+-    "     sel = 0.299*c.r + 0.587*c.g +0.114*c.b;\n"
+-    "    }else if(channel == 1){ // red\n"
+-    "            sel = c.r;\n"
+-    "    }else if(channel == 2){ //green\n"
+-    "            sel = c.g;\n"
+-    "    }else if(channel == 3){ // blue\n"
+-    "            sel = c.b;\n"
+-    "    }else if(channel == 4){ // alpha\n"
+-    "            sel = c.a;\n"
++    "    if (channel == 0) {        // luminance\n"
++    "        sel = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;\n"
++    "    } else if (channel == 1) { // red\n"
++    "        sel = c.r;\n"
++    "    } else if (channel == 2) { // green\n"
++    "        sel = c.g;\n"
++    "    } else if (channel == 3) { // blue\n"
++    "        sel = c.b;\n"
++    "    } else if (channel == 4) { // alpha\n"
++    "        sel = c.a;\n"
+     "    }\n"
+-    "    clamp(sel, 0.0, 1.0);\n"
+-    "// set new point position to the color intensity in [-1.0,1.0] interval\n"
+-    "// as this is homogeneous coord. clip space\n"
+-    "    gl_Position.x =(2.0-4.0/257.0)*sel-1.0+2.0/257.0;\n"
+-    "    gl_Position.y = 0.0;\n"
+-    "    gl_Position.z = 0.0;\n"
+-    "}\n"
+-;
++    "    sel = clamp(sel, 0.0, 1.0);\n"
++    "    // x in [-1,1], inset by one bin so the outermost bins stay visible\n"
++    "    gl_Position = vec4((2.0 - 4.0 / 257.0) * sel - 1.0 + 2.0 / 257.0, 0.0, 0.0, 1.0);\n"
++    "}\n";
+ const char *histogramRendering_frag =
+-    "#extension GL_ARB_texture_rectangle : enable\n"
+-    "uniform sampler2DRect HistogramTex;\n"
+-    "uniform sampler2DRect MaximumRedTex;\n"
+-    "uniform sampler2DRect MaximumGreenTex;\n"
+-    "uniform sampler2DRect MaximumBlueTex;\n"
++    "#version 410 core\n"
+     "uniform int channel;\n"
++    "out vec4 fragColor;\n"
+     "void main()\n"
+     "{\n"
+-    "	if(channel == 0){\n"
+-    "		gl_FragColor =vec4(0.8,0.8,0.8,0.8);\n"
+-    "	}else if(channel == 1){\n"
+-    "		gl_FragColor =vec4(1.0,0.0,0.0,0.8);\n"
+-    "	}else if(channel == 2){\n"
+-    "		gl_FragColor =vec4(0.0,1.0,0.0,0.8);\n"
+-    "	}else if(channel == 3){\n"
+-    "		gl_FragColor =vec4(0.0,0.0,1.0,0.8);\n"
+-    "	}\n"
+-    "   \n"
+-    "}\n"
+-;
++    "    if (channel == 0) {\n"
++    "        fragColor = vec4(0.8, 0.8, 0.8, 0.8);\n"
++    "    } else if (channel == 1) {\n"
++    "        fragColor = vec4(1.0, 0.0, 0.0, 0.8);\n"
++    "    } else if (channel == 2) {\n"
++    "        fragColor = vec4(0.0, 1.0, 0.0, 0.8);\n"
++    "    } else if (channel == 3) {\n"
++    "        fragColor = vec4(0.0, 0.0, 1.0, 0.8);\n"
++    "    } else {\n"
++    "        fragColor = vec4(1.0);\n"
++    "    }\n"
++    "}\n";
+ const char *histogramRenderingVertex_vert =
+-    "#extension GL_ARB_texture_rectangle : enable\n"
++    "#version 410 core\n"
++    "layout(location = 0) in vec3 TexCoord;\n"
+     "uniform sampler2DRect HistogramTex;\n"
+     "uniform sampler2DRect MaximumRedTex;\n"
+     "uniform sampler2DRect MaximumGreenTex;\n"
+     "uniform sampler2DRect MaximumBlueTex;\n"
+-    "uniform int channel;\n"
+-    "attribute vec3 TexCoord;\n"
+     "void main()\n"
+     "{\n"
+-    "\n"
+-    "    vec4 c = texture2DRect(HistogramTex, TexCoord.xy  );\n"
+-    "	float bottom = TexCoord.z;\n"
+-    "	float maximum = 0.0;\n"
+-    "	float maximumRed = texture2DRect(MaximumRedTex,vec2(0.0,0.0)).r;\n"
+-    "	float maximumGreen = texture2DRect(MaximumGreenTex,vec2(0.0,0.0)).r;\n"
+-    "	float maximumBlue = texture2DRect(MaximumBlueTex,vec2(0.0,0.0)).r;\n"
+-    "	maximum = max(max(maximumRed,maximumGreen),maximumBlue);\n"
+-    "	if(maximum == 0.0){\n"
+-    "		maximum = 1000000.0;\n"
+-    "	}\n"
+-    "// set new point position to the color intensity in [-1.0,1.0] interval\n"
+-    "// as this is homogeneous coord. clip space\n"
+-    "    gl_Position.x =(2.0-4.0/257.0)*(TexCoord.x/255.0)-1.0+2.0/257.0;\n"
+-    "	if(bottom == 1.0){\n"
+-    "           gl_Position.y = -1.0;\n"
+-    "	}else{\n"
+-    "		float y = c.r/maximum;\n"
+-    "		gl_Position.y = 2.0*y-1.0;\n"
+-    "	}\n"
+-    "    gl_Position.z = 0.0;\n"
+-    "}\n"
+-;
++    "    vec4 c = texture(HistogramTex, TexCoord.xy);\n"
++    "    float bottom = TexCoord.z;\n"
++    "    float maximumRed   = texture(MaximumRedTex,   vec2(0.5, 0.5)).r;\n"
++    "    float maximumGreen = texture(MaximumGreenTex, vec2(0.5, 0.5)).r;\n"
++    "    float maximumBlue  = texture(MaximumBlueTex,  vec2(0.5, 0.5)).r;\n"
++    "    float maximum = max(max(maximumRed, maximumGreen), maximumBlue);\n"
++    "    if (maximum == 0.0) {\n"
++    "        maximum = 1000000.0;\n"
++    "    }\n"
++    "    float x = (2.0 - 4.0 / 257.0) * (TexCoord.x / 255.0) - 1.0 + 2.0 / 257.0;\n"
++    "    float y = (bottom == 1.0) ? -1.0 : 2.0 * (c.r / maximum) - 1.0;\n"
++    "    gl_Position = vec4(x, y, 0.0, 1.0);\n"
++    "}\n";
++/* Unused, kept for API compatibility: a core-profile full-screen quad. */
+ const char* minimal_vert =
+-    "#extension GL_ARB_texture_rectangle : enable\n"
+-    "gl_TexCoord[0]=gl_MultiTexCoord0;"
+-    "gl_Position = ftransform();"
+-;
++    "#version 410 core\n"
++    "void main()\n"
++    "{\n"
++    "    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
++    "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
++    "}\n";
++/* Vertex stage for the 4:1 max-reduction: an attribute-less full-screen quad
++   (gl_VertexID), so it works on a core profile with no client arrays. */
++const char *histogramMaximum_vert =
++    "#version 410 core\n"
++    "void main()\n"
++    "{\n"
++    "    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
++    "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
++    "}\n";
+ const char *histogramMaximum_frag =
+-    "#extension GL_ARB_texture_rectangle : enable\n"
++    "#version 410 core\n"
+     "uniform sampler2DRect Tex;\n"
++    "out vec4 fragColor;\n"
+     "void main()\n"
+     "{\n"
+-    "    vec4 a,b,c,d;\n"
+-    "	vec2 texCoord = gl_TexCoord[0].st;\n"
+-    "	texCoord.s = (texCoord.s-0.5) * 4.0 + 0.5;\n"
+-    "    a = texture2DRect(Tex,texCoord.st);\n"
+-    "	vec2 texCoord1,texCoord2,texCoord3;\n"
+-    "	texCoord1 = texCoord.st + vec2(1.0,0.0);\n"
+-    "	texCoord2 = texCoord.st + vec2(2.0,0.0);\n"
+-    "	texCoord3 = texCoord.st + vec2(3.0,0.0);\n"
+-    "	if(texCoord1.s <= 256.0){\n"
+-    "		b = texture2DRect(Tex,texCoord1);\n"
+-    "	}else{\n"
+-    "		b = a;\n"
+-    "	}\n"
+-    "	if(texCoord2.s <= 256.0){\n"
+-    "		c = texture2DRect(Tex,texCoord2);\n"
+-    "	}else{\n"
+-    "		c = a;\n"
+-    "	}\n"
+-    "	if(texCoord3.s <= 256.0){\n"
+-    "		d = texture2DRect(Tex,texCoord3);\n"
+-    "	}else{\n"
+-    "		d = a;\n"
+-    "	}\n"
+-    "    gl_FragColor = vec4(max(max(a.r,b.r),max(c.r,d.r)),0.0,0.0,1.0);\n"
+-    "}\n"
+-;
++    "    vec4 a, b, c, d;\n"
++    "    vec2 texCoord = gl_FragCoord.xy;\n"
++    "    texCoord.s = (texCoord.s - 0.5) * 4.0 + 0.5;\n"
++    "    a = texture(Tex, texCoord.st);\n"
++    "    vec2 texCoord1 = texCoord.st + vec2(1.0, 0.0);\n"
++    "    vec2 texCoord2 = texCoord.st + vec2(2.0, 0.0);\n"
++    "    vec2 texCoord3 = texCoord.st + vec2(3.0, 0.0);\n"
++    "    b = (texCoord1.s <= 256.0) ? texture(Tex, texCoord1) : a;\n"
++    "    c = (texCoord2.s <= 256.0) ? texture(Tex, texCoord2) : a;\n"
++    "    d = (texCoord3.s <= 256.0) ? texture(Tex, texCoord3) : a;\n"
++    "    fragColor = vec4(max(max(a.r, b.r), max(c.r, d.r)), 0.0, 0.0, 1.0);\n"
++    "}\n";
+ 
+ NATRON_NAMESPACE_EXIT
+diff --git a/Gui/Shaders.h b/Gui/Shaders.h
+index 7d8835d..e1235a6 100644
+--- a/Gui/Shaders.h
++++ b/Gui/Shaders.h
+@@ -42,6 +42,7 @@ extern const char *histogramComputationVertex_vert;
+ extern const char *histogramRendering_frag;
+ extern const char *histogramRenderingVertex_vert;
+ extern const char* minimal_vert;
++extern const char *histogramMaximum_vert;
+ extern const char *histogramMaximum_frag;
+ 
+ NATRON_NAMESPACE_EXIT
+diff --git a/Gui/ViewerGL.cpp b/Gui/ViewerGL.cpp
+index 47f4005..efb42fd 100644
+--- a/Gui/ViewerGL.cpp
++++ b/Gui/ViewerGL.cpp
+@@ -29,12 +29,15 @@
+ #include <cassert>
+ #include <algorithm> // min, max
+ #include <limits>
+-#include <cstring> // for std::memcpy, std::memset, std::strcmp, std::strchr
++#include <cstring>
++#include <cstdlib> // for std::memcpy, std::memset, std::strcmp, std::strchr
+ #include <stdexcept>
+ 
+ #include "Global/GLIncludes.h" //!<must be included before QGlWidget because of gl.h and glew.h
++#include "Gui/GLCompat.h"
+ 
+ #include <QMenu>
++#include <QTimer>
+ #include <QToolButton>
+ #include <QApplication> // qApp
+ #include <QScreen>
+@@ -343,6 +346,10 @@ ViewerGL::paintGL()
+         internalViewer->getActiveInputs(activeInputs[0], activeInputs[1]);
+         bool drawTexture[2];
+         drawTexture[0] = _imp->displayTextures[0].isVisible;
++        if (std::getenv("NATRON_DEBUG_GLCOMPAT")) {
++            std::fprintf(stderr, "[VGL] paint visible0=%d visible1=%d\n", (int)drawTexture[0], (int)_imp->displayTextures[1].isVisible);
++            std::fflush(stderr);
++        }
+         drawTexture[1] = _imp->displayTextures[1].isVisible && compOperator != eViewerCompositingOperatorNone;
+         if ( (activeInputs[0] == activeInputs[1]) &&
+              (compOperator != eViewerCompositingOperatorWipeMinus) &&
+@@ -1247,7 +1254,20 @@ ViewerGL::initializeGL()
+     if ( !appPTR->isOpenGLLoaded() ) {
+         throw std::runtime_error("OpenGL was not loaded");
+     }
++    // Core-profile fixed-function emulation (same layer as the 3D viewport).
++    GLCompat::reset();
+     _imp->initializeGL();
++
++    // The engine can upload the image before the widget's core context is ready
++    // (its textures are then stale and isVisible stays false -> black viewer).
++    // Ask for one render once the event loop returns and the context is current.
++    if (getInternalNode()) {
++        QTimer::singleShot(0, this, [this]() {
++            if (getInternalNode()) {
++                getInternalNode()->renderCurrentFrame(true);
++            }
++        });
++    }
+ }
+ 
+ GLuint
+@@ -1514,6 +1534,10 @@ ViewerGL::endTransferBufferFromRAMToGPU(int textureIndex,
+                                         const Point& viewportCenter,
+                                         bool isPartialRect)
+ {
++    if (std::getenv("NATRON_DEBUG_GLCOMPAT")) {
++        std::fprintf(stderr, "[VGL] endTransfer idx=%d partial=%d\n", textureIndex, (int)isPartialRect);
++        std::fflush(stderr);
++    }
+     if (recenterViewer) {
+         QMutexLocker k(&_imp->zoomCtxMutex);
+         double curCenterX = ( _imp->zoomCtx.left() + _imp->zoomCtx.right() ) / 2.;
+diff --git a/Gui/ViewerGLPrivate.cpp b/Gui/ViewerGLPrivate.cpp
+index 17280da..c171fc4 100644
+--- a/Gui/ViewerGLPrivate.cpp
++++ b/Gui/ViewerGLPrivate.cpp
+@@ -32,6 +32,7 @@
+ #include <stdexcept>
+ 
+ #include "Global/GLIncludes.h" //!<must be included before QGlWidget because of gl.h and glew.h
++#include "Gui/GLCompat.h"
+ #include <QApplication> // qApp
+ 
+ #include <QOpenGLShaderProgram>
+@@ -987,7 +988,7 @@ ViewerGL::Implementation::buildOcioShaderIfNeeded()
+         OCIO_VIEWER::ConstGPUProcessorRcPtr gpu = proc->getDefaultGPUProcessor();
+ 
+         OCIO_VIEWER::GpuShaderDescRcPtr desc = OCIO_VIEWER::GpuShaderDesc::CreateShaderDesc();
+-        desc->setLanguage(OCIO_VIEWER::GPU_LANGUAGE_GLSL_1_2);  // match Natron's legacy viewer GLSL
++        desc->setLanguage(OCIO_VIEWER::GPU_LANGUAGE_GLSL_4_0);  // core-profile viewer
+         desc->setFunctionName("OCIODisplay");
+         desc->setResourcePrefix("ocio_");
+         gpu->extractGpuShaderInfo(desc);
+@@ -1078,13 +1079,16 @@ ViewerGL::Implementation::buildOcioShaderIfNeeded()
+     // viewer gamma slider behaves identically in 8-bit and 32-bit float. The CPU gamma
+     // LUT clamps to [0,1] and is skipped at gamma==1 (HDR preserved); mirror both here.
+     std::string frag;
++    frag += "#version 410 core\n";
++    frag += "in vec2 vTexCoord;\n";
++    frag += "out vec4 fragColor;\n";
+     frag += "uniform sampler2D Tex;\n";
+     frag += "uniform float gain;\n";
+     frag += "uniform float offset;\n";
+     frag += "uniform float gamma;\n";
+     frag += shaderText;
+     frag += "\nvoid main() {\n";
+-    frag += "    vec4 c = texture2D(Tex, gl_TexCoord[0].st);\n";
++    frag += "    vec4 c = texture(Tex, vTexCoord);\n";
+     frag += "    c.rgb = c.rgb * gain + offset;\n";
+     frag += "    if (gamma <= 0.0) {\n";
+     frag += "        c.rgb = vec3(greaterThanEqual(c.rgb, vec3(1.0)));\n";
+@@ -1092,7 +1096,7 @@ ViewerGL::Implementation::buildOcioShaderIfNeeded()
+     frag += "        c.rgb = pow(clamp(c.rgb, vec3(0.0), vec3(1.0)), vec3(1.0 / gamma));\n";
+     frag += "    }\n";
+     frag += "    c = OCIODisplay(c);\n";
+-    frag += "    gl_FragColor = c;\n";
++    frag += "    fragColor = c;\n";
+     frag += "}\n";
+ 
+     // Create the program parented to the GL context, exactly like shaderRGB.
+diff --git a/Gui/Viewport3D.cpp b/Gui/Viewport3D.cpp
+index 48f082c..9fee5ad 100644
+--- a/Gui/Viewport3D.cpp
++++ b/Gui/Viewport3D.cpp
+@@ -22,6 +22,7 @@
+ // ***** END PYTHON BLOCK *****
+ 
+ #include "Viewport3D.h"
++#include "Gui/GLCompat.h"
+ 
+ #include <cmath>
+ #include <cfloat>
+@@ -44,6 +45,10 @@ CLANG_DIAG_OFF(uninitialized)
+ #include <QMenu>
+ #include <QAction>
+ #include <QContextMenuEvent>
++#include <QSurfaceFormat>
++#include <QImage>
++#include <QOpenGLContext>
++#include <QShowEvent>
+ CLANG_DIAG_ON(deprecated)
+ CLANG_DIAG_ON(uninitialized)
+ 
+@@ -1022,6 +1027,22 @@ Viewport3D::Viewport3D(Gui* gui,
+     , _imp(new Viewport3DPrivate())
+ {
+     Q_UNUSED(shareWidget);
++
++    // macOS has no compatibility profile above OpenGL 2.1, but the viewport
++    // needs shaders (GLSL 330/410) and the fixed-function API is emulated by
++    // GLCompat on top of a core context.  Request 4.1 core for this widget
++    // only: the 2D viewers stay on Qt's default (legacy) context.
++    {
++        QSurfaceFormat fmt = format();
++        fmt.setRenderableType(QSurfaceFormat::OpenGL);
++        fmt.setVersion(4, 1);
++        fmt.setProfile(QSurfaceFormat::CoreProfile);
++        fmt.setDepthBufferSize(24);
++        fmt.setStencilBufferSize(8);
++        fmt.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
++        setFormat(fmt);
++    }
++
+     setMouseTracking(true);
+     setFocusPolicy(Qt::ClickFocus);
+     // Don't let Qt auto-fire contextMenuEvent on right-click. We trigger the
+@@ -1106,6 +1127,22 @@ Viewport3D::resetCamera()
+ void
+ Viewport3D::initializeGL()
+ {
++    {
++        QOpenGLContext* ctx = context();
++        QSurfaceFormat f = ctx ? ctx->format() : QSurfaceFormat();
++        std::fprintf(stderr, "[VP3D] initializeGL ctx=%p valid=%d ver=%d.%d profile=%d\n",
++                     (void*)ctx, ctx ? (int)ctx->isValid() : -1,
++                     f.majorVersion(), f.minorVersion(), (int)f.profile());
++        std::fflush(stderr);
++    }
++    GLCompat::reset();
++    {
++        const GLubyte* ver = glGetString(GL_VERSION);
++        const GLubyte* sl = glGetString(GL_SHADING_LANGUAGE_VERSION);
++        std::fprintf(stderr, "[Viewport3D] GL_VERSION=%s GLSL=%s\n",
++                     ver ? (const char*)ver : "?", sl ? (const char*)sl : "?");
++        std::fflush(stderr);
++    }
+     glEnable(GL_DEPTH_TEST);
+     glClearColor(0.15f, 0.15f, 0.15f, 1.0f);
+     glEnable(GL_POINT_SMOOTH);
+@@ -1152,35 +1189,42 @@ Viewport3D::initializeGL()
+         }
+         _imp->meshShaderReady = false;
+         const char* vtx =
+-            "#version 430 compatibility\n"
+-            "varying vec2 vUV;\n"
+-            "varying float vLit;\n"
+-            "varying vec3 vCol;\n"
++            "#version 410 core\n"
++            "layout(location = 0) in vec3 aPos;\n"
++            "layout(location = 1) in vec4 aColor;\n"
++            "layout(location = 2) in vec2 aUV;\n"
++            "layout(location = 3) in vec3 aNormal;\n"
++            "uniform mat4 u_mvp;\n"
++            "uniform mat3 u_normalMatrix;\n"
++            "out vec2 vUV;\n"
++            "out float vLit;\n"
++            "out vec3 vCol;\n"
+             "void main() {\n"
+-            "    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n"
+-            "    vec3 n = gl_NormalMatrix * gl_Normal;\n"
++            "    gl_Position = u_mvp * vec4(aPos, 1.0);\n"
++            "    vec3 n = u_normalMatrix * aNormal;\n"
+             "    float len = length(n);\n"
+             "    float nl = (len > 1e-8) ? abs(dot(n / len, vec3(0.4082482, 0.5715476, 0.7113249))) : 0.0;\n"
+             "    vLit = 0.15 + nl * 0.85;\n"
+-            "    vUV = gl_MultiTexCoord0.xy;\n"
+-            "    vCol = gl_Color.rgb;\n"   // per-corner face colors when a COLOR_ARRAY is bound
++            "    vUV = aUV;\n"
++            "    vCol = aColor.rgb;\n"
+             "}\n";
+         const char* frag =
+-            "#version 430 compatibility\n"
++            "#version 410 core\n"
+             "uniform sampler2D u_tex;\n"
+             "uniform int u_mode;\n"
+             "uniform vec3 u_baseColor;\n"
+-            "varying vec2 vUV;\n"
+-            "varying float vLit;\n"
+-            "varying vec3 vCol;\n"
++            "in vec2 vUV;\n"
++            "in float vLit;\n"
++            "in vec3 vCol;\n"
++            "out vec4 fragColor;\n"
+             "void main() {\n"
+             "    float f = ((u_mode & 1) != 0) ? vLit : 1.0;\n"
+             "    if ((u_mode & 2) != 0) {\n"
+-            "        vec4 t = texture2D(u_tex, vUV);\n"
+-            "        gl_FragColor = vec4(t.rgb * f, t.a * 0.95);\n"
++            "        vec4 t = texture(u_tex, vUV);\n"
++            "        fragColor = vec4(t.rgb * f, t.a * 0.95);\n"
+             "    } else {\n"
+             "        vec3 base = ((u_mode & 4) != 0) ? vCol : u_baseColor;\n"
+-            "        gl_FragColor = vec4(base * f, 1.0);\n"
++            "        fragColor = vec4(base * f, 1.0);\n"
+             "    }\n"
+             "}\n";
+         GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+@@ -1226,25 +1270,29 @@ Viewport3D::initializeGL()
+         }
+         _imp->particleShaderReady = false;
+         const char* vtxSrc =
+-            "#version 430 compatibility\n"
+-            "attribute float psize;\n"
+-            "uniform float u_pxPerUnit;\n"   // pixels per world unit at depth 1: viewH / (2 tan(fov/2))
+-            "uniform float u_maxPx;\n"       // cap so a camera inside the cloud cannot white out the view
+-            "varying vec4 vColor;\n"
++            "#version 410 core\n"
++            "layout(location = 0) in vec3 aPos;\n"
++            "layout(location = 1) in vec4 aColor;\n"
++            "layout(location = 4) in float psize;\n"
++            "uniform mat4 u_mvp;\n"
++            "uniform float u_pxPerUnit;\n"
++            "uniform float u_maxPx;\n"
++            "out vec4 vColor;\n"
+             "void main() {\n"
+-            "    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n"
++            "    gl_Position = u_mvp * vec4(aPos, 1.0);\n"
+             "    gl_PointSize = clamp(psize * u_pxPerUnit / max(gl_Position.w, 1e-4), 1.0, u_maxPx);\n"
+-            "    vColor = gl_Color;\n"
++            "    vColor = aColor;\n"
+             "}\n";
+         const char* fragSrc =
+-            "#version 430 compatibility\n"
+-            "varying vec4 vColor;\n"
++            "#version 410 core\n"
++            "in vec4 vColor;\n"
++            "out vec4 fragColor;\n"
+             "void main() {\n"
+             "    vec2 pc = gl_PointCoord - vec2(0.5);\n"
+             "    float dist = dot(pc, pc);\n"
+             "    if (dist > 0.25) discard;\n"
+             "    float alpha = 1.0 - smoothstep(0.15, 0.25, dist);\n"
+-            "    gl_FragColor = vec4(vColor.rgb, vColor.a * alpha);\n"
++            "    fragColor = vec4(vColor.rgb, vColor.a * alpha);\n"
+             "}\n";
+ 
+         GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+@@ -1285,15 +1333,41 @@ Viewport3D::initializeGL()
+     // On-demand rendering: no auto-refresh timer. The viewport repaints only when
+     // something requests it — Gui::redrawAllViewers() (knob/graph changes, same path
+     // the 2D viewers use), frame changes, camera navigation, or the Refresh button.
++
++    if (qEnvironmentVariableIsSet("NATRON_3D_LIVE_GRAB")) {
++        QTimer* t = new QTimer(this);
++        connect(t, &QTimer::timeout, this, [this]() {
++            QImage img = grabFramebuffer();
++            if (!img.isNull()) {
++                img.save(QString::fromUtf8("/tmp/vp3d_live.png"));
++            }
++        });
++        t->start(2000);
++    }
+ }
+ 
+ 
++void
++Viewport3D::showEvent(QShowEvent* e)
++{
++    std::fprintf(stderr, "[VP3D] showEvent\n");
++    std::fflush(stderr);
++    QOpenGLWidget::showEvent(e);
++    // On-demand rendering: force the first frame when the tab becomes visible.
++    update();
++}
++
+ void
+ Viewport3D::resizeGL(int w, int h)
+ {
+     _imp->viewW = w;
+     _imp->viewH = h;
+     glViewport(0, 0, w, h);
++    std::fprintf(stderr, "[VP3D] resizeGL %dx%d\n", w, h);
++    std::fflush(stderr);
++    // On-demand rendering: a resize recreates the widget's FBO, so schedule a
++    // repaint or the tab stays black until some other event requests one.
++    update();
+ }
+ 
+ 
+@@ -1598,6 +1672,15 @@ applyDollyToCamera3D(Camera3DNode* cam, double time, const float pivot[3], int d
+ void
+ Viewport3D::paintGL()
+ {
++    {
++        static int s_paintCount = 0;
++        ++s_paintCount;
++        if (s_paintCount <= 5 || (s_paintCount % 120) == 0) {
++            std::fprintf(stderr, "[VP3D] paint #%d %dx%d visible=%d paused=%d\n",
++                         s_paintCount, _imp->viewW, _imp->viewH, (int)isVisible(), (int)_imp->paused);
++            std::fflush(stderr);
++        }
++    }
+     ++_imp->paintSerial;
+     purgePreviewTextures(_imp->previewGlTextures, _imp->paintSerial, 600);
+     _imp->meshCache.purgeIdle(_imp->paintSerial, 600);
+diff --git a/Gui/Viewport3D.h b/Gui/Viewport3D.h
+index dedee72..ddc5ee2 100644
+--- a/Gui/Viewport3D.h
++++ b/Gui/Viewport3D.h
+@@ -156,6 +156,7 @@ private:
+     virtual void initializeGL() OVERRIDE FINAL;
+     virtual void paintGL() OVERRIDE FINAL;
+     virtual void resizeGL(int w, int h) OVERRIDE FINAL;
++    virtual void showEvent(QShowEvent* e) OVERRIDE FINAL;
+     virtual void mousePressEvent(QMouseEvent* e) OVERRIDE FINAL;
+     virtual void mouseMoveEvent(QMouseEvent* e) OVERRIDE FINAL;
+     virtual void mouseReleaseEvent(QMouseEvent* e) OVERRIDE FINAL;
+diff --git a/Gui/Viewport3DTab.cpp b/Gui/Viewport3DTab.cpp
+index 9545d1a..ed81047 100644
+--- a/Gui/Viewport3DTab.cpp
++++ b/Gui/Viewport3DTab.cpp
+@@ -672,6 +672,20 @@ Viewport3DTab::onFrameSpinChanged(int value)
+ 
+ // ==================== Event forwarding ====================
+ 
++void
++Viewport3DTab::showEvent(QShowEvent* e)
++{
++    std::fprintf(stderr, "[VP3D] tab showEvent\n");
++    std::fflush(stderr);
++    QWidget::showEvent(e);
++    // The viewport renders on demand; when its tab becomes visible, ask for a
++    // frame (unless the user paused it).
++    if (_viewport) {
++        // Paint once on show even if the user paused auto-refreshes.
++        _viewport->update();
++    }
++}
++
+ void
+ Viewport3DTab::enterEvent(QtCompat::QEnterEvent* e)
+ {
+diff --git a/Gui/Viewport3DTab.h b/Gui/Viewport3DTab.h
+index d37b52c..f920d9d 100644
+--- a/Gui/Viewport3DTab.h
++++ b/Gui/Viewport3DTab.h
+@@ -99,6 +99,7 @@ public Q_SLOTS:
+ 
+ private:
+ 
++    virtual void showEvent(QShowEvent* e) OVERRIDE FINAL;
+     virtual void enterEvent(QtCompat::QEnterEvent* e) OVERRIDE FINAL;
+     virtual void leaveEvent(QEvent* e) OVERRIDE FINAL;
+     virtual void keyPressEvent(QKeyEvent* e) OVERRIDE FINAL;
+diff --git a/Gui/ViewportVR.cpp b/Gui/ViewportVR.cpp
+index 4df844b..153f2f7 100644
+--- a/Gui/ViewportVR.cpp
++++ b/Gui/ViewportVR.cpp
+@@ -42,6 +42,7 @@
+ #include "Engine/ViewerInstance.h"
+ #include "Global/GLIncludes.h" // GLProtectAttrib / GLProtectMatrix
+ #include "Gui/Gui.h"
++#include "Gui/GLCompat.h"
+ #include "Gui/GuiAppInstance.h"
+ #include "Gui/InfoViewerWidget.h"
+ 
+@@ -295,9 +296,10 @@ ViewportVR::requestRedrawVR()
+ void
+ ViewportVR::initializeGL()
+ {
+-    // Same GL flavor as the 3D viewport ("#version 430 compatibility"): legacy
+-    // varyings + texture2D, fragment output into gl_FragColor, fed by an
+-    // immediate-mode fullscreen quad in paintGL. The program is per-context.
++    // Core profile: the fullscreen quad and the wipe overlay go through
++    // Gui/GLCompat (no fixed-function pipeline on macOS > 2.1); the shaders
++    // are GLSL 4.10.
++    Natron::GLCompat::reset();
+     if (_program) {
+         glDeleteProgram(_program);
+         _program = 0;
+@@ -308,9 +310,10 @@ ViewportVR::initializeGL()
+     glDisable(GL_DEPTH_TEST);
+ 
+     const char* vtx =
+-        "#version 430 compatibility\n"
++        "#version 410 core\n"
++        "layout(location = 0) in vec3 aPos;\n"
+         "void main() {\n"
+-        "    gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0);\n"
++        "    gl_Position = vec4(aPos.xy, 0.0, 1.0);\n"
+         "}\n";
+     // The engine delivers DISPLAY-MANAGED 8-bit RGBA bytes (channels, gain,
+     // gamma, colorspace/OCIO all baked CPU-side because isGPUOcioApplicable is
+@@ -324,7 +327,8 @@ ViewportVR::initializeGL()
+     // inside the committed window; outside the window the pano is simply
+     // "not rendered by this pass" and stays background (black).
+     const char* frag =
+-        "#version 430 compatibility\n"
++        "#version 410 core\n"
++        "out vec4 fragColor;\n"
+         "uniform sampler2D u_texA;\n"
+         "uniform sampler2D u_texB;\n"
+         "uniform vec2  u_size;\n"
+@@ -360,11 +364,11 @@ ViewportVR::initializeGL()
+         "    bool inWin = (u_subWindow < 0.5) || (uv.x >= u_uvA0.x && uv.x <= u_uvA1.x && uv.y >= u_uvA0.y && uv.y <= u_uvA1.y);\n"
+         "    if (inWin) {\n"
+         "        vec2 uvCropA = u_uvA0 + uv * (u_uvA1 - u_uvA0);\n"
+-        "        vec4 a = texture2D(u_texA, uvCropA);\n"
++        "        vec4 a = texture(u_texA, uvCropA);\n"
+         "        col = a.rgb;\n"
+         "        if (u_haveB > 0.5) {\n"
+         "            vec2 uvCropB = u_uvB0 + uv * (u_uvB1 - u_uvB0);\n"
+-        "            vec4 b = texture2D(u_texB, uvCropB);\n"
++        "            vec4 b = texture(u_texB, uvCropB);\n"
+         "            if (u_op == 1) {\n"         // wipe-under: B to the right of the line
+         "                col = mix(a.rgb, b.rgb, step(u_wipeX, c.x));\n"
+         "            } else if (u_op == 2) {\n" // wipe-over: B to the left of the line
+@@ -376,7 +380,7 @@ ViewportVR::initializeGL()
+         "            }\n"
+         "        }\n"
+         "    }\n"
+-        "    gl_FragColor = vec4(col, 1.0);\n"
++        "    fragColor = vec4(col, 1.0);\n"
+         "}\n";
+ 
+     GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+@@ -445,7 +449,16 @@ ViewportVR::resizeGL(int /*w*/, int /*h*/)
+ void
+ ViewportVR::paintGL()
+ {
++    glViewport(0, 0, (GLsizei)(width() * devicePixelRatioF()),
++                     (GLsizei)(height() * devicePixelRatioF()));
+     glClear(GL_COLOR_BUFFER_BIT);
++    if (getenv("NATRON_VR_DEBUG")) {
++        std::fprintf(stderr, "[VRP] ready=%d slotA(vis=%d tex=%p) slotB(vis=%d tex=%p) fullFrame=%d op=%d\n",
++                     (int)_programReady, (int)_slots[0].isVisible, (void*)_slots[0].texture.get(),
++                     (int)_slots[1].isVisible, (void*)_slots[1].texture.get(),
++                     (int)_fullFrameProcessing, (int)_compositingOp);
++        std::fflush(stderr);
++    }
+     if (!_programReady) {
+         return;
+     }
+@@ -644,10 +657,10 @@ ViewportVR::drawWipeOverlay()
+ 
+     GLProtectAttrib a(GL_ENABLE_BIT | GL_LINE_BIT | GL_CURRENT_BIT | GL_POINT_BIT | GL_COLOR_BUFFER_BIT);
+     {
+-        GLProtectMatrix p(GL_PROJECTION);
++        glMatrixMode(GL_PROJECTION);
+         glLoadIdentity();
+         {
+-            GLProtectMatrix m(GL_MODELVIEW);
++            glMatrixMode(GL_MODELVIEW);
+             glLoadIdentity();
+             glEnable(GL_BLEND);
+             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+-- 
+2.50.1 (Apple Git-155)
+

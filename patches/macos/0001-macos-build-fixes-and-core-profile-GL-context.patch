@@ -1,0 +1,1131 @@
+From b7cc32c0a35185a92ccc976b02379081f1fec975 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Sat, 5 Dec 2026 06:36:49 -0800
+Subject: [PATCH 1/5] macos: build fixes and core-profile GL context
+
+- GLIncludes: include Apple gl3.h before glad, undef GL_VERSION_* so the
+  compatibility entry points are declared; khrplatform.h next to glad.
+- glad headers: PFNGLTEXIMAGE*MULTISAMPLEPROC take GLint internalformat.
+- GPUContextPool/OSGLContext_mac: request a 4.1 core context on macOS.
+- AppManagerPrivate: accept GL >= 3.2 core for the VBO/PBO/FBO/AA requirement.
+- Settings: macOS only uses GPU rendering when explicitly enabled (the CPU
+  histogram/picker need the CPU tiles).
+- Guards for the Cycles/Alembic-off build paths (TraceMask, KnobFactory,
+  KnobSerialization, KnobGuiFactory, ReadGeo, ReadAlembicArchive,
+  CyclesRenderPass); App/Renderer CMake tweaks for conda on macOS.
+---
+ App/CMakeLists.txt                        |  20 +-
+ App/NatronApp_main.cpp                    |  15 ++
+ Engine/AppManagerPrivate.cpp              |  24 +-
+ Engine/CMakeLists.txt                     |  11 +
+ Engine/Dev/Mask/TraceMask.cpp             |   3 +
+ Engine/Dev/Scene3D/CyclesRenderPass.cpp   |   2 +
+ Engine/Dev/Scene3D/ReadAlembicArchive.cpp |   8 +-
+ Engine/Dev/Scene3D/ReadGeo.cpp            |   2 +
+ Engine/GPUContextPool.cpp                 |  12 +
+ Engine/KnobFactory.cpp                    |   2 +
+ Engine/KnobSerialization.cpp              |   2 +
+ Engine/OSGLContext_mac.cpp                |  15 +-
+ Engine/Settings.cpp                       |  15 ++
+ Global/GLIncludes.h                       |  26 ++
+ Global/gladDeb/include/KHR/khrplatform.h  | 311 ++++++++++++++++++++++
+ Global/gladDeb/include/glad/glad.h        |   4 +-
+ Global/gladRel/include/KHR/khrplatform.h  | 311 ++++++++++++++++++++++
+ Global/gladRel/include/glad/glad.h        |   4 +-
+ Gui/KnobGuiFactory.cpp                    |   2 +
+ 19 files changed, 767 insertions(+), 22 deletions(-)
+ create mode 100644 Global/gladDeb/include/KHR/khrplatform.h
+ create mode 100644 Global/gladRel/include/KHR/khrplatform.h
+
+diff --git a/App/CMakeLists.txt b/App/CMakeLists.txt
+index 0a4068c..3e32416 100644
+--- a/App/CMakeLists.txt
++++ b/App/CMakeLists.txt
+@@ -52,6 +52,13 @@ add_custom_command(TARGET Natron POST_BUILD
+     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/Plugins/PyPlugs"
+     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${BUILTIN_PYPLUG_FILES} "${CMAKE_BINARY_DIR}/Plugins/PyPlugs/"
+     COMMENT "Copying built-in PyPlugs to ${CMAKE_BINARY_DIR}/Plugins/PyPlugs/")
++if(NATRON_FASTVOLUME AND APPLE)
++    add_custom_command(TARGET Natron POST_BUILD
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different
++            "${NATRON_WGPU_DIR}/lib/libwgpu_native.dylib"
++            "$<TARGET_FILE_DIR:Natron>"
++        COMMENT "Copying libwgpu_native.dylib next to Natron")
++endif()
+ if(APPLE)
+     set_target_properties(Natron PROPERTIES
+         MACOSX_BUNDLE TRUE
+@@ -85,7 +92,7 @@ if(NATRON_CYCLES)
+     endif()
+     find_library(EMBREE_LIB embree4 HINTS /c/msys64/mingw64/lib)
+     find_library(OIDN_LIB OpenImageDenoise HINTS /c/msys64/mingw64/lib)
+-    find_library(TBB_LIB tbb12 HINTS /c/msys64/mingw64/lib)
++    find_library(TBB_LIB NAMES tbb12 tbb HINTS /c/msys64/mingw64/lib)
+     find_library(OSD_GPU_LIB osdGPU HINTS /c/msys64/mingw64/lib)
+     find_library(OSD_CPU_LIB osdCPU HINTS /c/msys64/mingw64/lib)
+     find_library(PUGIXML_LIB pugixml HINTS /c/msys64/mingw64/lib)
+@@ -103,6 +110,17 @@ if(NATRON_CYCLES)
+     find_library(JPEG_LIB jpeg HINTS /c/msys64/mingw64/lib)
+     find_library(TIFF_LIB tiff HINTS /c/msys64/mingw64/lib)
+     find_library(OPENVDB_LIB openvdb HINTS /c/msys64/mingw64/lib)
++    # macOS/conda: OpenSubdiv and OpenPGL are not packaged/needed for the
++    # CPU-only Cycles build; drop their -NOTFOUND link entries.
++    if(NOT OSD_GPU_LIB)
++        set(OSD_GPU_LIB "")
++    endif()
++    if(NOT OSD_CPU_LIB)
++        set(OSD_CPU_LIB "")
++    endif()
++    if(NOT OPENPGL_LIB)
++        set(OPENPGL_LIB "")
++    endif()
+ 
+     # NatronEngine references Cycles. Add Cycles libs to NatronEngine's
+     # INTERFACE so they appear after NatronEngine on the link line.
+diff --git a/App/NatronApp_main.cpp b/App/NatronApp_main.cpp
+index f0fa82f..708ace6 100644
+--- a/App/NatronApp_main.cpp
++++ b/App/NatronApp_main.cpp
+@@ -41,6 +41,7 @@
+ #include <iostream>
+ 
+ #include <QCoreApplication>
++#include <QSurfaceFormat>
+ 
+ #ifdef DEBUG
+ #include "Global/FloatingPointExceptions.h"
+@@ -77,6 +78,20 @@ int main(int argc, char *argv[])
+                                                            boost_adaptbx::floating_point::exception_trapping::overflow);
+ #endif
+ 
++    // macOS: every QOpenGLWidget in the window must use the same format, or Qt
++    // falls back to unshared contexts and cannot composite the widgets' FBO
++    // textures (the 3D viewport renders but the screen stays black). Request a
++    // core 4.1 default before QApplication is created.
++    {
++        QSurfaceFormat fmt;
++        fmt.setRenderableType(QSurfaceFormat::OpenGL);
++        fmt.setVersion(4, 1);
++        fmt.setProfile(QSurfaceFormat::CoreProfile);
++        fmt.setDepthBufferSize(24);
++        fmt.setStencilBufferSize(8);
++        QSurfaceFormat::setDefaultFormat(fmt);
++    }
++
+ #ifdef Q_OS_WIN
+     // Setup Windows console output
+     QSettings settings( QString::fromUtf8(NATRON_ORGANIZATION_NAME), QString::fromUtf8(NATRON_APPLICATION_NAME) );
+diff --git a/Engine/AppManagerPrivate.cpp b/Engine/AppManagerPrivate.cpp
+index 2dd265f..4aae9a1 100644
+--- a/Engine/AppManagerPrivate.cpp
++++ b/Engine/AppManagerPrivate.cpp
+@@ -1134,18 +1134,24 @@ AppManagerPrivate::initGl(bool checkRenderingReq)
+     }
+ 
+ 
+-    if (!GLAD_GL_ARB_texture_float) {
+-        glHasTextureFloat = false;
+-    } else {
+-        glHasTextureFloat = true;
+-    }
++    // Core profile (3.2+) provides VBO/PBO/FBO/VAO and float textures as
++    // core functionality, so the ARB extension flags glad reports are false
++    // even though the features exist (glGetString(GL_EXTENSIONS) is empty in
++    // core profiles). Treat 3.2+ as satisfying those legacy requirements.
++    const bool core32 = (GLVersion.major > 3) || (GLVersion.major == 3 && GLVersion.minor >= 2);
++    const bool haveTextureFloat = GLAD_GL_ARB_texture_float || core32;
++    const bool haveVBO = GLAD_GL_ARB_vertex_buffer_object || core32;
++    const bool havePBO = GLAD_GL_ARB_pixel_buffer_object || core32;
++    const bool haveFBO = GLAD_GL_ARB_framebuffer_object || GLAD_GL_EXT_framebuffer_object || core32;
++    const bool haveVAO = GLAD_GL_ARB_vertex_array_object || GLAD_GL_APPLE_vertex_array_object || core32;
++    glHasTextureFloat = haveTextureFloat;
+ 
+ 
+     if ( !glLoaded ||
+         GLVersion.major < NATRON_OPENGL_VERSION_REQUIRED_MAJOR ||
+         (GLVersion.major == NATRON_OPENGL_VERSION_REQUIRED_MAJOR && GLVersion.minor < NATRON_OPENGL_VERSION_REQUIRED_MINOR) ||
+-        !GLAD_GL_ARB_pixel_buffer_object ||
+-        !GLAD_GL_ARB_vertex_buffer_object) {
++        !havePBO ||
++        !haveVBO) {
+ 
+         viewerReq.error = tr("Failed to load OpenGL.");
+         addOpenGLRequirementsString(viewerReq.error, eOpenGLRequirementsTypeViewer);
+@@ -1159,9 +1165,7 @@ AppManagerPrivate::initGl(bool checkRenderingReq)
+     }
+ 
+     if (checkRenderingReq) {
+-        if (!GLAD_GL_ARB_texture_float ||
+-            (!GLAD_GL_ARB_framebuffer_object && !GLAD_GL_EXT_framebuffer_object) ||
+-            (!GLAD_GL_ARB_vertex_array_object && !GLAD_GL_APPLE_vertex_array_object))
++        if (!haveTextureFloat || !haveFBO || !haveVAO)
+         {
+             renderingReq.error += QLatin1String("<p>");
+             renderingReq.error += tr("Failed to load OpenGL.");
+diff --git a/Engine/CMakeLists.txt b/Engine/CMakeLists.txt
+index 76c6fac..2be5ada 100644
+--- a/Engine/CMakeLists.txt
++++ b/Engine/CMakeLists.txt
+@@ -218,6 +218,9 @@ if(NATRON_FASTVOLUME)
+     # GPU volume node: wgpu-native + system OpenVDB, independent of Cycles.
+     target_include_directories(NatronEngine SYSTEM PRIVATE
+         ${NATRON_WGPU_DIR}
++        # also accept the raw release layout (include/webgpu/{webgpu,wgpu}.h)
++        ${NATRON_WGPU_DIR}/include
++        ${NATRON_WGPU_DIR}/include/webgpu
+         /c/msys64/mingw64/include/Imath
+         /c/msys64/mingw64/include/OpenEXR
+     )
+@@ -234,6 +237,14 @@ if(NATRON_FASTVOLUME)
+     if(WIN32)
+         # MinGW links the DLL directly (no import lib needed).
+         target_link_libraries(NatronEngine PRIVATE ${NATRON_WGPU_DIR}/wgpu_native.dll)
++    elseif(APPLE)
++        # macOS: link the release dylib. Its install_name is
++        # "@rpath/libwgpu_native.dylib", so consumers only need an @loader_path
++        # rpath plus a copy of the dylib beside the executable (App/Renderer
++        # CMakeLists install that copy).
++        target_link_libraries(NatronEngine PRIVATE
++            ${NATRON_WGPU_DIR}/lib/libwgpu_native.dylib)
++        target_link_options(NatronEngine INTERFACE "LINKER:-rpath,@loader_path")
+     else()
+         # Linux: link the release's static archive. Its libwgpu_native.so has
+         # no SONAME, so linking that would bake the build path into Natron.
+diff --git a/Engine/Dev/Mask/TraceMask.cpp b/Engine/Dev/Mask/TraceMask.cpp
+index 5d750ef..90669e3 100644
+--- a/Engine/Dev/Mask/TraceMask.cpp
++++ b/Engine/Dev/Mask/TraceMask.cpp
+@@ -959,6 +959,7 @@ TraceMask::traceInternal(double time, const RectD& inputRod, int channelIdx, flo
+ // enclosed hole region), starting at the region's first pixel in scan
+ // order. Terminates when the walk re-enters the start pixel (the boundary
+ // loop is closed).
++bool
+ traceMooreBoundary(const std::vector<int>& id, int pw, int ph, int regionId,
+                    int sx, int sy, std::vector<std::pair<int, int> >* out)
+ {
+@@ -2446,6 +2447,7 @@ ringJoin(const std::vector<std::pair<double, double> >& pts,
+ /// Closed stroke band as ONE polygon: outer ring forward, inner ring
+ /// backward, cut once at vertex 0 (the cut edges are radial segments at the
+ /// same vertex, so the band stays closed).
++bool
+ strokeBandContour(const std::vector<std::pair<double, double> >& pts,
+                   const std::vector<double>& halfW,
+                   int outerSide, int joinType,
+@@ -2497,6 +2499,7 @@ strokeBandContour(const std::vector<std::pair<double, double> >& pts,
+ 
+ /// Extract the open sub-polyline covering arc fractions [u0, u1] of a closed
+ /// polyline (WriteOn reveal for the 2D stroke).
++bool
+ arcSubPolyline(const std::vector<RPoint>& pts, double u0, double u1,
+                std::vector<RPoint>* out)
+ {
+diff --git a/Engine/Dev/Scene3D/CyclesRenderPass.cpp b/Engine/Dev/Scene3D/CyclesRenderPass.cpp
+index f20456c..20d9281 100644
+--- a/Engine/Dev/Scene3D/CyclesRenderPass.cpp
++++ b/Engine/Dev/Scene3D/CyclesRenderPass.cpp
+@@ -814,6 +814,7 @@ CyclesRenderPass::onMetadataRefreshed(const NodeMetadata& /*metadata*/)
+ void
+ CyclesRenderPass::refreshSettingsInfo()
+ {
++#ifdef NATRON_CYCLES
+     EffectInstancePtr se = skipDots( getInput(2) );
+     const CyclesRenderSettings* settings = dynamic_cast<const CyclesRenderSettings*>( se.get() );
+     for (KnobIPtr k : { KnobIPtr( _imp->samples.lock() ), KnobIPtr( _imp->denoise.lock() ),
+@@ -830,6 +831,7 @@ CyclesRenderPass::refreshSettingsInfo()
+         info->setValue( "From " + se->getNode()->getLabel() + ": " + settings->describe( getCurrentTime() ) );
+     }
+     info->setSecret(!settings);
++#endif // NATRON_CYCLES
+ }
+ 
+ bool
+diff --git a/Engine/Dev/Scene3D/ReadAlembicArchive.cpp b/Engine/Dev/Scene3D/ReadAlembicArchive.cpp
+index cdc5747..897c49c 100644
+--- a/Engine/Dev/Scene3D/ReadAlembicArchive.cpp
++++ b/Engine/Dev/Scene3D/ReadAlembicArchive.cpp
+@@ -42,9 +42,9 @@
+ #include <Alembic/AbcCoreFactory/All.h>
+ #endif
+ 
+-NATRON_NAMESPACE_ENTER
++#include <Imath/ImathMatrix.h>
+ 
+-#ifdef NATRON_HAVE_ALEMBIC
++NATRON_NAMESPACE_ENTER
+ 
+ // One cached entry per IXform or IPolyMesh in the archive.
+ struct ArchiveEntry
+@@ -76,6 +76,10 @@ struct ArchiveEntry
+     ArchiveEntry() : parentIndex(-1), isMesh(false), hasAnimatedVerts(false) {}
+ };
+ 
++
++#ifdef NATRON_HAVE_ALEMBIC
++
++
+ // Read sample 0 of an IPolyMesh into a fresh MeshDataPtr.
+ // Returns nullptr if reading fails. Mesh vertices are in the mesh's local frame
+ // (the parent IXform carries the world placement, which our SceneGraph composes
+diff --git a/Engine/Dev/Scene3D/ReadGeo.cpp b/Engine/Dev/Scene3D/ReadGeo.cpp
+index 0016323..b024e88 100644
+--- a/Engine/Dev/Scene3D/ReadGeo.cpp
++++ b/Engine/Dev/Scene3D/ReadGeo.cpp
+@@ -2376,6 +2376,7 @@ parseObjArchiveMulti(const std::string& path, GeoArchiveResult* out, std::string
+ // keeps its own implementation and names, so no header coupling and no
+ // CMake change.)
+ 
++#ifdef NATRON_HAVE_ALEMBIC
+ namespace {
+ 
+ // Read sample 0 of an IPolyMesh into a fresh MeshDataPtr (the
+@@ -2842,6 +2843,7 @@ rgAbcParse(const std::string& path, bool reverseNormals,
+ }
+ 
+ } // anon
++#endif // NATRON_HAVE_ALEMBIC
+ 
+ void
+ ReadGeo::loadObjGeo(const std::string& path)
+diff --git a/Engine/GPUContextPool.cpp b/Engine/GPUContextPool.cpp
+index 9dd3789..4fa0ce2 100644
+--- a/Engine/GPUContextPool.cpp
++++ b/Engine/GPUContextPool.cpp
+@@ -123,7 +123,13 @@ GPUContextPool::attachGLContextToRender(bool checkIfGLLoaded)
+     if ( _imp->glContextPool.empty() ) {
+         assert( (int)_imp->attachedGLContexts.size() < maxContexts );
+         //  Create a new one
++#ifdef __NATRON_OSX__
++        // macOS has no compatibility profile above 2.1: request GL 4.1 core so that
++        // GLSL 330+ shaders (ScanlineRender, 3D) compile in offscreen render contexts.
++        newContext = std::make_shared<OSGLContext>( FramebufferConfig(), shareContext.get(), 4, 1, rendererID, /*coreProfile=*/true );
++#else
+         newContext = std::make_shared<OSGLContext>( FramebufferConfig(), shareContext.get(), GLVersion.major, GLVersion.minor, rendererID );
++#endif
+     } else {
+         std::set<OSGLContextPtr>::iterator it = _imp->glContextPool.begin();
+         newContext = *it;
+@@ -134,7 +140,13 @@ GPUContextPool::attachGLContextToRender(bool checkIfGLLoaded)
+ 
+     if ( (int)_imp->glContextPool.size() < maxContexts ) {
+         //  Create a new one
++#ifdef __NATRON_OSX__
++        // macOS has no compatibility profile above 2.1: request GL 4.1 core so that
++        // GLSL 330+ shaders (ScanlineRender, 3D) compile in offscreen render contexts.
++        newContext = std::make_shared<OSGLContext>( FramebufferConfig(), shareContext.get(), 4, 1, rendererID, /*coreProfile=*/true );
++#else
+         newContext = std::make_shared<OSGLContext>( FramebufferConfig(), shareContext.get(), GLVersion.major, GLVersion.minor, rendererID );
++#endif
+         _imp->glContextPool.insert(newContext);
+     } else {
+         while ((int)_imp->glContextPool.size() > maxContexts) {
+diff --git a/Engine/KnobFactory.cpp b/Engine/KnobFactory.cpp
+index e5a292a..fff98ef 100644
+--- a/Engine/KnobFactory.cpp
++++ b/Engine/KnobFactory.cpp
+@@ -100,7 +100,9 @@ KnobFactory::loadBultinKnobs()
+     _loadedKnobs.insert( knobFactoryEntry<KnobTracksTable>() );
+     _loadedKnobs.insert( knobFactoryEntry<KnobShuffle>() );
+     _loadedKnobs.insert( knobFactoryEntry<KnobGradient>() );
++#ifdef NATRON_CYCLES
+     _loadedKnobs.insert( knobFactoryEntry<KnobPassTable>() );
++#endif
+     _loadedKnobs.insert( knobFactoryEntry<KnobCryptoNames>() );
+ }
+ 
+diff --git a/Engine/KnobSerialization.cpp b/Engine/KnobSerialization.cpp
+index 5620099..15bb08d 100644
+--- a/Engine/KnobSerialization.cpp
++++ b/Engine/KnobSerialization.cpp
+@@ -189,8 +189,10 @@ KnobSerialization::createKnob(const std::string & typeName,
+         ret = std::make_shared<KnobTracksTable>((KnobHolder*)NULL, std::string(), dimension, false);
+     } else if ( typeName == KnobShuffle::typeNameStatic() ) {
+         ret = std::make_shared<KnobShuffle>((KnobHolder*)NULL, std::string(), dimension, false);
++#ifdef NATRON_CYCLES
+     } else if ( typeName == KnobPassTable::typeNameStatic() ) {
+         ret = std::make_shared<KnobPassTable>((KnobHolder*)NULL, std::string(), dimension, false);
++#endif
+     } else if ( typeName == KnobCryptoNames::typeNameStatic() ) {
+         ret = std::make_shared<KnobCryptoNames>((KnobHolder*)NULL, std::string(), dimension, false);
+     }
+diff --git a/Engine/OSGLContext_mac.cpp b/Engine/OSGLContext_mac.cpp
+index 9895aef..fe14594 100644
+--- a/Engine/OSGLContext_mac.cpp
++++ b/Engine/OSGLContext_mac.cpp
+@@ -226,13 +226,18 @@ makeAttribsFromFBConfig(const FramebufferConfig& pixelFormatAttrs,
+     }
+     attributes.push_back(kCGLPFAClosestPolicy);
+     attributes.push_back(kCGLPFAAccelerated);
+-    /* Request an OpenGL 3.2 profile if one is available */
+-    GLint version_major, version_minor;
+-    CGLGetVersion(&version_major, &version_minor);
+-    if (version_major > 1 || (version_major == 1 && version_minor >= 3)) {
++    /* Always request an explicit profile. CGLGetVersion() returns the CGL API
++       version (1.2), not the OS version, so it must not gate the profile. */
++    {
+         attributes.push_back(kCGLPFAOpenGLProfile);
+         if (coreProfile) {
+-            attributes.push_back( (CGLPixelFormatAttribute) kCGLOGLPVersion_3_2_Core );
++            // macOS caps GL at 4.1 core; ask for it when the caller wants >=4 so
++            // that GLSL 330+ is available (3.2 core only guarantees GLSL 1.50).
++            if (major >= 4) {
++                attributes.push_back( (CGLPixelFormatAttribute) kCGLOGLPVersion_GL4_Core );
++            } else {
++                attributes.push_back( (CGLPixelFormatAttribute) kCGLOGLPVersion_3_2_Core );
++            }
+         } else {
+             attributes.push_back( (CGLPixelFormatAttribute) kCGLOGLPVersion_Legacy );
+         }
+diff --git a/Engine/Settings.cpp b/Engine/Settings.cpp
+index f873c03..779f793 100644
+--- a/Engine/Settings.cpp
++++ b/Engine/Settings.cpp
+@@ -422,11 +422,26 @@ Settings::populateOpenGLRenderers(const std::list<OpenGLRendererInfo>& renderers
+ bool
+ Settings::isOpenGLRenderingEnabled() const
+ {
++#ifndef __NATRON_OSX__
+     if (_enableOpenGL->getIsSecret()) {
+         return false;
+     }
++#else
++    // macOS headless (NatronRenderer) never enumerates the GL renderers, so the
++    // knob is flagged secret even though an offscreen CGL context can be created.
++    // Honour the value (default "enabled") instead of forcing GPU rendering off.
++#endif
+     EnableOpenGLEnum enableOpenGL = (EnableOpenGLEnum)_enableOpenGL->getValue();
++#if defined(__NATRON_OSX__)
++    // On macOS the GPU 2D viewer never keeps the CPU copy of the last rendered
++    // frame, which the Histogram pane and the colour picker read. So GPU
++    // rendering is used only when the user asks for it explicitly ("Enabled");
++    // the default "Disabled If Background" behaves like Disabled here. Windows
++    // ends up in the same state because the knob is secret there.
++    return enableOpenGL == eEnableOpenGLEnabled;
++#else
+     return enableOpenGL == eEnableOpenGLEnabled || (enableOpenGL == eEnableOpenGLDisabledIfBackground && !appPTR->isBackground());
++#endif
+ }
+ 
+ int
+diff --git a/Global/GLIncludes.h b/Global/GLIncludes.h
+index 2615ddb..852ec85 100644
+--- a/Global/GLIncludes.h
++++ b/Global/GLIncludes.h
+@@ -20,6 +20,32 @@
+ #ifndef NATRON_GLOBAL_GLINCLUDES_H
+ #define NATRON_GLOBAL_GLINCLUDES_H
+ 
++#if defined(__APPLE__) && defined(__MACH__)
++#  ifndef GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED
++#    define GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED
++#  endif
++#  include <OpenGL/gl3.h>
++/* Apple's gl3.h predefines GL_VERSION_* ; glad.h guards its per-version
++   declaration blocks with #ifndef GL_VERSION_* , so it would skip the legacy
++   compatibility entry points (glPushAttrib, glMatrixMode, ...). Undef them so
++   glad declares the full compatibility-profile surface it was generated for. */
++#  undef GL_VERSION_1_0
++#  undef GL_VERSION_1_1
++#  undef GL_VERSION_1_2
++#  undef GL_VERSION_1_3
++#  undef GL_VERSION_1_4
++#  undef GL_VERSION_1_5
++#  undef GL_VERSION_2_0
++#  undef GL_VERSION_2_1
++#  undef GL_VERSION_3_0
++#  undef GL_VERSION_3_1
++#  undef GL_VERSION_3_2
++#  undef GL_VERSION_3_3
++#  undef GL_VERSION_4_0
++#  undef GL_VERSION_4_1
++#  undef GL_VERSION_4_2
++#  undef GL_VERSION_4_3
++#endif
+ #include <glad/glad.h> // libs.pri sets the right include path. glads.h may set GLAD_DEBUG
+ 
+ // Disable including GL/glext.h after glad.h
+diff --git a/Global/gladDeb/include/KHR/khrplatform.h b/Global/gladDeb/include/KHR/khrplatform.h
+new file mode 100644
+index 0000000..0164644
+--- /dev/null
++++ b/Global/gladDeb/include/KHR/khrplatform.h
+@@ -0,0 +1,311 @@
++#ifndef __khrplatform_h_
++#define __khrplatform_h_
++
++/*
++** Copyright (c) 2008-2018 The Khronos Group Inc.
++**
++** Permission is hereby granted, free of charge, to any person obtaining a
++** copy of this software and/or associated documentation files (the
++** "Materials"), to deal in the Materials without restriction, including
++** without limitation the rights to use, copy, modify, merge, publish,
++** distribute, sublicense, and/or sell copies of the Materials, and to
++** permit persons to whom the Materials are furnished to do so, subject to
++** the following conditions:
++**
++** The above copyright notice and this permission notice shall be included
++** in all copies or substantial portions of the Materials.
++**
++** THE MATERIALS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++** EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++** MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++** IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++** CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++** TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++** MATERIALS OR THE USE OR OTHER DEALINGS IN THE MATERIALS.
++*/
++
++/* Khronos platform-specific types and definitions.
++ *
++ * The master copy of khrplatform.h is maintained in the Khronos EGL
++ * Registry repository at https://github.com/KhronosGroup/EGL-Registry
++ * The last semantic modification to khrplatform.h was at commit ID:
++ *      67a3e0864c2d75ea5287b9f3d2eb74a745936692
++ *
++ * Adopters may modify this file to suit their platform. Adopters are
++ * encouraged to submit platform specific modifications to the Khronos
++ * group so that they can be included in future versions of this file.
++ * Please submit changes by filing pull requests or issues on
++ * the EGL Registry repository linked above.
++ *
++ *
++ * See the Implementer's Guidelines for information about where this file
++ * should be located on your system and for more details of its use:
++ *    http://www.khronos.org/registry/implementers_guide.pdf
++ *
++ * This file should be included as
++ *        #include <KHR/khrplatform.h>
++ * by Khronos client API header files that use its types and defines.
++ *
++ * The types in khrplatform.h should only be used to define API-specific types.
++ *
++ * Types defined in khrplatform.h:
++ *    khronos_int8_t              signed   8  bit
++ *    khronos_uint8_t             unsigned 8  bit
++ *    khronos_int16_t             signed   16 bit
++ *    khronos_uint16_t            unsigned 16 bit
++ *    khronos_int32_t             signed   32 bit
++ *    khronos_uint32_t            unsigned 32 bit
++ *    khronos_int64_t             signed   64 bit
++ *    khronos_uint64_t            unsigned 64 bit
++ *    khronos_intptr_t            signed   same number of bits as a pointer
++ *    khronos_uintptr_t           unsigned same number of bits as a pointer
++ *    khronos_ssize_t             signed   size
++ *    khronos_usize_t             unsigned size
++ *    khronos_float_t             signed   32 bit floating point
++ *    khronos_time_ns_t           unsigned 64 bit time in nanoseconds
++ *    khronos_utime_nanoseconds_t unsigned time interval or absolute time in
++ *                                         nanoseconds
++ *    khronos_stime_nanoseconds_t signed time interval in nanoseconds
++ *    khronos_boolean_enum_t      enumerated boolean type. This should
++ *      only be used as a base type when a client API's boolean type is
++ *      an enum. Client APIs which use an integer or other type for
++ *      booleans cannot use this as the base type for their boolean.
++ *
++ * Tokens defined in khrplatform.h:
++ *
++ *    KHRONOS_FALSE, KHRONOS_TRUE Enumerated boolean false/true values.
++ *
++ *    KHRONOS_SUPPORT_INT64 is 1 if 64 bit integers are supported; otherwise 0.
++ *    KHRONOS_SUPPORT_FLOAT is 1 if floats are supported; otherwise 0.
++ *
++ * Calling convention macros defined in this file:
++ *    KHRONOS_APICALL
++ *    KHRONOS_APIENTRY
++ *    KHRONOS_APIATTRIBUTES
++ *
++ * These may be used in function prototypes as:
++ *
++ *      KHRONOS_APICALL void KHRONOS_APIENTRY funcname(
++ *                                  int arg1,
++ *                                  int arg2) KHRONOS_APIATTRIBUTES;
++ */
++
++#if defined(__SCITECH_SNAP__) && !defined(KHRONOS_STATIC)
++#   define KHRONOS_STATIC 1
++#endif
++
++/*-------------------------------------------------------------------------
++ * Definition of KHRONOS_APICALL
++ *-------------------------------------------------------------------------
++ * This precedes the return type of the function in the function prototype.
++ */
++#if defined(KHRONOS_STATIC)
++    /* If the preprocessor constant KHRONOS_STATIC is defined, make the
++     * header compatible with static linking. */
++#   define KHRONOS_APICALL
++#elif defined(_WIN32)
++#   define KHRONOS_APICALL __declspec(dllimport)
++#elif defined (__SYMBIAN32__)
++#   define KHRONOS_APICALL IMPORT_C
++#elif defined(__ANDROID__)
++#   define KHRONOS_APICALL __attribute__((visibility("default")))
++#else
++#   define KHRONOS_APICALL
++#endif
++
++/*-------------------------------------------------------------------------
++ * Definition of KHRONOS_APIENTRY
++ *-------------------------------------------------------------------------
++ * This follows the return type of the function  and precedes the function
++ * name in the function prototype.
++ */
++#if defined(_WIN32) && !defined(_WIN32_WCE) && !defined(__SCITECH_SNAP__)
++    /* Win32 but not WinCE */
++#   define KHRONOS_APIENTRY __stdcall
++#else
++#   define KHRONOS_APIENTRY
++#endif
++
++/*-------------------------------------------------------------------------
++ * Definition of KHRONOS_APIATTRIBUTES
++ *-------------------------------------------------------------------------
++ * This follows the closing parenthesis of the function prototype arguments.
++ */
++#if defined (__ARMCC_2__)
++#define KHRONOS_APIATTRIBUTES __softfp
++#else
++#define KHRONOS_APIATTRIBUTES
++#endif
++
++/*-------------------------------------------------------------------------
++ * basic type definitions
++ *-----------------------------------------------------------------------*/
++#if (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L) || defined(__GNUC__) || defined(__SCO__) || defined(__USLC__)
++
++
++/*
++ * Using <stdint.h>
++ */
++#include <stdint.h>
++typedef int32_t                 khronos_int32_t;
++typedef uint32_t                khronos_uint32_t;
++typedef int64_t                 khronos_int64_t;
++typedef uint64_t                khronos_uint64_t;
++#define KHRONOS_SUPPORT_INT64   1
++#define KHRONOS_SUPPORT_FLOAT   1
++/*
++ * To support platform where unsigned long cannot be used interchangeably with
++ * inptr_t (e.g. CHERI-extended ISAs), we can use the stdint.h intptr_t.
++ * Ideally, we could just use (u)intptr_t everywhere, but this could result in
++ * ABI breakage if khronos_uintptr_t is changed from unsigned long to
++ * unsigned long long or similar (this results in different C++ name mangling).
++ * To avoid changes for existing platforms, we restrict usage of intptr_t to
++ * platforms where the size of a pointer is larger than the size of long.
++ */
++#if defined(__SIZEOF_LONG__) && defined(__SIZEOF_POINTER__)
++#if __SIZEOF_POINTER__ > __SIZEOF_LONG__
++#define KHRONOS_USE_INTPTR_T
++#endif
++#endif
++
++#elif defined(__VMS ) || defined(__sgi)
++
++/*
++ * Using <inttypes.h>
++ */
++#include <inttypes.h>
++typedef int32_t                 khronos_int32_t;
++typedef uint32_t                khronos_uint32_t;
++typedef int64_t                 khronos_int64_t;
++typedef uint64_t                khronos_uint64_t;
++#define KHRONOS_SUPPORT_INT64   1
++#define KHRONOS_SUPPORT_FLOAT   1
++
++#elif defined(_WIN32) && !defined(__SCITECH_SNAP__)
++
++/*
++ * Win32
++ */
++typedef __int32                 khronos_int32_t;
++typedef unsigned __int32        khronos_uint32_t;
++typedef __int64                 khronos_int64_t;
++typedef unsigned __int64        khronos_uint64_t;
++#define KHRONOS_SUPPORT_INT64   1
++#define KHRONOS_SUPPORT_FLOAT   1
++
++#elif defined(__sun__) || defined(__digital__)
++
++/*
++ * Sun or Digital
++ */
++typedef int                     khronos_int32_t;
++typedef unsigned int            khronos_uint32_t;
++#if defined(__arch64__) || defined(_LP64)
++typedef long int                khronos_int64_t;
++typedef unsigned long int       khronos_uint64_t;
++#else
++typedef long long int           khronos_int64_t;
++typedef unsigned long long int  khronos_uint64_t;
++#endif /* __arch64__ */
++#define KHRONOS_SUPPORT_INT64   1
++#define KHRONOS_SUPPORT_FLOAT   1
++
++#elif 0
++
++/*
++ * Hypothetical platform with no float or int64 support
++ */
++typedef int                     khronos_int32_t;
++typedef unsigned int            khronos_uint32_t;
++#define KHRONOS_SUPPORT_INT64   0
++#define KHRONOS_SUPPORT_FLOAT   0
++
++#else
++
++/*
++ * Generic fallback
++ */
++#include <stdint.h>
++typedef int32_t                 khronos_int32_t;
++typedef uint32_t                khronos_uint32_t;
++typedef int64_t                 khronos_int64_t;
++typedef uint64_t                khronos_uint64_t;
++#define KHRONOS_SUPPORT_INT64   1
++#define KHRONOS_SUPPORT_FLOAT   1
++
++#endif
++
++
++/*
++ * Types that are (so far) the same on all platforms
++ */
++typedef signed   char          khronos_int8_t;
++typedef unsigned char          khronos_uint8_t;
++typedef signed   short int     khronos_int16_t;
++typedef unsigned short int     khronos_uint16_t;
++
++/*
++ * Types that differ between LLP64 and LP64 architectures - in LLP64,
++ * pointers are 64 bits, but 'long' is still 32 bits. Win64 appears
++ * to be the only LLP64 architecture in current use.
++ */
++#ifdef KHRONOS_USE_INTPTR_T
++typedef intptr_t               khronos_intptr_t;
++typedef uintptr_t              khronos_uintptr_t;
++#elif defined(_WIN64)
++typedef signed   long long int khronos_intptr_t;
++typedef unsigned long long int khronos_uintptr_t;
++#else
++typedef signed   long  int     khronos_intptr_t;
++typedef unsigned long  int     khronos_uintptr_t;
++#endif
++
++#if defined(_WIN64)
++typedef signed   long long int khronos_ssize_t;
++typedef unsigned long long int khronos_usize_t;
++#else
++typedef signed   long  int     khronos_ssize_t;
++typedef unsigned long  int     khronos_usize_t;
++#endif
++
++#if KHRONOS_SUPPORT_FLOAT
++/*
++ * Float type
++ */
++typedef          float         khronos_float_t;
++#endif
++
++#if KHRONOS_SUPPORT_INT64
++/* Time types
++ *
++ * These types can be used to represent a time interval in nanoseconds or
++ * an absolute Unadjusted System Time.  Unadjusted System Time is the number
++ * of nanoseconds since some arbitrary system event (e.g. since the last
++ * time the system booted).  The Unadjusted System Time is an unsigned
++ * 64 bit value that wraps back to 0 every 584 years.  Time intervals
++ * may be either signed or unsigned.
++ */
++typedef khronos_uint64_t       khronos_utime_nanoseconds_t;
++typedef khronos_int64_t        khronos_stime_nanoseconds_t;
++#endif
++
++/*
++ * Dummy value used to pad enum types to 32 bits.
++ */
++#ifndef KHRONOS_MAX_ENUM
++#define KHRONOS_MAX_ENUM 0x7FFFFFFF
++#endif
++
++/*
++ * Enumerated boolean type
++ *
++ * Values other than zero should be considered to be true.  Therefore
++ * comparisons should not be made against KHRONOS_TRUE.
++ */
++typedef enum {
++    KHRONOS_FALSE = 0,
++    KHRONOS_TRUE  = 1,
++    KHRONOS_BOOLEAN_ENUM_FORCE_SIZE = KHRONOS_MAX_ENUM
++} khronos_boolean_enum_t;
++
++#endif /* __khrplatform_h_ */
+diff --git a/Global/gladDeb/include/glad/glad.h b/Global/gladDeb/include/glad/glad.h
+index 98bbbdd..dbb99ec 100644
+--- a/Global/gladDeb/include/glad/glad.h
++++ b/Global/gladDeb/include/glad/glad.h
+@@ -4572,11 +4572,11 @@ typedef void (APIENTRYP PFNGLFRAMEBUFFERTEXTUREPROC)(GLenum target, GLenum attac
+ GLAPI PFNGLFRAMEBUFFERTEXTUREPROC glad_glFramebufferTexture;
+ GLAPI PFNGLFRAMEBUFFERTEXTUREPROC glad_debug_glFramebufferTexture;
+ #define glFramebufferTexture glad_debug_glFramebufferTexture
+-typedef void (APIENTRYP PFNGLTEXIMAGE2DMULTISAMPLEPROC)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
++typedef void (APIENTRYP PFNGLTEXIMAGE2DMULTISAMPLEPROC)(GLenum target, GLsizei samples, GLint internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
+ GLAPI PFNGLTEXIMAGE2DMULTISAMPLEPROC glad_glTexImage2DMultisample;
+ GLAPI PFNGLTEXIMAGE2DMULTISAMPLEPROC glad_debug_glTexImage2DMultisample;
+ #define glTexImage2DMultisample glad_debug_glTexImage2DMultisample
+-typedef void (APIENTRYP PFNGLTEXIMAGE3DMULTISAMPLEPROC)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations);
++typedef void (APIENTRYP PFNGLTEXIMAGE3DMULTISAMPLEPROC)(GLenum target, GLsizei samples, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations);
+ GLAPI PFNGLTEXIMAGE3DMULTISAMPLEPROC glad_glTexImage3DMultisample;
+ GLAPI PFNGLTEXIMAGE3DMULTISAMPLEPROC glad_debug_glTexImage3DMultisample;
+ #define glTexImage3DMultisample glad_debug_glTexImage3DMultisample
+diff --git a/Global/gladRel/include/KHR/khrplatform.h b/Global/gladRel/include/KHR/khrplatform.h
+new file mode 100644
+index 0000000..0164644
+--- /dev/null
++++ b/Global/gladRel/include/KHR/khrplatform.h
+@@ -0,0 +1,311 @@
++#ifndef __khrplatform_h_
++#define __khrplatform_h_
++
++/*
++** Copyright (c) 2008-2018 The Khronos Group Inc.
++**
++** Permission is hereby granted, free of charge, to any person obtaining a
++** copy of this software and/or associated documentation files (the
++** "Materials"), to deal in the Materials without restriction, including
++** without limitation the rights to use, copy, modify, merge, publish,
++** distribute, sublicense, and/or sell copies of the Materials, and to
++** permit persons to whom the Materials are furnished to do so, subject to
++** the following conditions:
++**
++** The above copyright notice and this permission notice shall be included
++** in all copies or substantial portions of the Materials.
++**
++** THE MATERIALS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++** EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++** MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++** IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++** CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++** TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++** MATERIALS OR THE USE OR OTHER DEALINGS IN THE MATERIALS.
++*/
++
++/* Khronos platform-specific types and definitions.
++ *
++ * The master copy of khrplatform.h is maintained in the Khronos EGL
++ * Registry repository at https://github.com/KhronosGroup/EGL-Registry
++ * The last semantic modification to khrplatform.h was at commit ID:
++ *      67a3e0864c2d75ea5287b9f3d2eb74a745936692
++ *
++ * Adopters may modify this file to suit their platform. Adopters are
++ * encouraged to submit platform specific modifications to the Khronos
++ * group so that they can be included in future versions of this file.
++ * Please submit changes by filing pull requests or issues on
++ * the EGL Registry repository linked above.
++ *
++ *
++ * See the Implementer's Guidelines for information about where this file
++ * should be located on your system and for more details of its use:
++ *    http://www.khronos.org/registry/implementers_guide.pdf
++ *
++ * This file should be included as
++ *        #include <KHR/khrplatform.h>
++ * by Khronos client API header files that use its types and defines.
++ *
++ * The types in khrplatform.h should only be used to define API-specific types.
++ *
++ * Types defined in khrplatform.h:
++ *    khronos_int8_t              signed   8  bit
++ *    khronos_uint8_t             unsigned 8  bit
++ *    khronos_int16_t             signed   16 bit
++ *    khronos_uint16_t            unsigned 16 bit
++ *    khronos_int32_t             signed   32 bit
++ *    khronos_uint32_t            unsigned 32 bit
++ *    khronos_int64_t             signed   64 bit
++ *    khronos_uint64_t            unsigned 64 bit
++ *    khronos_intptr_t            signed   same number of bits as a pointer
++ *    khronos_uintptr_t           unsigned same number of bits as a pointer
++ *    khronos_ssize_t             signed   size
++ *    khronos_usize_t             unsigned size
++ *    khronos_float_t             signed   32 bit floating point
++ *    khronos_time_ns_t           unsigned 64 bit time in nanoseconds
++ *    khronos_utime_nanoseconds_t unsigned time interval or absolute time in
++ *                                         nanoseconds
++ *    khronos_stime_nanoseconds_t signed time interval in nanoseconds
++ *    khronos_boolean_enum_t      enumerated boolean type. This should
++ *      only be used as a base type when a client API's boolean type is
++ *      an enum. Client APIs which use an integer or other type for
++ *      booleans cannot use this as the base type for their boolean.
++ *
++ * Tokens defined in khrplatform.h:
++ *
++ *    KHRONOS_FALSE, KHRONOS_TRUE Enumerated boolean false/true values.
++ *
++ *    KHRONOS_SUPPORT_INT64 is 1 if 64 bit integers are supported; otherwise 0.
++ *    KHRONOS_SUPPORT_FLOAT is 1 if floats are supported; otherwise 0.
++ *
++ * Calling convention macros defined in this file:
++ *    KHRONOS_APICALL
++ *    KHRONOS_APIENTRY
++ *    KHRONOS_APIATTRIBUTES
++ *
++ * These may be used in function prototypes as:
++ *
++ *      KHRONOS_APICALL void KHRONOS_APIENTRY funcname(
++ *                                  int arg1,
++ *                                  int arg2) KHRONOS_APIATTRIBUTES;
++ */
++
++#if defined(__SCITECH_SNAP__) && !defined(KHRONOS_STATIC)
++#   define KHRONOS_STATIC 1
++#endif
++
++/*-------------------------------------------------------------------------
++ * Definition of KHRONOS_APICALL
++ *-------------------------------------------------------------------------
++ * This precedes the return type of the function in the function prototype.
++ */
++#if defined(KHRONOS_STATIC)
++    /* If the preprocessor constant KHRONOS_STATIC is defined, make the
++     * header compatible with static linking. */
++#   define KHRONOS_APICALL
++#elif defined(_WIN32)
++#   define KHRONOS_APICALL __declspec(dllimport)
++#elif defined (__SYMBIAN32__)
++#   define KHRONOS_APICALL IMPORT_C
++#elif defined(__ANDROID__)
++#   define KHRONOS_APICALL __attribute__((visibility("default")))
++#else
++#   define KHRONOS_APICALL
++#endif
++
++/*-------------------------------------------------------------------------
++ * Definition of KHRONOS_APIENTRY
++ *-------------------------------------------------------------------------
++ * This follows the return type of the function  and precedes the function
++ * name in the function prototype.
++ */
++#if defined(_WIN32) && !defined(_WIN32_WCE) && !defined(__SCITECH_SNAP__)
++    /* Win32 but not WinCE */
++#   define KHRONOS_APIENTRY __stdcall
++#else
++#   define KHRONOS_APIENTRY
++#endif
++
++/*-------------------------------------------------------------------------
++ * Definition of KHRONOS_APIATTRIBUTES
++ *-------------------------------------------------------------------------
++ * This follows the closing parenthesis of the function prototype arguments.
++ */
++#if defined (__ARMCC_2__)
++#define KHRONOS_APIATTRIBUTES __softfp
++#else
++#define KHRONOS_APIATTRIBUTES
++#endif
++
++/*-------------------------------------------------------------------------
++ * basic type definitions
++ *-----------------------------------------------------------------------*/
++#if (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L) || defined(__GNUC__) || defined(__SCO__) || defined(__USLC__)
++
++
++/*
++ * Using <stdint.h>
++ */
++#include <stdint.h>
++typedef int32_t                 khronos_int32_t;
++typedef uint32_t                khronos_uint32_t;
++typedef int64_t                 khronos_int64_t;
++typedef uint64_t                khronos_uint64_t;
++#define KHRONOS_SUPPORT_INT64   1
++#define KHRONOS_SUPPORT_FLOAT   1
++/*
++ * To support platform where unsigned long cannot be used interchangeably with
++ * inptr_t (e.g. CHERI-extended ISAs), we can use the stdint.h intptr_t.
++ * Ideally, we could just use (u)intptr_t everywhere, but this could result in
++ * ABI breakage if khronos_uintptr_t is changed from unsigned long to
++ * unsigned long long or similar (this results in different C++ name mangling).
++ * To avoid changes for existing platforms, we restrict usage of intptr_t to
++ * platforms where the size of a pointer is larger than the size of long.
++ */
++#if defined(__SIZEOF_LONG__) && defined(__SIZEOF_POINTER__)
++#if __SIZEOF_POINTER__ > __SIZEOF_LONG__
++#define KHRONOS_USE_INTPTR_T
++#endif
++#endif
++
++#elif defined(__VMS ) || defined(__sgi)
++
++/*
++ * Using <inttypes.h>
++ */
++#include <inttypes.h>
++typedef int32_t                 khronos_int32_t;
++typedef uint32_t                khronos_uint32_t;
++typedef int64_t                 khronos_int64_t;
++typedef uint64_t                khronos_uint64_t;
++#define KHRONOS_SUPPORT_INT64   1
++#define KHRONOS_SUPPORT_FLOAT   1
++
++#elif defined(_WIN32) && !defined(__SCITECH_SNAP__)
++
++/*
++ * Win32
++ */
++typedef __int32                 khronos_int32_t;
++typedef unsigned __int32        khronos_uint32_t;
++typedef __int64                 khronos_int64_t;
++typedef unsigned __int64        khronos_uint64_t;
++#define KHRONOS_SUPPORT_INT64   1
++#define KHRONOS_SUPPORT_FLOAT   1
++
++#elif defined(__sun__) || defined(__digital__)
++
++/*
++ * Sun or Digital
++ */
++typedef int                     khronos_int32_t;
++typedef unsigned int            khronos_uint32_t;
++#if defined(__arch64__) || defined(_LP64)
++typedef long int                khronos_int64_t;
++typedef unsigned long int       khronos_uint64_t;
++#else
++typedef long long int           khronos_int64_t;
++typedef unsigned long long int  khronos_uint64_t;
++#endif /* __arch64__ */
++#define KHRONOS_SUPPORT_INT64   1
++#define KHRONOS_SUPPORT_FLOAT   1
++
++#elif 0
++
++/*
++ * Hypothetical platform with no float or int64 support
++ */
++typedef int                     khronos_int32_t;
++typedef unsigned int            khronos_uint32_t;
++#define KHRONOS_SUPPORT_INT64   0
++#define KHRONOS_SUPPORT_FLOAT   0
++
++#else
++
++/*
++ * Generic fallback
++ */
++#include <stdint.h>
++typedef int32_t                 khronos_int32_t;
++typedef uint32_t                khronos_uint32_t;
++typedef int64_t                 khronos_int64_t;
++typedef uint64_t                khronos_uint64_t;
++#define KHRONOS_SUPPORT_INT64   1
++#define KHRONOS_SUPPORT_FLOAT   1
++
++#endif
++
++
++/*
++ * Types that are (so far) the same on all platforms
++ */
++typedef signed   char          khronos_int8_t;
++typedef unsigned char          khronos_uint8_t;
++typedef signed   short int     khronos_int16_t;
++typedef unsigned short int     khronos_uint16_t;
++
++/*
++ * Types that differ between LLP64 and LP64 architectures - in LLP64,
++ * pointers are 64 bits, but 'long' is still 32 bits. Win64 appears
++ * to be the only LLP64 architecture in current use.
++ */
++#ifdef KHRONOS_USE_INTPTR_T
++typedef intptr_t               khronos_intptr_t;
++typedef uintptr_t              khronos_uintptr_t;
++#elif defined(_WIN64)
++typedef signed   long long int khronos_intptr_t;
++typedef unsigned long long int khronos_uintptr_t;
++#else
++typedef signed   long  int     khronos_intptr_t;
++typedef unsigned long  int     khronos_uintptr_t;
++#endif
++
++#if defined(_WIN64)
++typedef signed   long long int khronos_ssize_t;
++typedef unsigned long long int khronos_usize_t;
++#else
++typedef signed   long  int     khronos_ssize_t;
++typedef unsigned long  int     khronos_usize_t;
++#endif
++
++#if KHRONOS_SUPPORT_FLOAT
++/*
++ * Float type
++ */
++typedef          float         khronos_float_t;
++#endif
++
++#if KHRONOS_SUPPORT_INT64
++/* Time types
++ *
++ * These types can be used to represent a time interval in nanoseconds or
++ * an absolute Unadjusted System Time.  Unadjusted System Time is the number
++ * of nanoseconds since some arbitrary system event (e.g. since the last
++ * time the system booted).  The Unadjusted System Time is an unsigned
++ * 64 bit value that wraps back to 0 every 584 years.  Time intervals
++ * may be either signed or unsigned.
++ */
++typedef khronos_uint64_t       khronos_utime_nanoseconds_t;
++typedef khronos_int64_t        khronos_stime_nanoseconds_t;
++#endif
++
++/*
++ * Dummy value used to pad enum types to 32 bits.
++ */
++#ifndef KHRONOS_MAX_ENUM
++#define KHRONOS_MAX_ENUM 0x7FFFFFFF
++#endif
++
++/*
++ * Enumerated boolean type
++ *
++ * Values other than zero should be considered to be true.  Therefore
++ * comparisons should not be made against KHRONOS_TRUE.
++ */
++typedef enum {
++    KHRONOS_FALSE = 0,
++    KHRONOS_TRUE  = 1,
++    KHRONOS_BOOLEAN_ENUM_FORCE_SIZE = KHRONOS_MAX_ENUM
++} khronos_boolean_enum_t;
++
++#endif /* __khrplatform_h_ */
+diff --git a/Global/gladRel/include/glad/glad.h b/Global/gladRel/include/glad/glad.h
+index 15b5fd1..0be29d9 100644
+--- a/Global/gladRel/include/glad/glad.h
++++ b/Global/gladRel/include/glad/glad.h
+@@ -3901,10 +3901,10 @@ GLAPI PFNGLGETBUFFERPARAMETERI64VPROC glad_glGetBufferParameteri64v;
+ typedef void (APIENTRYP PFNGLFRAMEBUFFERTEXTUREPROC)(GLenum target, GLenum attachment, GLuint texture, GLint level);
+ GLAPI PFNGLFRAMEBUFFERTEXTUREPROC glad_glFramebufferTexture;
+ #define glFramebufferTexture glad_glFramebufferTexture
+-typedef void (APIENTRYP PFNGLTEXIMAGE2DMULTISAMPLEPROC)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
++typedef void (APIENTRYP PFNGLTEXIMAGE2DMULTISAMPLEPROC)(GLenum target, GLsizei samples, GLint internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
+ GLAPI PFNGLTEXIMAGE2DMULTISAMPLEPROC glad_glTexImage2DMultisample;
+ #define glTexImage2DMultisample glad_glTexImage2DMultisample
+-typedef void (APIENTRYP PFNGLTEXIMAGE3DMULTISAMPLEPROC)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations);
++typedef void (APIENTRYP PFNGLTEXIMAGE3DMULTISAMPLEPROC)(GLenum target, GLsizei samples, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations);
+ GLAPI PFNGLTEXIMAGE3DMULTISAMPLEPROC glad_glTexImage3DMultisample;
+ #define glTexImage3DMultisample glad_glTexImage3DMultisample
+ typedef void (APIENTRYP PFNGLGETMULTISAMPLEFVPROC)(GLenum pname, GLuint index, GLfloat *val);
+diff --git a/Gui/KnobGuiFactory.cpp b/Gui/KnobGuiFactory.cpp
+index 106b2e2..d10e0b3 100644
+--- a/Gui/KnobGuiFactory.cpp
++++ b/Gui/KnobGuiFactory.cpp
+@@ -113,7 +113,9 @@ KnobGuiFactory::loadBultinKnobs()
+     _loadedKnobs.insert( knobGuiFactoryEntry<KnobLayers, KnobGuiLayers>() );
+     _loadedKnobs.insert( knobGuiFactoryEntry<KnobShuffle, KnobGuiShuffle>() );
+     _loadedKnobs.insert( knobGuiFactoryEntry<KnobGradient, KnobGuiGradient>() );
++#ifdef NATRON_CYCLES
+     _loadedKnobs.insert( knobGuiFactoryEntry<KnobPassTable, KnobGuiPassTable>() );
++#endif
+     _loadedKnobs.insert( knobGuiFactoryEntry<KnobCryptoNames, KnobGuiCryptoNames>() );
+     _loadedKnobs.insert( knobGuiFactoryEntry<KnobTracksTable, KnobGuiTracksTable>() );
+ }
+-- 
+2.50.1 (Apple Git-155)
+
