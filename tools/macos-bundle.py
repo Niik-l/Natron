@@ -97,6 +97,10 @@ def main():
         shutil.rmtree(args.out)
     os.makedirs(args.out)
     copy_tree(app_src, app)
+    # stale intermediate binary from older builds (the real one is Natron)
+    stale = os.path.join(contents, "MacOS", "Natron-bin")
+    if os.path.exists(stale) and os.path.exists(os.path.join(contents, "MacOS", "Natron")):
+        os.remove(stale)
 
     # --- resources -------------------------------------------------------
     res = os.path.join(contents, "Resources")
@@ -144,6 +148,8 @@ def main():
         else:
             os.makedirs(libdst, exist_ok=True)
             shutil.copy2(src, dst) if not os.path.islink(src) else None
+    # PySide6/shiboken6 ARE required at runtime: libshiboken imports
+    # PySide6.QtCore to initialise the bindings even when no user script uses it.
     sp = os.path.join(pyhome, "lib", "python3.12", "site-packages")
     for pkg in ("PySide6", "shiboken6"):
         copy_tree(os.path.join(E, "lib", "python3.12", "site-packages", pkg),
