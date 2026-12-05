@@ -46,6 +46,7 @@ struct Light3DPrivate
     KnobDoubleWPtr spotAngle;
     KnobDoubleWPtr spotSmooth;
     KnobDoubleWPtr areaSizeU, areaSizeV;
+    KnobDoubleWPtr radius;
     KnobDoubleWPtr spread;
     KnobFileWPtr environmentMap;
     KnobDoubleWPtr shadowDensity;
@@ -214,6 +215,14 @@ Light3D::initializeKnobs()
         lightPage->addKnob(k); _imp->spread = k;
     }
     {
+        KnobDoublePtr k = AppManager::createKnob<KnobDouble>(this, tr("Radius"));
+        k->setName("radius"); k->setDefaultValue(0.1); k->setAnimationEnabled(true);
+        k->setMinimum(0.0); k->setDisplayMinimum(0.0); k->setDisplayMaximum(10.0);
+        k->setHintToolTip(tr("Radius of the emitter for Point/Spot lights (soft shadows). "
+                             "Imported USD SphereLight/DiskLight/CylinderLight use their authored radius."));
+        lightPage->addKnob(k); _imp->radius = k;
+    }
+    {
         KnobFilePtr k = AppManager::createKnob<KnobFile>(this, tr("Environment Map"));
         k->setName("environmentMap");
         k->setHintToolTip(tr("HDR/EXR image for Dome light. Leave empty for solid color.\nSupports .exr, .hdr, .png, .jpg"));
@@ -312,6 +321,9 @@ double Light3D::getAreaSizeV(double time) const
 double Light3D::getSpread(double time) const
 { KnobDoublePtr k = _imp->spread.lock(); return k ? k->getValueAtTime(time) : 180.0; }
 
+double Light3D::getRadius(double time) const
+{ KnobDoublePtr k = _imp->radius.lock(); return k ? k->getValueAtTime(time) : 0.1; }
+
 std::string Light3D::getLightGroup() const
 { KnobStringPtr k = _imp->lightGroup.lock(); return k ? k->getValue() : std::string(); }
 
@@ -351,6 +363,11 @@ Light3D::updateKnobVisibility()
     if (KnobDoublePtr k = _imp->areaSizeU.lock()) k->setSecret(!isArea);
     if (KnobDoublePtr k = _imp->areaSizeV.lock()) k->setSecret(!isArea);
     if (KnobDoublePtr k = _imp->spread.lock()) k->setSecret(!isArea);
+
+    // Point/Spot emitter radius (soft shadows)
+    if (KnobDoublePtr k = _imp->radius.lock()) {
+        k->setSecret(!(lt == eLightPoint || lt == eLightSpot));
+    }
 
     // Dome-only knobs
     if (KnobFilePtr k = _imp->environmentMap.lock()) k->setSecret(!isDome);

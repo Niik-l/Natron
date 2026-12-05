@@ -5794,6 +5794,9 @@ ReadGeo::importUsdSceneObjects(bool wantCameras)
             rgSetColor(light, "lightColor", l.color[0], l.color[1], l.color[2]);
             rgSetDouble(light, "intensity", l.intensity);
             rgSetDouble(light, "exposure", l.exposure);
+            // Emitter radius (Point/Spot soft shadows); imported USD
+            // SphereLight/DiskLight/CylinderLight carry their authored radius.
+            rgSetDouble(light, "radius", l.radius);
             // UsdLux DomeLight HDRI (inputs:texture:file) -> Light3D's
             // Environment Map knob. Cycles already renders this knob as the
             // scene background + dome illumination.

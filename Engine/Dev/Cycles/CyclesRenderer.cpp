@@ -1753,7 +1753,18 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
             light->set_strength(ccl::make_float3((float)lr * strengthScale,
                                                   (float)lg * strengthScale,
                                                   (float)lb * strengthScale));
-            light->set_size(ltype == Light3D::eLightArea ? 1.0f : 0.1f);
+            // Area lights use the rectangle sizes below with an overall size of
+            // 1.0; Point/Spot use the Light3D Radius knob (soft shadows). Imported
+            // USD SphereLight/DiskLight/CylinderLight map their authored radius
+            // into this knob so Blender and Natron soften equally.
+            float emitterSize = 0.1f;
+            if (ltype == Light3D::eLightArea) {
+                emitterSize = 1.0f;
+            } else {
+                const double rr = light3d->getRadius(time);
+                if (rr > 1e-6) emitterSize = (float)rr;
+            }
+            light->set_size(emitterSize);
             light->set_use_mis(true);
             light->set_cast_shadow(std::getenv("NATRON_CYCLES_NOSHADOW") ? false : true);
             if (ltype == Light3D::eLightSpot) {

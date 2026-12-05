@@ -1234,6 +1234,7 @@ CyclesRender::render(const RenderActionArgs& args)
                         hashFloat(light3d->getSpotSmooth(args.time));
                         hashFloat(light3d->getAreaSizeU(args.time));
                         hashFloat(light3d->getAreaSizeV(args.time));
+                        hashFloat(light3d->getRadius(args.time));
                         hashFloat(light3d->getSpread(args.time));
                     }
                 }
