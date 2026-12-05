@@ -814,6 +814,7 @@ CyclesRenderPass::onMetadataRefreshed(const NodeMetadata& /*metadata*/)
 void
 CyclesRenderPass::refreshSettingsInfo()
 {
+#ifdef NATRON_CYCLES
     EffectInstancePtr se = skipDots( getInput(2) );
     const CyclesRenderSettings* settings = dynamic_cast<const CyclesRenderSettings*>( se.get() );
     for (KnobIPtr k : { KnobIPtr( _imp->samples.lock() ), KnobIPtr( _imp->denoise.lock() ),
@@ -830,6 +831,7 @@ CyclesRenderPass::refreshSettingsInfo()
         info->setValue( "From " + se->getNode()->getLabel() + ": " + settings->describe( getCurrentTime() ) );
     }
     info->setSecret(!settings);
+#endif // NATRON_CYCLES
 }
 
 bool

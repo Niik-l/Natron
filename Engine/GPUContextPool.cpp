@@ -123,7 +123,13 @@ GPUContextPool::attachGLContextToRender(bool checkIfGLLoaded)
     if ( _imp->glContextPool.empty() ) {
         assert( (int)_imp->attachedGLContexts.size() < maxContexts );
         //  Create a new one
+#ifdef __NATRON_OSX__
+        // macOS has no compatibility profile above 2.1: request GL 4.1 core so that
+        // GLSL 330+ shaders (ScanlineRender, 3D) compile in offscreen render contexts.
+        newContext = std::make_shared<OSGLContext>( FramebufferConfig(), shareContext.get(), 4, 1, rendererID, /*coreProfile=*/true );
+#else
         newContext = std::make_shared<OSGLContext>( FramebufferConfig(), shareContext.get(), GLVersion.major, GLVersion.minor, rendererID );
+#endif
     } else {
         std::set<OSGLContextPtr>::iterator it = _imp->glContextPool.begin();
         newContext = *it;
@@ -134,7 +140,13 @@ GPUContextPool::attachGLContextToRender(bool checkIfGLLoaded)
 
     if ( (int)_imp->glContextPool.size() < maxContexts ) {
         //  Create a new one
+#ifdef __NATRON_OSX__
+        // macOS has no compatibility profile above 2.1: request GL 4.1 core so that
+        // GLSL 330+ shaders (ScanlineRender, 3D) compile in offscreen render contexts.
+        newContext = std::make_shared<OSGLContext>( FramebufferConfig(), shareContext.get(), 4, 1, rendererID, /*coreProfile=*/true );
+#else
         newContext = std::make_shared<OSGLContext>( FramebufferConfig(), shareContext.get(), GLVersion.major, GLVersion.minor, rendererID );
+#endif
         _imp->glContextPool.insert(newContext);
     } else {
         while ((int)_imp->glContextPool.size() > maxContexts) {

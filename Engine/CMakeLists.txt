@@ -218,6 +218,9 @@ if(NATRON_FASTVOLUME)
     # GPU volume node: wgpu-native + system OpenVDB, independent of Cycles.
     target_include_directories(NatronEngine SYSTEM PRIVATE
         ${NATRON_WGPU_DIR}
+        # also accept the raw release layout (include/webgpu/{webgpu,wgpu}.h)
+        ${NATRON_WGPU_DIR}/include
+        ${NATRON_WGPU_DIR}/include/webgpu
         /c/msys64/mingw64/include/Imath
         /c/msys64/mingw64/include/OpenEXR
     )
@@ -234,6 +237,14 @@ if(NATRON_FASTVOLUME)
     if(WIN32)
         # MinGW links the DLL directly (no import lib needed).
         target_link_libraries(NatronEngine PRIVATE ${NATRON_WGPU_DIR}/wgpu_native.dll)
+    elseif(APPLE)
+        # macOS: link the release dylib. Its install_name is
+        # "@rpath/libwgpu_native.dylib", so consumers only need an @loader_path
+        # rpath plus a copy of the dylib beside the executable (App/Renderer
+        # CMakeLists install that copy).
+        target_link_libraries(NatronEngine PRIVATE
+            ${NATRON_WGPU_DIR}/lib/libwgpu_native.dylib)
+        target_link_options(NatronEngine INTERFACE "LINKER:-rpath,@loader_path")
     else()
         # Linux: link the release's static archive. Its libwgpu_native.so has
         # no SONAME, so linking that would bake the build path into Natron.

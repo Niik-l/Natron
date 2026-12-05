@@ -959,6 +959,7 @@ TraceMask::traceInternal(double time, const RectD& inputRod, int channelIdx, flo
 // enclosed hole region), starting at the region's first pixel in scan
 // order. Terminates when the walk re-enters the start pixel (the boundary
 // loop is closed).
+bool
 traceMooreBoundary(const std::vector<int>& id, int pw, int ph, int regionId,
                    int sx, int sy, std::vector<std::pair<int, int> >* out)
 {
@@ -2446,6 +2447,7 @@ ringJoin(const std::vector<std::pair<double, double> >& pts,
 /// Closed stroke band as ONE polygon: outer ring forward, inner ring
 /// backward, cut once at vertex 0 (the cut edges are radial segments at the
 /// same vertex, so the band stays closed).
+bool
 strokeBandContour(const std::vector<std::pair<double, double> >& pts,
                   const std::vector<double>& halfW,
                   int outerSide, int joinType,
@@ -2497,6 +2499,7 @@ strokeBandContour(const std::vector<std::pair<double, double> >& pts,
 
 /// Extract the open sub-polyline covering arc fractions [u0, u1] of a closed
 /// polyline (WriteOn reveal for the 2D stroke).
+bool
 arcSubPolyline(const std::vector<RPoint>& pts, double u0, double u1,
                std::vector<RPoint>* out)
 {

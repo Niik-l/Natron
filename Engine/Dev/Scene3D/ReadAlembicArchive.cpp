@@ -42,9 +42,9 @@
 #include <Alembic/AbcCoreFactory/All.h>
 #endif
 
-NATRON_NAMESPACE_ENTER
+#include <Imath/ImathMatrix.h>
 
-#ifdef NATRON_HAVE_ALEMBIC
+NATRON_NAMESPACE_ENTER
 
 // One cached entry per IXform or IPolyMesh in the archive.
 struct ArchiveEntry
@@ -75,6 +75,10 @@ struct ArchiveEntry
 
     ArchiveEntry() : parentIndex(-1), isMesh(false), hasAnimatedVerts(false) {}
 };
+
+
+#ifdef NATRON_HAVE_ALEMBIC
+
 
 // Read sample 0 of an IPolyMesh into a fresh MeshDataPtr.
 // Returns nullptr if reading fails. Mesh vertices are in the mesh's local frame

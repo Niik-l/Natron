@@ -2376,6 +2376,7 @@ parseObjArchiveMulti(const std::string& path, GeoArchiveResult* out, std::string
 // keeps its own implementation and names, so no header coupling and no
 // CMake change.)
 
+#ifdef NATRON_HAVE_ALEMBIC
 namespace {
 
 // Read sample 0 of an IPolyMesh into a fresh MeshDataPtr (the
@@ -2842,6 +2843,7 @@ rgAbcParse(const std::string& path, bool reverseNormals,
 }
 
 } // anon
+#endif // NATRON_HAVE_ALEMBIC
 
 void
 ReadGeo::loadObjGeo(const std::string& path)
