@@ -21,10 +21,18 @@ log "openfx-misc: configure + build"
 cmake -S "$OPENFX_MISC_DIR" -B "$OPENFX_MISC_DIR/build" "${CMAKE_COMMON[@]}" \
   -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=TRUE
 cmake --build "$OPENFX_MISC_DIR/build" -j"$(jobs_n)"
+
+# Misc/CImg are SHARED targets, so the build leaves bare Misc.ofx / CImg.ofx at
+# the top of the build dir.  macOS hosts only scan .ofx.bundle, and openfx-misc
+# assembles the bundles (Info.plist + Resources/*.png) from its install() rules —
+# install back into the build dir, which is the layout the bundler expects.
+log "openfx-misc: install the .ofx.bundle layout"
+cmake --install "$OPENFX_MISC_DIR/build" --prefix "$OPENFX_MISC_DIR/build"
 for b in Misc CImg; do
-  [ -d "$OPENFX_MISC_DIR/build/$b.ofx.bundle" ] || die "openfx-misc incomplete ($b.ofx.bundle missing)"
+  [ -f "$OPENFX_MISC_DIR/build/$b.ofx.bundle/Contents/MacOS/$b.ofx" ] \
+    || die "openfx-misc incomplete ($b.ofx.bundle/Contents/MacOS/$b.ofx missing)"
 done
-ok "openfx-misc built (Misc.ofx, CImg.ofx)"
+ok "openfx-misc bundles installed (Misc.ofx, CImg.ofx)"
 
 log "openfx-io: configure + build"
 cmake -S "$OPENFX_IO_DIR" -B "$OPENFX_IO_DIR/build" "${CMAKE_COMMON[@]}"
