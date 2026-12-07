@@ -326,6 +326,7 @@ public Q_SLOTS:
     void onDirectoryLoadedByGatherer(const QString& directory);
 
     void onWatchedDirectoryChanged(const QString& directory);
+    void onWatchedDirectoryChangedNow(const QString& directory);
 
     void onWatchedFileChanged(const QString& file);
 

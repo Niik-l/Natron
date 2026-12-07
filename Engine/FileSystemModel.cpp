@@ -41,6 +41,7 @@ CLANG_DIAG_OFF(uninitialized)
 #include <QMutex>
 #include <QWaitCondition>
 #include <QFileSystemWatcher>
+#include <QTimer>
 #include <QFileInfo>
 #include <QDateTime>
 #include <QCoreApplication>
@@ -187,6 +188,8 @@ struct FileSystemModelPrivate
 
     ///The watcher watches the current root path
     std::unique_ptr<QFileSystemWatcher> watcher;
+    QTimer* watchDebounce = nullptr;
+    QString pendingWatchDir;
 
     ///The root of the file-system: "MyComputer" for Windows or '/' for Unix
     FileSystemItemPtr rootItem;
@@ -497,10 +500,15 @@ FileSystemItem::addChild(const SequenceParsing::SequenceFromFilesPtr& sequence,
     }
 
 
+    // If a child with this name is already there, keep it: the view may still
+    // hold a QModelIndex whose internalPointer is this item, and erasing it here
+    // (from the gatherer thread, without begin/endRemoveRows) left the delegate
+    // painting freed memory - the use-after-free AddressSanitizer reports in
+    // FileSystemItem::isDir() when a folder is re-scanned (e.g. sequences, where
+    // every frame maps to the same pattern).
     for (std::vector<FileSystemItemPtr>::iterator it = _imp->children.begin(); it != _imp->children.end(); ++it) {
         if ( (*it)->fileName() == filename ) {
-            _imp->children.erase(it);
-            break;
+            return;
         }
     }
 
@@ -1315,6 +1323,7 @@ FileSystemModel::setRootPath(const QString& path)
         return false;
     }
 
+    const QString previousRootPath = _imp->currentRootPath;
     _imp->currentRootPath = path;
 
 
@@ -1325,13 +1334,25 @@ FileSystemModel::setRootPath(const QString& path)
         return false;
     }
     if (item != _imp->rootItem) {
-        // scoped_ptr
-        _imp->watcher.reset(new QFileSystemWatcher);
-        assert(_imp->watcher);
-        QObject::connect( _imp->watcher.get(), SIGNAL(directoryChanged(QString)), this, SLOT(onWatchedDirectoryChanged(QString)) );
-        QObject::connect( _imp->watcher.get(), SIGNAL(fileChanged(QString)), this, SLOT(onWatchedFileChanged(QString)) );
-        _imp->watcher->removePath(_imp->currentRootPath);
-        _imp->watcher->addPath( item->absoluteFilePath() );
+        // One watcher for the model's lifetime. Re-creating it on every call
+        // re-addPath()ed the directory, which on macOS emits directoryChanged
+        // immediately: that refreshed the model, the gatherer emitted
+        // directoryLoaded, the dialog called setRootPath again and the listing
+        // repainted in a loop (the file-dialog flicker).
+        if ( !_imp->watcher ) {
+            _imp->watcher.reset(new QFileSystemWatcher);
+            assert(_imp->watcher);
+            QObject::connect( _imp->watcher.get(), SIGNAL(directoryChanged(QString)), this, SLOT(onWatchedDirectoryChanged(QString)) );
+            QObject::connect( _imp->watcher.get(), SIGNAL(fileChanged(QString)), this, SLOT(onWatchedFileChanged(QString)) );
+        }
+        if ( !previousRootPath.isEmpty() ) {
+            _imp->watcher->removePath(previousRootPath);
+        }
+        _imp->watcher->removePath( QDir::rootPath() );
+        const QStringList watched = _imp->watcher->directories();
+        if ( !watched.contains( item->absoluteFilePath() ) ) {
+            _imp->watcher->addPath( item->absoluteFilePath() );
+        }
 
         ///Since we are about to kill some FileSystemItem's we must force a reset of the QAbstractItemModel to clear the persistent
         ///QModelIndex left in the model that may hold raw pointers to bad FileSystemItem's
@@ -1390,6 +1411,28 @@ FileSystemModel::onDirectoryLoadedByGatherer(const QString& directory)
 
 void
 FileSystemModel::onWatchedDirectoryChanged(const QString& directory)
+{
+    // macOS FSEvents reports the directory accesses the refresh itself performs,
+    // so handling every notification synchronously refreshed forever (the file
+    // dialog flickered and re-scanned ~1500 times).  Coalesce a burst into one
+    // refresh a moment later.
+    _imp->pendingWatchDir = directory;
+    if ( !_imp->watchDebounce ) {
+        _imp->watchDebounce = new QTimer(this);
+        _imp->watchDebounce->setSingleShot(true);
+        QObject::connect(_imp->watchDebounce, &QTimer::timeout, this, [this]() {
+            const QString dir = _imp->pendingWatchDir;
+            _imp->pendingWatchDir.clear();
+            onWatchedDirectoryChangedNow(dir);
+        });
+    }
+    _imp->watchDebounce->start(250);
+
+    return;
+}
+
+void
+FileSystemModel::onWatchedDirectoryChangedNow(const QString& directory)
 {
     FileSystemItemPtr item = _imp->getItemFromPath(directory);
 
