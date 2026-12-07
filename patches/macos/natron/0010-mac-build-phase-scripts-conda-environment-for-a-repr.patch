@@ -1,7 +1,7 @@
 From 045b18a1e7356dca97f21fdf9103f01c1bf488be Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 01:22:26 -0800
-Subject: [PATCH 10/20] mac-build: phase scripts + conda environment for a
+Subject: [PATCH 10/21] mac-build: phase scripts + conda environment for a
  reproducible macOS build
 
 tools/mac-build mirrors tools/win-build: 00-deps (conda env, C++ Alembic

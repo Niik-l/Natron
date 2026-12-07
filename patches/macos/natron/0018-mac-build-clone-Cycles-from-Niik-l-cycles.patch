@@ -1,7 +1,7 @@
 From 75edd1b9c24c11860d0c57a67e533599fce5754e Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 02:55:15 -0800
-Subject: [PATCH 18/20] mac-build: clone Cycles from Niik-l/cycles
+Subject: [PATCH 18/21] mac-build: clone Cycles from Niik-l/cycles
 
 The macos-debug branch (5e561ff: NanoVDB 32.x fix + NATRON_*_DEBUG reports) now
 lives on Niik-l/cycles, the canonical 3D fork, instead of a personal mirror. The
