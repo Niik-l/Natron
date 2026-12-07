@@ -783,6 +783,70 @@ SceneGraph::rebuild(const NodesList& allNodes, double time)
                     }
                 }
 
+                // Native instancer: resolve per-prototype material overrides.
+                // Prototype meshes are not scene entries, so the generic
+                // per-entry match above cannot reach them; match the rules
+                // against each prototype prim path and its mesh paths (exact
+                // path, ancestor, or bare leaf name - same leniency as the
+                // entry match; later rules win).
+                if (sn.type == eSceneNodeInstancer) {
+                    std::map<EffectInstance*, std::vector<MatOverrideRule> >::iterator mit =
+                        matOverrides.find(effect.get());
+                    if (mit != matOverrides.end()) {
+                        GeoArchiveInstancerData instData;
+                        if (abcArchive->getInstancerAt(i, instData)) {
+                            sn.instancerPrototypeMaterial.resize(instData.prototypes.size());
+                            auto pathMatches = [](const std::string& candidate,
+                                                  const std::string& token) {
+                                if (token.empty() || candidate.empty()) return false;
+                                if (candidate == token) return true;
+                                if (candidate.size() > token.size() &&
+                                    candidate.compare(0, token.size(), token) == 0 &&
+                                    candidate[token.size()] == '/') {
+                                    return true;
+                                }
+                                if (token.find('/') == std::string::npos) {
+                                    const size_t sl = candidate.find_last_of('/');
+                                    const std::string leaf = (sl == std::string::npos)
+                                        ? candidate : candidate.substr(sl + 1);
+                                    if (leaf == token) return true;
+                                }
+                                return false;
+                            };
+                            for (std::size_t pi = 0; pi < instData.prototypes.size(); ++pi) {
+                                const GeoArchiveInstancerPrototype& proto =
+                                    instData.prototypes[pi];
+                                std::vector<std::string> candidates;
+                                if (!proto.fullPath.empty()) {
+                                    candidates.push_back(proto.fullPath);
+                                }
+                                for (std::size_t k = 0; k < proto.meshPaths.size(); ++k) {
+                                    if (!proto.meshPaths[k].empty()) {
+                                        candidates.push_back(proto.meshPaths[k]);
+                                    }
+                                }
+                                for (std::size_t r = 0; r < mit->second.size(); ++r) {
+                                    const std::set<std::string>& paths = mit->second[r].paths;
+                                    bool matched = false;
+                                    for (std::set<std::string>::const_iterator pit = paths.begin();
+                                         !matched && pit != paths.end(); ++pit) {
+                                        for (std::size_t c = 0; c < candidates.size(); ++c) {
+                                            if (pathMatches(candidates[c], *pit)) {
+                                                matched = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (matched) {
+                                        sn.instancerPrototypeMaterial[pi] =
+                                            mit->second[r].matNode;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 std::memcpy(sn.localMatrix, lm, sizeof(lm));
                 // This entry's own rotation pivot (its bbox centre in bbox mode, else
                 // the archive-wide pivot) so clicking this mesh pivots around it.

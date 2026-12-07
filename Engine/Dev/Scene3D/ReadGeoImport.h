@@ -239,7 +239,19 @@ struct GeoArchiveMeshData
  *  prototype mesh index and create one object per transform. */
 struct GeoArchiveInstancerPrototype
 {
+    // USD prim path/name of the prototype root (e.g.
+    // "/MediterraneanHills/Buildings/Prototypes/prototype_0"). Empty for
+    // older archives; the UI then falls back to synthesized labels.
+    std::string fullPath;
+    std::string name;
+    // Number of instances using this prototype (0 = derived from the
+    // transform count / unknown for older archives).
+    int instanceCount = 0;
     std::vector<int> meshIndices;      // into meshes[]
+    // Per-mesh prim paths/names, parallel to meshIndices. Used by the
+    // Archive Contents tree rows and by GeoMaterialOverride matching.
+    std::vector<std::string> meshPaths;
+    std::vector<std::string> meshNames;
     std::vector<float> restTransforms; // N*16 column-major; empty = none
 };
 

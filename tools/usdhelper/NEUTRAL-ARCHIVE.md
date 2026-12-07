@@ -117,14 +117,25 @@ One record per `UsdGeom.PointInstancer`. Each prototype group lists the mesh
 indices it instantiates (a USD prototype may be a multi-mesh subtree) plus the
 per-instance column-major transforms for the instances that use it. Instance
 transforms exclude the prototype's own xform (it is baked into the prototype
-meshes).
+meshes). Each prototype also carries its USD prim path/name, the per-mesh
+prim paths/names (parallel to `meshIndices`), and the number of instances using
+it, so the Archive Contents tree and the material-override picker can address
+prototypes by their real USD paths.
 
 ```jsonc
 {
   "name": "Buildings",
   "path": "/MediterraneanHills/Buildings",
   "prototypes": [
-    { "meshIndices": [4], "transforms": {offset,count,type:"f32"} }  // N*16
+    {
+      "path": "/MediterraneanHills/Buildings/Prototypes/prototype_0",
+      "name": "prototype_0",
+      "instanceCount": 5000,
+      "meshIndices": [4],
+      "meshPaths": ["/MediterraneanHills/Buildings/Prototypes/prototype_0/mesh_0"],
+      "meshNames": ["mesh_0"],
+      "transforms": {offset,count,type:"f32"}  // N*16, optional
+    }
   ]
 }
 ```
@@ -133,7 +144,9 @@ Prototype meshes are emitted as ordinary `meshes[]` entries only (the helper bak
 the prototype subtree's local-to-instancer transform into their vertices) and are
 referenced by `prototypes[].meshIndices`; they have no owning node, so consumers
 draw them only through the instancer. `GeoArchiveNodeData::isInstancerPrototype`
-exists as a reserved flag for formats that do emit prototype nodes.
+exists as a reserved flag for formats that do emit prototype nodes. Older
+archives without `path`/`name`/`meshPaths`/`meshNames`/`instanceCount` still
+load; the tree then falls back to synthesized labels.
 
 ### sceneObjects[]
 

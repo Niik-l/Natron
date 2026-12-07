@@ -4737,6 +4737,9 @@ ReadGeo::getEntryTree() const
     const GeoArchiveResult& data = _imp->rt.data;
     std::vector<ArchiveTreeEntry> out;
     out.reserve(data.nodes.size());
+    // Instancer data index -> the out[] row index of its owning node, so the
+    // synthesized prototype rows can be parented to it.
+    std::vector<int> instancerOutIndex(data.instancers.size(), -1);
     for (std::size_t i = 0; i < data.nodes.size(); ++i) {
         const GeoArchiveNodeData& nd = data.nodes[i];
         ArchiveTreeEntry te;
@@ -4750,7 +4753,81 @@ ReadGeo::getEntryTree() const
                           nd.meshIndex < (int)data.meshes.size() &&
                           data.meshes[nd.meshIndex].mesh)
                              ? (int)data.meshes[nd.meshIndex].mesh->numVertices : 0;
+        if (nd.isInstancer && nd.instancerIndex >= 0 &&
+            nd.instancerIndex < (int)data.instancers.size()) {
+            const GeoArchiveInstancerData& inst = data.instancers[nd.instancerIndex];
+            te.isInstancer = true;
+            instancerOutIndex[(std::size_t)nd.instancerIndex] = (int)out.size();
+            int total = 0;
+            for (std::size_t pi = 0; pi < inst.prototypes.size(); ++pi) {
+                const GeoArchiveInstancerPrototype& p = inst.prototypes[pi];
+                total += (p.instanceCount > 0)
+                             ? p.instanceCount : (int)(p.restTransforms.size() / 16);
+            }
+            te.instanceCount = total;
+        }
         out.push_back(te);
+    }
+    // Synthesize rows for native-instancer prototypes. USD PointInstancer
+    // prototype meshes have no owning node (the helper emits them only as
+    // meshes[] entries referenced by the instancer), so without this the
+    // Archive Contents tree shows the instancer node but none of the geometry
+    // it draws. One prototype-root row per prototype plus one mesh row per
+    // prototype mesh; the mesh rows carry the real USD prim paths so
+    // GeoMaterialOverride can target them.
+    for (std::size_t ii = 0; ii < data.instancers.size(); ++ii) {
+        const GeoArchiveInstancerData& inst = data.instancers[ii];
+        const int parent = instancerOutIndex[ii];
+        for (std::size_t pi = 0; pi < inst.prototypes.size(); ++pi) {
+            const GeoArchiveInstancerPrototype& p = inst.prototypes[pi];
+            const std::string instPath = inst.fullPath.empty() ? inst.name : inst.fullPath;
+            const std::string protoPath = !p.fullPath.empty()
+                ? p.fullPath
+                : instPath + "/prototype_" + std::to_string((int)pi);
+            const std::string protoName = !p.name.empty()
+                ? p.name : "prototype_" + std::to_string((int)pi);
+            ArchiveTreeEntry group;
+            group.fullPath = protoPath;
+            group.name = protoName;
+            group.parentLocalIdx = parent;
+            group.isMesh = false;
+            group.isInstancerPrototype = true;
+            group.sampleCount = 0;
+            group.instanceCount = (p.instanceCount > 0)
+                ? p.instanceCount : (int)(p.restTransforms.size() / 16);
+            int groupVerts = 0;
+            for (std::size_t k = 0; k < p.meshIndices.size(); ++k) {
+                const int mi = p.meshIndices[k];
+                groupVerts += (mi >= 0 && mi < (int)data.meshes.size() &&
+                               data.meshes[mi].mesh)
+                                  ? (int)data.meshes[mi].mesh->numVertices : 0;
+            }
+            group.numVertices = groupVerts;
+            const int groupIdx = (int)out.size();
+            out.push_back(group);
+
+            for (std::size_t k = 0; k < p.meshIndices.size(); ++k) {
+                const int mi = p.meshIndices[k];
+                const std::string meshPath =
+                    (k < p.meshPaths.size() && !p.meshPaths[k].empty())
+                        ? p.meshPaths[k]
+                        : protoPath + "/mesh_" + std::to_string((int)k);
+                const std::string meshName =
+                    (k < p.meshNames.size() && !p.meshNames[k].empty())
+                        ? p.meshNames[k]
+                        : "mesh_" + std::to_string((int)k);
+                ArchiveTreeEntry child;
+                child.fullPath = meshPath;
+                child.name = meshName;
+                child.parentLocalIdx = groupIdx;
+                child.isMesh = true;
+                child.sampleCount = 0;
+                child.numVertices = (mi >= 0 && mi < (int)data.meshes.size() &&
+                                     data.meshes[mi].mesh)
+                                        ? (int)data.meshes[mi].mesh->numVertices : 0;
+                out.push_back(child);
+            }
+        }
     }
     // Cameras / lights discovered in the file (e.g. USD) are listed at the
     // root of the tree so the Archive Contents shows the full scene, even

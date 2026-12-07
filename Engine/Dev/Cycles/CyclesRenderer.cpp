@@ -2288,15 +2288,34 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
                 ? dynamic_cast<MaterialProvider*>(matOverrideNode->getEffectInstance().get())
                 : nullptr;
 
-            std::map<int, ccl::Mesh*> protoMeshes;
+            // Per-prototype overrides (GeoMaterialOverride rows for prototype
+            // prim/mesh paths). Compute once so the mesh key and the instance
+            // loop agree; null = fall back to the instancer/file material.
+            std::vector<MaterialProvider*> protoMats(instData.prototypes.size(), nullptr);
+            for (std::size_t pi = 0; pi < instData.prototypes.size(); ++pi) {
+                if (pi < sn.instancerPrototypeMaterial.size()) {
+                    NodePtr pn = sn.instancerPrototypeMaterial[pi].lock();
+                    if (pn) {
+                        protoMats[pi] = dynamic_cast<MaterialProvider*>(
+                            pn->getEffectInstance().get());
+                    }
+                }
+            }
+
+            // Key by (meshIndex, material) so a prototype with an override
+            // gets its own shared mesh instead of reusing the file-material
+            // one built for another prototype.
+            std::map<std::pair<int, const void*>, ccl::Mesh*> protoMeshes;
             for (std::size_t pi = 0; pi < instData.prototypes.size(); ++pi) {
                 const GeoArchiveInstancerPrototype& proto = instData.prototypes[pi];
                 for (std::size_t mi = 0; mi < proto.meshIndices.size(); ++mi) {
                     const int meshIndex = proto.meshIndices[mi];
-                    if (protoMeshes.find(meshIndex) != protoMeshes.end()) continue;
+                    const std::pair<int, const void*> meshKey(
+                        meshIndex, (const void*)protoMats[pi]);
+                    if (protoMeshes.find(meshKey) != protoMeshes.end()) continue;
                     MeshDataPtr md = instAp->getMeshDataByMeshIndex(meshIndex, time);
                     if (!md || md->numVertices == 0) {
-                        protoMeshes[meshIndex] = nullptr;
+                        protoMeshes[meshKey] = nullptr;
                         continue;
                     }
 
@@ -2371,7 +2390,8 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
                         }
                     }
 
-                    MaterialProvider* mp = partMat;
+                    MaterialProvider* mp = protoMats[pi];
+                    if (!mp) mp = partMat;
                     if (!mp) mp = materialOverride;
                     if (!mp) mp = instAp->getMeshMaterialProviderByMeshIndex(meshIndex);
                     if (!mp) mp = dynamic_cast<MaterialProvider*>(instEff.get());
@@ -2390,7 +2410,7 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
                     ccl::array<ccl::Node*> usedShaders;
                     usedShaders.push_back_slow(shader);
                     pm->set_used_shaders(usedShaders);
-                    protoMeshes[meshIndex] = pm;
+                    protoMeshes[meshKey] = pm;
                 }
             }
 
@@ -2403,8 +2423,10 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
                         baseTfm * natronMatrixToCyclesTransform(
                                      &proto.restTransforms[(std::size_t)k * 16]);
                     for (std::size_t mi = 0; mi < proto.meshIndices.size(); ++mi) {
-                        std::map<int, ccl::Mesh*>::const_iterator it =
-                            protoMeshes.find(proto.meshIndices[mi]);
+                        const std::pair<int, const void*> meshKey(
+                            proto.meshIndices[mi], (const void*)protoMats[pi]);
+                        std::map<std::pair<int, const void*>, ccl::Mesh*>::const_iterator it =
+                            protoMeshes.find(meshKey);
                         if (it == protoMeshes.end() || !it->second) continue;
                         ccl::Object* obj = scene->create_node<ccl::Object>();
                         obj->set_geometry(it->second);

@@ -958,8 +958,11 @@ class Emitter:
             if not pprim:
                 continue
             proto_roots.add(str(pprim.GetPath()))
-            mesh_indices = self.collect_prototype_meshes(pprim)
-            protos.append(mesh_indices)
+            protos.append({
+                "path": str(pprim.GetPath()),
+                "name": pprim.GetName(),
+                "meshes": self.collect_prototype_meshes(pprim),
+            })
         if not protos:
             return -1
         try:
@@ -980,8 +983,16 @@ class Emitter:
             if 0 <= pi_idx < len(groups):
                 groups[pi_idx].extend(mat_colmajor(m))
         proto_records = []
-        for gi, idxs in enumerate(protos):
-            entry = {"meshIndices": idxs}
+        for gi, proto in enumerate(protos):
+            meshes = proto["meshes"]
+            entry = {
+                "path": proto["path"],
+                "name": proto["name"],
+                "instanceCount": len(groups[gi]) // 16,
+                "meshIndices": [m[0] for m in meshes],
+                "meshPaths": [m[1] for m in meshes],
+                "meshNames": [m[2] for m in meshes],
+            }
             if groups[gi]:
                 entry["transforms"] = self.buffers.add_f32(groups[gi])
             proto_records.append(entry)
@@ -994,8 +1005,12 @@ class Emitter:
         return node_idx
 
     def collect_prototype_meshes(self, proto_prim):
-        """Bake the prototype subtree (relative to the instancer) into meshes."""
-        indices = []
+        """Bake the prototype subtree (relative to the instancer) into meshes.
+
+        Returns a list of (meshIndex, primPath, primName) so the Archive
+        Contents tree can list the prototype meshes and the material-override
+        picker can address them by their real USD paths."""
+        meshes = []
 
         def recurse(prim, acc):
             m = identity()
@@ -1016,12 +1031,12 @@ class Emitter:
             if prim.IsA(UsdGeom.Mesh):
                 mi = self.emit_mesh(prim, combined)
                 if mi >= 0:
-                    indices.append(mi)
+                    meshes.append((mi, str(prim.GetPath()), prim.GetName()))
             for c in prim.GetChildren():
                 recurse(c, combined)
 
         recurse(proto_prim, identity())
-        return indices
+        return meshes
 
     def emit_mesh(self, prim, bake_matrix=None):
         mat_index = material_for(prim, self.tc, self.base_dir,

@@ -744,9 +744,22 @@ loadUsdNeutralArchive(const std::string& neutralPath, std::string& err,
             if (ji.contains("prototypes") && ji["prototypes"].is_array()) {
                 for (const json& jp : ji["prototypes"]) {
                     GeoArchiveInstancerPrototype proto;
+                    proto.fullPath = jstr(jp, "path");
+                    proto.name = jstr(jp, "name");
+                    proto.instanceCount = (int)jnum(jp, "instanceCount", 0);
                     if (jp.contains("meshIndices") && jp["meshIndices"].is_array()) {
                         for (const json& mi : jp["meshIndices"]) {
                             if (mi.is_number()) proto.meshIndices.push_back(mi.get<int>());
+                        }
+                    }
+                    if (jp.contains("meshPaths") && jp["meshPaths"].is_array()) {
+                        for (const json& mp : jp["meshPaths"]) {
+                            proto.meshPaths.push_back(mp.is_string() ? mp.get<std::string>() : std::string());
+                        }
+                    }
+                    if (jp.contains("meshNames") && jp["meshNames"].is_array()) {
+                        for (const json& mn : jp["meshNames"]) {
+                            proto.meshNames.push_back(mn.is_string() ? mn.get<std::string>() : std::string());
                         }
                     }
                     proto.restTransforms = getF32(jp, "transforms", bin);
@@ -754,6 +767,25 @@ loadUsdNeutralArchive(const std::string& neutralPath, std::string& err,
                 }
             }
             result.instancers.push_back(inst);
+        }
+    }
+    if (dbg) {
+        for (std::size_t ii = 0; ii < result.instancers.size(); ++ii) {
+            const GeoArchiveInstancerData& inst = result.instancers[ii];
+            int total = 0;
+            for (std::size_t pi = 0; pi < inst.prototypes.size(); ++pi) {
+                const GeoArchiveInstancerPrototype& p = inst.prototypes[pi];
+                total += (p.instanceCount > 0) ? p.instanceCount
+                                               : (int)(p.restTransforms.size() / 16);
+            }
+            std::fprintf(stderr, "[GEOIO] instancer %zu '%s' prototypes=%zu instances=%d",
+                         ii, inst.fullPath.c_str(), inst.prototypes.size(), total);
+            if (!inst.prototypes.empty()) {
+                std::fprintf(stderr, " first='%s' meshes=%zu",
+                             inst.prototypes[0].fullPath.c_str(),
+                             inst.prototypes[0].meshIndices.size());
+            }
+            std::fprintf(stderr, "\n");
         }
     }
 

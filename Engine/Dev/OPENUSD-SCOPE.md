@@ -235,7 +235,22 @@ fails — v1 is static); `city` loads 8 prototype meshes + 1 instancer / 40,000 
    meshes per instance. Also fixed `tools/usd-scene-tests/scripts/flatten_usd.py`
    erasing PointInstancer arrays (it copied the empty default instead of the time
    sample). Verified: `city` rig IoU 0.998–0.9998, EV ±0.03, PSNR ~72 dB vs Blender.
-   Remaining polish: ArchiveTreeWidget rows for prototype meshes/instances.
+   **Prototype rows + overrides DONE 2026-12-07**: the helper emits each
+   prototype's USD prim path/name, per-mesh prim paths/names and instance count;
+   the neutral parser stores them on `GeoArchiveInstancerPrototype`;
+   `ReadGeo::getEntryTree()` synthesizes prototype-root + prototype-mesh rows
+   (real prim paths), and ArchiveTreeWidget marks the instancer rows (type
+   "instancer", instance-count column) and lists prototypes as browse-only rows
+   (their mesh rows are addressable by `GeoMaterialOverride`). `SceneGraph`
+   resolves per-prototype overrides against prototype/mesh paths (exact,
+   ancestor, or bare leaf) into `SceneNode::instancerPrototypeMaterial`, and
+   Cycles builds a separate shared mesh per (prototype mesh, override) so one
+   prototype can be re-shaded without touching the others. Verified with a
+   2-prototype PointInstancer fixture (`usd_instancer_override.usda`):
+   deterministic no-override renders are hash-identical, overriding
+   `prototype_0/mesh_0` turns only its instances blue (avg R 0.52->0.30, B
+   0.29->0.51) and `prototype_1` only its own (G 0.51->0.29); city reports
+   `prototypes=8 instances=40000 first='/MediterraneanHills/Buildings/Prototypes/prototype_0'`.
 2. ~~`listUsdSceneObjects` (Import Cameras/Lights) still uses tinyusdz~~ **DONE
    2026-12-06**: the helper now emits full `cameras[]`/`lights[]` records (rest world
    matrix with rootMatrix baked, authored-only lens/light values matching the tinyusdz
@@ -288,7 +303,6 @@ stopgap; see **`USD-PERFORMANCE-PLAN.md`** for the compiled-helper, GPU-VBO view
 retained SceneGraph and persistent-Cycles-sync plan (with Blender/Gaffer/Hydra
 research).
 
-**Remaining polish:** ArchiveTreeWidget rows for instancer prototype meshes; remove the
-legacy tinyusdz USD reader once the helper bundle ships everywhere (it is now only a
-fallback). Temp `.usdarc` files (hundreds of MB for large scenes) currently persist in
+**Remaining polish:** remove the legacy tinyusdz USD reader once the helper bundle
+ships everywhere (it is now only a fallback). Temp `.usdarc` files (hundreds of MB for large scenes) currently persist in
 `%TEMP%` until the OS cleans them.

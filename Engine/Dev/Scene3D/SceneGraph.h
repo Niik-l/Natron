@@ -105,6 +105,14 @@ struct SceneNode {
     // SceneGraph::rebuild when a GeoMaterialOverride lists this entry's path.
     NodeWPtr materialNode;
 
+    // Native-instancer prototype overrides: parallel to the instancer's
+    // prototypes (GeoArchiveInstancerData::prototypes). A non-null entry
+    // shades that prototype's meshes with this material; null falls back to
+    // materialNode / the file material. Set during SceneGraph::rebuild when a
+    // GeoMaterialOverride lists a prototype prim path, one of its mesh paths,
+    // or a bare prototype/mesh leaf name. Empty for non-instancer nodes.
+    std::vector<NodeWPtr> instancerPrototypeMaterial;
+
     // Rotation/scale pivot for this node's user transform, in the space where the
     // user T/R/S is applied (world / parent space). The user transform rotates and
     // scales around this point instead of the origin — set for ReadAlembicArchive

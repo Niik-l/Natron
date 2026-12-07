@@ -42,13 +42,24 @@ CLANG_DIAG_ON(uninitialized)
 NATRON_NAMESPACE_ENTER
 
 static QIcon
-makeTypeIcon(bool isMesh)
+makeTypeIcon(bool isMesh, bool isInstancer = false, bool isPrototype = false)
 {
     QPixmap pix(12, 12);
     pix.fill(Qt::transparent);
     QPainter p(&pix);
     p.setRenderHint(QPainter::Antialiasing, true);
-    if (isMesh) {
+    if (isInstancer) {
+        p.setBrush(QColor(235, 155, 95));
+        p.setPen(Qt::NoPen);
+        p.drawRect(2, 2, 3, 3);
+        p.drawRect(7, 2, 3, 3);
+        p.drawRect(2, 7, 3, 3);
+        p.drawRect(7, 7, 3, 3);
+    } else if (isPrototype) {
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(185, 145, 225), 1.6));
+        p.drawRect(2, 2, 8, 8);
+    } else if (isMesh) {
         p.setBrush(QColor(120, 180, 110));
         p.setPen(QColor(80, 130, 70));
         QPolygon tri;
@@ -181,7 +192,7 @@ MaterialOverridePickerWidget::rebuildFromGeo()
         QTreeWidgetItem* item = parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(_tree);
 
         item->setText(0, QString::fromStdString(e.name));
-        item->setIcon(0, makeTypeIcon(e.isMesh));
+        item->setIcon(0, makeTypeIcon(e.isMesh, e.isInstancer, e.isInstancerPrototype));
         item->setToolTip(0, QString::fromStdString(e.fullPath));
         item->setData(0, Qt::UserRole, QString::fromStdString(e.fullPath));
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);

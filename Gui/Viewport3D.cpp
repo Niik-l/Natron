@@ -2182,6 +2182,9 @@ Viewport3D::paintGL()
                             tmp.type = eSceneNodeMesh;
                             tmp.meshData = pm;
                             tmp.archiveEntryIdx = -1;
+                            if (pi < sn.instancerPrototypeMaterial.size()) {
+                                tmp.materialNode = sn.instancerPrototypeMaterial[pi];
+                            }
                             const std::size_t nInst = proto.restTransforms.size() / 16;
                             for (std::size_t k = 0; k < nInst; ++k) {
                                 glPushMatrix();

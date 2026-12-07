@@ -47,13 +47,26 @@ NATRON_NAMESPACE_ENTER
 
 // Small helpers for the tree-row type column.
 static QIcon
-makeTypeIcon(bool isMesh)
+makeTypeIcon(bool isMesh, bool isInstancer = false, bool isPrototype = false)
 {
     QPixmap pix(12, 12);
     pix.fill(Qt::transparent);
     QPainter p(&pix);
     p.setRenderHint(QPainter::Antialiasing, true);
-    if (isMesh) {
+    if (isInstancer) {
+        // Instancer: 2x2 grid of small orange cells (many copies).
+        p.setBrush(QColor(235, 155, 95));
+        p.setPen(Qt::NoPen);
+        p.drawRect(2, 2, 3, 3);
+        p.drawRect(7, 2, 3, 3);
+        p.drawRect(2, 7, 3, 3);
+        p.drawRect(7, 7, 3, 3);
+    } else if (isPrototype) {
+        // Prototype: hollow violet square (a template, not drawn directly).
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(185, 145, 225), 1.6));
+        p.drawRect(2, 2, 8, 8);
+    } else if (isMesh) {
         // Mesh: small triangle in soft green.
         p.setBrush(QColor(120, 180, 110));
         p.setPen(QColor(80, 130, 70));
@@ -121,9 +134,10 @@ ArchiveTreeWidget::ArchiveTreeWidget(EffectInstance* archive, QWidget* parent)
 
     // Tree
     _tree = new QTreeWidget(this);
-    _tree->setColumnCount(4);
+    _tree->setColumnCount(5);
     QStringList headers;
-    headers << tr("Name") << tr("Type") << tr("Verts") << tr("Frames");
+    headers << tr("Name") << tr("Type") << tr("Verts") << tr("Frames")
+            << tr("Instances");
     _tree->setHeaderLabels(headers);
     _tree->setRootIsDecorated(true);
     _tree->setAlternatingRowColors(true);
@@ -168,11 +182,13 @@ ArchiveTreeWidget::ArchiveTreeWidget(EffectInstance* archive, QWidget* parent)
         h->resizeSection(1, 70);
         h->resizeSection(2, 70);
         h->resizeSection(3, 70);
+        h->resizeSection(4, 80);
         // The name column takes the leftover width so long paths stay readable.
         h->setSectionResizeMode(0, QHeaderView::Stretch);
         h->setSectionResizeMode(1, QHeaderView::Fixed);
         h->setSectionResizeMode(2, QHeaderView::Fixed);
         h->setSectionResizeMode(3, QHeaderView::Fixed);
+        h->setSectionResizeMode(4, QHeaderView::Fixed);
     }
     // Enough room to actually navigate large hierarchies (the archive
     // contents view is the main tool on this panel — give it the space).
@@ -303,10 +319,16 @@ ArchiveTreeWidget::rebuildFromArchive()
             : new QTreeWidgetItem(_tree);
 
         item->setText(0, QString::fromStdString(e.name));
-        item->setIcon(1, makeTypeIcon(e.isMesh));
-        item->setText(1, e.isMesh ? tr("mesh") : tr("xform"));
+        item->setIcon(1, makeTypeIcon(e.isMesh, e.isInstancer, e.isInstancerPrototype));
+        item->setText(1, e.isInstancer ? tr("instancer")
+                        : e.isInstancerPrototype ? tr("prototype")
+                        : (e.isMesh ? tr("mesh") : tr("xform")));
         item->setText(2, e.numVertices > 0 ? QString::number(e.numVertices) : QString());
         item->setText(3, e.sampleCount > 0 ? QString::number(e.sampleCount) : QString());
+        if (e.instanceCount > 0) {
+            item->setText(4, QString::number(e.instanceCount));
+            item->setToolTip(4, tr("Number of PointInstancer instances"));
+        }
         item->setToolTip(0, QString::fromStdString(e.fullPath));
         item->setData(0, Qt::UserRole, QString::fromStdString(e.fullPath));
 
@@ -321,6 +343,15 @@ ArchiveTreeWidget::rebuildFromArchive()
             // (Importing them is the separate Import Cameras/Lights action.)
             item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
             item->setCheckState(0, Qt::Unchecked);
+            item->setData(0, Qt::UserRole + 2, 1);
+        } else if (e.isInstancerPrototype ||
+                   (e.parentLocalIdx >= 0 && e.parentLocalIdx < (int)entries.size() &&
+                    entries[e.parentLocalIdx].isInstancerPrototype)) {
+            // Instancer prototype rows are UI/override-only (they have no
+            // owning scene node, so they cannot be excluded from the scene
+            // here): show them without a checkbox and skip them when writing
+            // excludedPaths.
+            item->setFlags(item->flags() & ~Qt::ItemIsUserCheckable);
             item->setData(0, Qt::UserRole + 2, 1);
         } else if (_modeVisible) {
             item->setFlags(item->flags() | Qt::ItemIsUserCheckable);

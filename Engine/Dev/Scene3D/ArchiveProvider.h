@@ -50,6 +50,16 @@ struct ArchiveTreeEntry
     // part of the imported geometry, so its tree row shows OFF and cannot be
     // toggled (importing cameras/lights is a separate button action).
     bool isSceneObject = false;
+    // Native instancer (UsdGeomPointInstancer) rows. isInstancer marks the
+    // instancer node itself (a real, excludable scene entry); instanceCount is
+    // the number of transforms it carries. isInstancerPrototype marks the
+    // synthesized prototype-root row; its mesh children are ordinary isMesh
+    // rows whose fullPath is the prototype mesh's USD prim path (so
+    // GeoMaterialOverride can address them). Prototype rows have no owning
+    // scene node and are UI/override-only.
+    bool isInstancer = false;
+    bool isInstancerPrototype = false;
+    int instanceCount = 0;
 };
 
 class ArchiveProvider
