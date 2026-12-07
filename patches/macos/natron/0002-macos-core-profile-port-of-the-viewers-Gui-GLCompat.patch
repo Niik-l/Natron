@@ -1,7 +1,7 @@
 From 47a3f2e5ab0f1b75be27c669d304adfd1126051a Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Sat, 5 Dec 2026 06:37:01 -0800
-Subject: [PATCH 02/22] macos: core-profile port of the viewers (Gui/GLCompat)
+Subject: [PATCH 02/23] macos: core-profile port of the viewers (Gui/GLCompat)
 
 GLCompat emulates the fixed-function API (matrix stacks, immediate mode with
 GL_QUADS/GL_POLYGON, client arrays, textures, alpha test, line stipple,
