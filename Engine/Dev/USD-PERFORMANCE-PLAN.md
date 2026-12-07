@@ -14,20 +14,49 @@ the cached AABBs instead of rescanning 10M vertices. The USD archive cache is
 keyed by a normalized absolute source path + helper content hash (GUI and
 Renderer share it; install copies do not invalidate it) and is bounded to ~4 GB.
 GUI-verified through the MCP bridge: MooreLane loads from cache in ~0.5 s and
-the 3D viewport draws the real geometry (no proxy boxes). The remaining
-milestones below cover the compiled helper, retained SceneGraph and persistent
-Cycles sync.
+the 3D viewport draws the real geometry (no proxy boxes).
+
+**Milestone 2 DONE 2026-12-07:** compiled MSVC `usdhelper_native.exe` (static
+scenes; exits 3 for instancers/curves/skinning/animation so `ReadGeo` falls back
+to Python). MooreLane and Kitchen `.usdarc` output is byte-identical to the
+Python helper.
+
+**Milestone 3 (partial, 2026-12-07):** the neutral-archive mesh decode now runs
+on a thread pool (up to 8 workers for large archives; independent `meshes[]`
+entries are decoded in parallel, with the GUI progress callback pumped from the
+loader thread and cancellation stopping new work). The existing helper wait and
+parse progress already release the node mutex and pump the GUI, so the UI stays
+responsive and Cancel works in both the helper and parse phases. Measured on
+MooreLane (release build, no per-entry debug):
+
+| Phase | Time |
+|---|---|
+| native helper (write 922 MB `.usdarc`) | ~2.0 s |
+| neutral read (922 MB into RAM) | ~0.28 s |
+| neutral JSON parse | ~0.02 s |
+| neutral mesh decode (parallel) | ~0.13 s |
+| runtime build | ~0.1 s |
+| **cold open (helper + parse)** | **~2.6 s** |
+| **reload (cached `.usdarc`)** | **~0.9 s** |
+
+Note: `NATRON_DEBUG_GEOIO` previously dumped every node entry (`fprintf`),
+which alone added ~35 s to a 1144-node load when stderr was redirected; that
+dump is now gated behind `NATRON_DEBUG_GEOIO_ENTRIES`. The remaining gap to the
+< 2 s cold target is the helper's 922 MB intermediate write (see the
+direct-buffer/streaming note below); a true non-blocking node load (return
+previous geometry, adopt on a worker) is deferred until the file-I/O path is
+shortened.
 
 ## 1. Measured baseline (MooreLane 4004, this machine)
 
 `4004MooreLane_Assembly.usda`: 10.4M verts, 10.6M faces, 707 meshes, 1144 nodes,
 all `orientation = leftHanded`, 2543 composed prims, 21 cameras, 52 lights.
 
-| Stage | Before | Now (2026-12-06 stopgap) | Target |
+| Stage | Before | Now (2026-12-07) | Target |
 |---|---|---|---|
-| USD helper (geometry conversion) | 129 s (Python loops) | ~5 s (NumPy) | **< 1.5 s compiled** |
-| Natron cold open | minutes, frozen UI | ~6 s (cancellable) | **< 2 s** |
-| Reload / reopen | 34 s | 0.6 s (cached `.usdarc`) | **< 0.3 s** |
+| USD helper (geometry conversion) | 129 s (Python loops) | ~2.0 s native / ~3.4 s Python | **< 1.5 s compiled** |
+| Natron cold open | minutes, frozen UI | ~2.6 s (cancellable) | **< 2 s** |
+| Reload / reopen | 34 s | ~0.9 s (cached `.usdarc`) | **< 0.3 s** |
 | Frame change | re-baked 10.4M verts | cheap (bake disabled) | cheap |
 | 3D viewport | immediate mode, unusable | AABB proxy (no geometry) | **full geometry, interactive** |
 | Cycles render sync | rebuilds all meshes | rebuilds all meshes | **incremental, like BlenderSync** |

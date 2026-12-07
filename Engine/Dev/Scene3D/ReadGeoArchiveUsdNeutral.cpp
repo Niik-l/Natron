@@ -16,6 +16,7 @@
 #include "../../../libs/tinyusdz/src/external/jsonhpp/nlohmann/json.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -655,19 +657,12 @@ loadUsdNeutralArchive(const std::string& neutralPath, std::string& err,
 
     // meshes
     if (m.contains("meshes") && m["meshes"].is_array()) {
-        const std::size_t meshCount = m["meshes"].size();
-        std::size_t meshIdx = 0;
-        for (const json& jmesh : m["meshes"]) {
-            if ((meshIdx & 31) == 0) {
-                const double t = 0.05 + 0.90 *
-                    ((double)meshIdx / (double)(meshCount ? meshCount : 1));
-                if (!report(t)) {
-                    err = "cancelled";
-                    return result;
-                }
-            }
-            ++meshIdx;
-            GeoArchiveMeshData md;
+        const json& jmeshes = m["meshes"];
+        const std::size_t meshCount = jmeshes.size();
+        // Decode one mesh from the (const) JSON manifest + shared binary blob.
+        // Safe to run concurrently: every call reads the same immutable data
+        // and writes only its own result element.
+        auto decodeMesh = [&bin](const json& jmesh, GeoArchiveMeshData& md) {
             md.materialIndex = (int)jnum(jmesh, "material", -1);
             md.skinIndex = (int)jnum(jmesh, "skin", -1);
             MeshDataPtr mesh(new MeshData());
@@ -697,7 +692,68 @@ loadUsdNeutralArchive(const std::string& neutralPath, std::string& err,
                 md.animPoints = getF32(ja, "points", bin);
             }
             md.mesh = mesh;
-            result.meshes.push_back(md);
+        };
+
+        // Small files stay serial (thread startup costs more than the decode).
+        const unsigned hw = std::thread::hardware_concurrency();
+        std::size_t nthreads = (std::size_t)(hw ? hw : 4u);
+        if (nthreads > 8) nthreads = 8;
+        if (meshCount < 16 || bin.size() < (16ull << 20)) nthreads = 1;
+
+        if (nthreads <= 1) {
+            for (std::size_t i = 0; i < meshCount; ++i) {
+                if ((i & 31) == 0) {
+                    const double t = 0.05 + 0.90 *
+                        ((double)i / (double)(meshCount ? meshCount : 1));
+                    if (!report(t)) {
+                        err = "cancelled";
+                        return result;
+                    }
+                }
+                GeoArchiveMeshData md;
+                decodeMesh(jmeshes[i], md);
+                result.meshes.push_back(md);
+            }
+        } else {
+            result.meshes.resize(meshCount);
+            std::atomic<std::size_t> nextIdx(0);
+            std::atomic<std::size_t> doneCount(0);
+            std::atomic<bool> cancelFlag(false);
+            std::vector<std::thread> workers;
+            workers.reserve(nthreads);
+            for (std::size_t t = 0; t < nthreads; ++t) {
+                workers.emplace_back([&]() {
+                    for (;;) {
+                        if (cancelFlag.load(std::memory_order_relaxed)) return;
+                        const std::size_t i =
+                            nextIdx.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= meshCount) return;
+                        decodeMesh(jmeshes[i], result.meshes[i]);
+                        doneCount.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+            // Pump the (GUI-thread) progress callback from this thread while
+            // the workers decode; cancellation stops new work.
+            if (progress) {
+                while (doneCount.load(std::memory_order_relaxed) < meshCount) {
+                    const double t = 0.05 + 0.90 *
+                        ((double)doneCount.load(std::memory_order_relaxed) /
+                         (double)meshCount);
+                    if (!report(t)) {
+                        cancelFlag.store(true);
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
+            for (std::size_t t = 0; t < workers.size(); ++t) {
+                workers[t].join();
+            }
+            if (cancelFlag.load()) {
+                err = "cancelled";
+                return result;
+            }
         }
     }
 
@@ -1016,8 +1072,16 @@ loadUsdArchiveViaOpenUsdHelper(const std::string& sourcePath, std::string& err,
         return rc;
     };
 
+    const bool dbgUsd = (std::getenv("NATRON_DEBUG_GEOIO") != NULL);
+    const std::chrono::steady_clock::time_point tHelper =
+        std::chrono::steady_clock::now();
     if (!haveArchive) {
         const int rc = runOnce();
+        if (dbgUsd) {
+            const std::chrono::duration<double> dh =
+                std::chrono::steady_clock::now() - tHelper;
+            std::fprintf(stderr, "[GEOIO] usd helper-run %.3fs\n", dh.count());
+        }
         if (rc != 0) {
             if (rc == -2) {
                 err = "cancelled";
@@ -1045,7 +1109,15 @@ loadUsdArchiveViaOpenUsdHelper(const std::string& sourcePath, std::string& err,
         }
     }
 
+    const std::chrono::steady_clock::time_point tParse =
+        std::chrono::steady_clock::now();
     result = loadUsdNeutralArchive(outPath, err, progress);
+    if (dbgUsd) {
+        const std::chrono::duration<double> dp =
+            std::chrono::steady_clock::now() - tParse;
+        std::fprintf(stderr, "[GEOIO] usd parse-total %.3fs (cached=%d)\n",
+                     dp.count(), haveArchive ? 1 : 0);
+    }
     if (!result.ok) {
         if (err == "cancelled") {
             if (wroteArchive) std::remove(outPath.c_str());

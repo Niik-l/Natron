@@ -709,18 +709,22 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
                          data.rootMatrix[0], data.rootMatrix[5],
                          data.rootMatrix[10]);
         }
-        for (std::size_t i = 0; i < data.nodes.size(); ++i) {
-            const GeoArchiveNodeData& nd = data.nodes[i];
-            std::fprintf(stderr,
-                         "[GEOIO]   entry %d '%s' isMesh=%d parent=%d "
-                         "hasTrs=%d localDiag=(%.4f,%.4f,%.4f) "
-                         "tr=(%.3f,%.3f,%.3f) sc=(%.3f,%.3f,%.3f)\n",
-                         (int)i, nd.fullPath.c_str(), nd.isMesh ? 1 : 0,
-                         nd.parentIndex, nd.hasTrs ? 1 : 0,
-                         nd.localMatrix[0], nd.localMatrix[5],
-                         nd.localMatrix[10], nd.translation[0],
-                         nd.translation[1], nd.translation[2], nd.scale[0],
-                         nd.scale[1], nd.scale[2]);
+        // Per-entry dump is O(nodes) fprintf calls and can dominate the load
+        // time of a large assembly when stderr is redirected - opt in only.
+        if (std::getenv("NATRON_DEBUG_GEOIO_ENTRIES")) {
+            for (std::size_t i = 0; i < data.nodes.size(); ++i) {
+                const GeoArchiveNodeData& nd = data.nodes[i];
+                std::fprintf(stderr,
+                             "[GEOIO]   entry %d '%s' isMesh=%d parent=%d "
+                             "hasTrs=%d localDiag=(%.4f,%.4f,%.4f) "
+                             "tr=(%.3f,%.3f,%.3f) sc=(%.3f,%.3f,%.3f)\n",
+                             (int)i, nd.fullPath.c_str(), nd.isMesh ? 1 : 0,
+                             nd.parentIndex, nd.hasTrs ? 1 : 0,
+                             nd.localMatrix[0], nd.localMatrix[5],
+                             nd.localMatrix[10], nd.translation[0],
+                             nd.translation[1], nd.translation[2], nd.scale[0],
+                             nd.scale[1], nd.scale[2]);
+            }
         }
     }
     return true;
