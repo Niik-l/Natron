@@ -125,10 +125,11 @@ void vertexAttribPointer(GLuint index, GLint size, GLenum type,
 
 // --- Map the legacy fixed-function names onto the compat layer -------------
 //
-// Enabled on every platform: the app now requests a 4.1 core default format
-// everywhere (Windows/Linux already require OpenGL 4.3), so the fixed-function
-// entry points are invalid on all three.  Opt out per TU with
-// NATRON_GUI_GLCOMPAT_NO_MACROS when a file needs the real core entry points.
+// The compat layer is used on every platform: on macOS because a 4.1 core
+// context has no fixed-function pipeline, and on Windows/Linux because the GUI
+// drawing code is shared with the macOS port (their compatibility context also
+// compiles the shaders, and their OFX plug-ins keep using the real GL entry
+// points they call directly).
 #ifndef NATRON_GUI_GLCOMPAT_NO_MACROS
 #define glBegin        ::Natron::GLCompat::begin
 #define glEnd          ::Natron::GLCompat::end

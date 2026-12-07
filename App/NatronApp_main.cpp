@@ -84,10 +84,12 @@ int main(int argc, char *argv[])
                                                            boost_adaptbx::floating_point::exception_trapping::overflow);
 #endif
 
-    // macOS: every QOpenGLWidget in the window must use the same format, or Qt
-    // falls back to unshared contexts and cannot composite the widgets' FBO
-    // textures (the 3D viewport renders but the screen stays black). Request a
-    // core 4.1 default before QApplication is created.
+#ifdef __NATRON_OSX__
+    // macOS only: it is the one platform whose maximum profile is 4.1 core, and
+    // every QOpenGLWidget in the window must use the same format or Qt falls
+    // back to unshared contexts and cannot composite the widgets' FBO textures
+    // (the 3D viewport renders but the screen stays black).  Windows/Linux keep
+    // Qt's default compatibility profile and their existing GL code paths.
     {
         QSurfaceFormat fmt;
         fmt.setRenderableType(QSurfaceFormat::OpenGL);
@@ -97,6 +99,7 @@ int main(int argc, char *argv[])
         fmt.setStencilBufferSize(8);
         QSurfaceFormat::setDefaultFormat(fmt);
     }
+#endif
 
 #ifdef Q_OS_WIN
     // Setup Windows console output

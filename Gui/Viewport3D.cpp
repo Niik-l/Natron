@@ -1032,6 +1032,7 @@ Viewport3D::Viewport3D(Gui* gui,
     // needs shaders (GLSL 330/410) and the fixed-function API is emulated by
     // GLCompat on top of a core context.  Request 4.1 core for this widget
     // only: the 2D viewers stay on Qt's default (legacy) context.
+#ifdef __NATRON_OSX__
     {
         QSurfaceFormat fmt = format();
         fmt.setRenderableType(QSurfaceFormat::OpenGL);
@@ -1042,6 +1043,7 @@ Viewport3D::Viewport3D(Gui* gui,
         fmt.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
         setFormat(fmt);
     }
+#endif
 
     setMouseTracking(true);
     setFocusPolicy(Qt::ClickFocus);

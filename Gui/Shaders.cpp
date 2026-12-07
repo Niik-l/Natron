@@ -199,4 +199,5 @@ const char *histogramMaximum_frag =
     "    fragColor = vec4(max(max(a.r, b.r), max(c.r, d.r)), 0.0, 0.0, 1.0);\n"
     "}\n";
 
+
 NATRON_NAMESPACE_EXIT
