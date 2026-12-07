@@ -1402,7 +1402,13 @@ FileSystemModel::onWatchedDirectoryChanged(const QString& directory)
             FileSystemItemPtr parent = item->getParentItem();
             if (parent) {
                 QModelIndex idx = index( item.get() );
-                assert( idx.isValid() );
+                // The index can be gone if the model was repopulated while this
+                // watcher callback was queued; passing an invalid index to
+                // beginRemoveRows() corrupts the model (it used to be an assert,
+                // compiled out in release builds).
+                if ( !idx.isValid() ) {
+                    return;
+                }
                 int count = parent->childCount();
                 if (count > 0) {
                     beginRemoveRows(idx.parent(), 0, count - 1);
