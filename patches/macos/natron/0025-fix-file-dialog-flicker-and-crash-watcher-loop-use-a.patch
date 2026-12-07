@@ -1,7 +1,7 @@
 From 8926470ddcb790481a9dbbd0444eb334bed5fd37 Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 11:50:27 -0800
-Subject: [PATCH 25/26] fix: file-dialog flicker and crash (watcher loop +
+Subject: [PATCH 25/27] fix: file-dialog flicker and crash (watcher loop +
  use-after-free)
 
 Two faults in the model behind every file dialog in Natron, both found with an

@@ -1,0 +1,48 @@
+From 6075c91159ed209802b0312d7b7ad95f2024f9ed Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 15:37:12 -0800
+Subject: [PATCH 27/27] bundler: ship qtpy and packaging so the Python Qt glue
+ loads
+
+Engine/AppManager.cpp imports qtpy (and qtpy.QtCore / qtpy.QtGui) on every
+startup to reach the Qt bindings from the Python side.  The bundler copied
+PySide6 and shiboken6 but not qtpy, so every launch of the bundled app logged
+
+    Failed to import qtpy.QtCore, make sure it is bundled with your Natron
+    installation or reachable through the Python path
+
+and PyPlugs that import qtpy could not run.  qtpy is a pure-Python wrapper
+around PySide6 (already in the bundle) whose only dependency is packaging.
+Copy both, and skip a package that the environment does not provide instead of
+failing the whole bundling step.
+---
+ tools/macos-bundle.py | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/tools/macos-bundle.py b/tools/macos-bundle.py
+index 4196e62..52709e4 100755
+--- a/tools/macos-bundle.py
++++ b/tools/macos-bundle.py
+@@ -159,10 +159,16 @@ def main():
+             shutil.copy2(src, dst) if not os.path.islink(src) else None
+     # PySide6/shiboken6 ARE required at runtime: libshiboken imports
+     # PySide6.QtCore to initialise the bindings even when no user script uses it.
++    # qtpy is what Engine/AppManager.cpp imports on startup to reach the same
++    # bindings from the Python side; without it every launch logs
++    # "Failed to import qtpy.QtCore" and PyPlugs that use Qt cannot run.
++    # packaging is qtpy's only dependency.
+     sp = os.path.join(pyhome, "lib", "python3.12", "site-packages")
+-    for pkg in ("PySide6", "shiboken6"):
+-        copy_tree(os.path.join(E, "lib", "python3.12", "site-packages", pkg),
+-                  os.path.join(sp, pkg))
++    for pkg in ("PySide6", "shiboken6", "qtpy", "packaging"):
++        srcpkg = os.path.join(E, "lib", "python3.12", "site-packages", pkg)
++        if not os.path.isdir(srcpkg):
++            continue
++        copy_tree(srcpkg, os.path.join(sp, pkg))
+ 
+     # --- dylibs ----------------------------------------------------------
+     os.makedirs(frameworks, exist_ok=True)
+-- 
+2.50.1 (Apple Git-155)
+

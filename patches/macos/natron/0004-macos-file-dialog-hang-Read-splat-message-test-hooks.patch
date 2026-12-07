@@ -1,7 +1,7 @@
 From 640adc4cfe00cdb1b8f4db45892ec972e292959e Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Sat, 5 Dec 2026 06:37:01 -0800
-Subject: [PATCH 04/26] macos: file-dialog hang, Read splat message, test hooks
+Subject: [PATCH 04/27] macos: file-dialog hang, Read splat message, test hooks
 
 - FileGathererThread: bound the abort/quit waits (the dialog destructor could
   freeze the GUI on a big folder; the hang report showed the exact stack) and

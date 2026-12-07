@@ -1,7 +1,7 @@
 From b6e7e6ebbd72e1d316e4d6cbdd7509bf918c6041 Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 05:54:14 -0800
-Subject: [PATCH 20/26] fix: folder navigation in the sequence file dialog on
+Subject: [PATCH 20/27] fix: folder navigation in the sequence file dialog on
  Qt6
 
 QComboBox::activated(const QString&) was removed in Qt6, so the connect in
