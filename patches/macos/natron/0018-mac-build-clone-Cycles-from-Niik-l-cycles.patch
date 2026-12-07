@@ -1,0 +1,28 @@
+From 75edd1b9c24c11860d0c57a67e533599fce5754e Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 02:55:15 -0800
+Subject: [PATCH 18/18] mac-build: clone Cycles from Niik-l/cycles
+
+The macos-debug branch (5e561ff: NanoVDB 32.x fix + NATRON_*_DEBUG reports) now
+lives on Niik-l/cycles, the canonical 3D fork, instead of a personal mirror. The
+commit is unchanged, so builds are bit-identical.
+---
+ tools/mac-build/config.sh | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/mac-build/config.sh b/tools/mac-build/config.sh
+index 5607fc7..150497f 100755
+--- a/tools/mac-build/config.sh
++++ b/tools/mac-build/config.sh
+@@ -40,7 +40,7 @@ NATRON_JOBS="${NATRON_JOBS:-}"   # empty = JOBS, capped at 8 (moc/autogen race)
+ 
+ # ---- Source refs -----------------------------------------------------
+ # The macOS work lives on branches, not tags — see patches/macos/README.md.
+-CYCLES_REPO="https://github.com/alejandroua/cycles.git"
++CYCLES_REPO="https://github.com/Niik-l/cycles.git"
+ CYCLES_REF="macos-debug"          # 5e561ff: NanoVDB 32.x fix + NATRON_*_DEBUG reports
+ OPENFX_MISC_REPO="https://github.com/alejandroua/openfx-misc.git"
+ OPENFX_MISC_REF="macos"           # 2f0629fc: -Wl,-exported_symbols_list, no -bundle
+-- 
+2.50.1 (Apple Git-155)
+
