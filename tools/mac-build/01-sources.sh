@@ -9,6 +9,15 @@ clone_at "$CYCLES_REPO"      "$CYCLES_REF"      "$CYCLES_DIR"
 clone_at "$OPENFX_MISC_REPO" "$OPENFX_MISC_REF" "$OPENFX_MISC_DIR"
 clone_at "$OPENFX_IO_REPO"   "$OPENFX_IO_REF"   "$OPENFX_IO_DIR"
 
+# This repo vendors OpenFX HostSupport, SequenceParsing and breakpad as
+# submodules.  A plain clone leaves them empty and CMake then fails on
+# libs/OpenFX/HostSupport/src/ofxhBinary.cpp and
+# libs/SequenceParsing/SequenceParsing.cpp.
+if [ -f "$NATRON_DIR/.gitmodules" ]; then
+  log "submodules: $(basename "$NATRON_DIR")"
+  git -C "$NATRON_DIR" submodule update --init --recursive --depth 1
+fi
+
 # openfx-* need their Support / CImg submodules before cmake.
 for d in "$OPENFX_MISC_DIR" "$OPENFX_IO_DIR"; do
   log "submodules: $(basename "$d")"
