@@ -1,7 +1,7 @@
 From 156459e6aae8670e0bfdd720d107d8a9f6303257 Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 02:04:09 -0800
-Subject: [PATCH 17/25] mac-build: install openfx-misc to get the .ofx.bundle
+Subject: [PATCH 17/26] mac-build: install openfx-misc to get the .ofx.bundle
  layout
 
 Misc/CImg are SHARED targets: the build leaves bare Misc.ofx in the build dir,

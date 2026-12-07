@@ -1,7 +1,7 @@
 From 00d7636bd9704091b2b4c24284fefed8b9d21516 Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 09:15:53 -0800
-Subject: [PATCH 23/25] fix: do not terminate the directory scanner thread
+Subject: [PATCH 23/26] fix: do not terminate the directory scanner thread
 
 The earlier hang workaround called QThread::terminate() when a folder scan did
 not stop within 5 s.  Terminating a thread inside Qt (or while it holds its
