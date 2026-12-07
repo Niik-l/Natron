@@ -41,10 +41,11 @@ void texCoord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q);
 void normal3f(GLfloat x, GLfloat y, GLfloat z);
 
 // Scalar variants the older widgets call (Histogram: glVertex2d/glVertex2i/
-// glColor3d; ViewportVR: glVertex2d).
+// glColor3d; ViewportVR: glVertex2d; overlay/curve code: glColor4d).
 inline void vertex2d(GLdouble x, GLdouble y) { vertex2f((GLfloat)x, (GLfloat)y); }
 inline void vertex2i(GLint x, GLint y) { vertex2f((GLfloat)x, (GLfloat)y); }
 inline void color3d(GLdouble r, GLdouble g, GLdouble b) { color3f((GLfloat)r, (GLfloat)g, (GLfloat)b); }
+inline void color4d(GLdouble r, GLdouble g, GLdouble b, GLdouble a) { color4f((GLfloat)r, (GLfloat)g, (GLfloat)b, (GLfloat)a); }
 inline void texCoord2i(GLint s, GLint t) { texCoord2f((GLfloat)s, (GLfloat)t); }
 
 // Matrix stacks (projection / modelview / texture)
@@ -62,6 +63,31 @@ void ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
 void frustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
              GLdouble nearVal, GLdouble farVal);
 void getFloatv(GLenum pname, GLfloat* out);
+void getDoublev(GLenum pname, GLdouble* out);
+
+// Double variants used by the overlays and the curve editor.
+inline void rotated(GLdouble angle, GLdouble x, GLdouble y, GLdouble z)
+{
+    rotatef((GLfloat)angle, (GLfloat)x, (GLfloat)y, (GLfloat)z);
+}
+inline void translated(GLdouble x, GLdouble y, GLdouble z)
+{
+    translatef((GLfloat)x, (GLfloat)y, (GLfloat)z);
+}
+inline void multMatrixd(const GLdouble* m)
+{
+    GLfloat f[16];
+    for (int i = 0; i < 16; ++i) {
+        f[i] = (GLfloat)m[i];
+    }
+    multMatrixf(f);
+}
+
+// The client-attribute stack is fixed-function state that no longer exists in a
+// core profile; the compat layer tracks client arrays itself, so these are
+// no-ops kept only so the call sites compile and stay symmetric.
+inline void pushClientAttrib(GLbitfield) {}
+inline void popClientAttrib() {}
 
 // State
 void enable(GLenum cap);
@@ -98,6 +124,11 @@ void vertexAttribPointer(GLuint index, GLint size, GLenum type,
 } // namespace Natron
 
 // --- Map the legacy fixed-function names onto the compat layer -------------
+//
+// Enabled on every platform: the app now requests a 4.1 core default format
+// everywhere (Windows/Linux already require OpenGL 4.3), so the fixed-function
+// entry points are invalid on all three.  Opt out per TU with
+// NATRON_GUI_GLCOMPAT_NO_MACROS when a file needs the real core entry points.
 #ifndef NATRON_GUI_GLCOMPAT_NO_MACROS
 #define glBegin        ::Natron::GLCompat::begin
 #define glEnd          ::Natron::GLCompat::end
@@ -105,6 +136,7 @@ void vertexAttribPointer(GLuint index, GLint size, GLenum type,
 #define glVertex2d     ::Natron::GLCompat::vertex2d
 #define glVertex2i     ::Natron::GLCompat::vertex2i
 #define glColor3d      ::Natron::GLCompat::color3d
+#define glColor4d      ::Natron::GLCompat::color4d
 #define glTexCoord2i   ::Natron::GLCompat::texCoord2i
 #define glVertex3f     ::Natron::GLCompat::vertex3f
 #define glVertex3d     ::Natron::GLCompat::vertex3d
@@ -122,11 +154,17 @@ void vertexAttribPointer(GLuint index, GLint size, GLenum type,
 #define glPushMatrix   ::Natron::GLCompat::pushMatrix
 #define glPopMatrix    ::Natron::GLCompat::popMatrix
 #define glTranslatef   ::Natron::GLCompat::translatef
+#define glTranslated   ::Natron::GLCompat::translated
 #define glRotatef      ::Natron::GLCompat::rotatef
+#define glRotated      ::Natron::GLCompat::rotated
 #define glScalef       ::Natron::GLCompat::scalef
 #define glOrtho        ::Natron::GLCompat::ortho
 #define glFrustum      ::Natron::GLCompat::frustum
 #define glGetFloatv    ::Natron::GLCompat::getFloatv
+#define glGetDoublev   ::Natron::GLCompat::getDoublev
+#define glMultMatrixd  ::Natron::GLCompat::multMatrixd
+#define glPushClientAttrib ::Natron::GLCompat::pushClientAttrib
+#define glPopClientAttrib  ::Natron::GLCompat::popClientAttrib
 
 #define glEnable       ::Natron::GLCompat::enable
 #define glDisable      ::Natron::GLCompat::disable

@@ -65,6 +65,8 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
 
 #include <QOpenGLContext>
 
+#include "Gui/GLCompat.h"
+
 NATRON_NAMESPACE_ENTER
 
 #define TICK_HEIGHT 7

@@ -1009,6 +1009,29 @@ getFloatv(GLenum pname, GLfloat* out)
 }
 
 void
+getDoublev(GLenum pname, GLdouble* out)
+{
+    if (!out) {
+        return;
+    }
+    const Mat4* m = 0;
+    if (pname == GL_MODELVIEW_MATRIX) {
+        m = &ctx().state.modelview;
+    } else if (pname == GL_PROJECTION_MATRIX) {
+        m = &ctx().state.projection;
+    } else if (pname == GL_TEXTURE_MATRIX) {
+        m = &ctx().state.modelview;
+    }
+    if (m) {
+        for (int i = 0; i < 16; ++i) {
+            out[i] = (GLdouble)m->m[i];
+        }
+        return;
+    }
+    ::glGetDoublev(pname, out);
+}
+
+void
 enable(GLenum cap)
 {
     switch (cap) {

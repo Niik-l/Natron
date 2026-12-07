@@ -41,6 +41,8 @@ CLANG_DIAG_ON(uninitialized)
 #include <QPainter>
 #include <QOpenGLWidget>
 
+#include "Gui/GLCompat.h"
+
 NATRON_NAMESPACE_ENTER
 
 #define TEXTURE_SIZE 256
