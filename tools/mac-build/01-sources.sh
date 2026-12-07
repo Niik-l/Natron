@@ -16,8 +16,10 @@ for d in "$OPENFX_MISC_DIR" "$OPENFX_IO_DIR"; do
 done
 
 # wgpu-native v27 — SplatRender, FastVolumeRender and the LensDefocus GPU
-# scatter link the release dylib.  The zip unpacks with webgpu.h/wgpu.h at the
-# top and lib/libwgpu_native.dylib, which is what Engine/CMakeLists expects.
+# scatter link the release dylib.  The zip unpacks to
+# include/webgpu/{wgpu,webgpu}.h + lib/libwgpu_native.dylib; Engine/CMakeLists
+# adds $NATRON_WGPU_DIR/include/webgpu to the include path, which is what the
+# sources' #include "wgpu.h" resolves against.
 if [ ! -f "$WGPU_DIR/lib/libwgpu_native.dylib" ]; then
   case "$(uname -m)" in
     x86_64)  ASSET="wgpu-macos-x86_64-release.zip" ;;
@@ -33,6 +35,8 @@ else
   ok "wgpu-native already unpacked"
 fi
 [ -f "$WGPU_DIR/lib/libwgpu_native.dylib" ] || die "wgpu-native dylib missing after unzip"
-[ -f "$WGPU_DIR/webgpu.h" ] || die "wgpu-native headers missing after unzip"
+if [ ! -f "$WGPU_DIR/include/webgpu/wgpu.h" ] && [ ! -f "$WGPU_DIR/wgpu.h" ]; then
+  die "wgpu-native headers missing after unzip (expected include/webgpu/wgpu.h)"
+fi
 
 ok "Phase 01 (sources) complete"
