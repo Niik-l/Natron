@@ -1,0 +1,90 @@
+From 915646363cf6391fe269f7ecb8c4eb07c465010f Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 07:44:13 -0800
+Subject: [PATCH 22/22] macos: export the GLCompat matrices for OFX plug-in
+ interacts
+
+The interacts draw in image space and rely on the host's projection, which lives
+in Gui/GLCompat on macOS.  Export NatronGLCompatGetMatrices() (and link the app
+with -export_dynamic) so a plug-in's own core-profile compat layer can seed
+itself; openfx-misc uses it for the Transform/CornerPin/Ramp/Tracking interacts.
+---
+ App/CMakeLists.txt |  6 ++++++
+ Gui/GLCompat.cpp   | 23 +++++++++++++++++++++++
+ Gui/GLCompat.h     |  5 +++++
+ 3 files changed, 34 insertions(+)
+
+diff --git a/App/CMakeLists.txt b/App/CMakeLists.txt
+index 120b6c8..9631c44 100644
+--- a/App/CMakeLists.txt
++++ b/App/CMakeLists.txt
+@@ -28,6 +28,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/DevCrashHandler.cpp")
+     list(APPEND Natron_SOURCES DevCrashHandler.cpp)
+ endif()
+ add_executable(Natron ${Natron_SOURCES})
++
++if(APPLE)
++    # Export the GLCompat C entry points for OFX plug-ins loaded into this
++    # process (they resolve them with dlsym and seed their compat layer).
++    target_link_options(Natron PRIVATE "-Wl,-export_dynamic")
++endif()
+ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/DevCrashHandler.cpp")
+     target_compile_definitions(Natron PRIVATE NATRON_DEV_CRASH_LOG)
+     if(WIN32)
+diff --git a/Gui/GLCompat.cpp b/Gui/GLCompat.cpp
+index 4404a09..ffcab09 100644
+--- a/Gui/GLCompat.cpp
++++ b/Gui/GLCompat.cpp
+@@ -1008,6 +1008,18 @@ getFloatv(GLenum pname, GLfloat* out)
+     ::glGetFloatv(pname, out);
+ }
+ 
++void
++getMatrices(GLfloat* projection, GLfloat* modelview)
++{
++    State& s = ctx().state;
++    if (projection) {
++        std::memcpy(projection, s.projection.m, sizeof(s.projection.m));
++    }
++    if (modelview) {
++        std::memcpy(modelview, s.modelview.m, sizeof(s.modelview.m));
++    }
++}
++
+ void
+ getDoublev(GLenum pname, GLdouble* out)
+ {
+@@ -1228,3 +1240,14 @@ vertexAttribPointer(GLuint index, GLint size, GLenum type,
+ 
+ } // namespace GLCompat
+ } // namespace Natron
++
++#if defined(__APPLE__)
++// Stable C entry point: OFX plug-ins run in this process and seed their own
++// core-profile compat layer with the host matrices before drawing an interact.
++extern "C" __attribute__((visibility("default"))) void
++NatronGLCompatGetMatrices(float* projection, float* modelview)
++{
++    Natron::GLCompat::getMatrices(projection, modelview);
++}
++#endif
++
+diff --git a/Gui/GLCompat.h b/Gui/GLCompat.h
+index ec81a93..892891b 100644
+--- a/Gui/GLCompat.h
++++ b/Gui/GLCompat.h
+@@ -65,6 +65,11 @@ void frustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
+ void getFloatv(GLenum pname, GLfloat* out);
+ void getDoublev(GLenum pname, GLdouble* out);
+ 
++// Read back the current projection/modelview (column-major).  Used by the
++// macOS bridge that lets OFX plug-ins seed their own compat layer with the
++// matrices the host established for the overlay draw.
++void getMatrices(GLfloat* projection, GLfloat* modelview);
++
+ // Double variants used by the overlays and the curve editor.
+ inline void rotated(GLdouble angle, GLdouble x, GLdouble y, GLdouble z)
+ {
+-- 
+2.50.1 (Apple Git-155)
+
