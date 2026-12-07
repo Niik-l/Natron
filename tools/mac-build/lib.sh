@@ -26,6 +26,9 @@ use_env() {
   export PKG_CONFIG_PATH="$CONDA_ENV/lib/pkgconfig"
   export CMAKE_PREFIX_PATH="$CONDA_ENV"
   export MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
+  # shiboken's bundled libclang does not inherit CMake's sysroot; without SDKROOT
+  # it cannot find libc++ and dies with "<cstddef> tried including <stddef.h>".
+  export SDKROOT="$(xcrun --show-sdk-path)"
   export CC="$(xcrun --find clang)"
   export CXX="$(xcrun --find clang++)"
   export QT_API=pyside6              # helps qtpy pick the Qt6 binding
