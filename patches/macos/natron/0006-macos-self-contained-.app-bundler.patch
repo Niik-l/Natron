@@ -1,0 +1,430 @@
+From 553a0894da4ce6f05a4a0b058e52bde467ceadb0 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Sat, 5 Dec 2026 06:46:44 -0800
+Subject: [PATCH 6/9] macos: self-contained .app bundler
+
+- Global/MacBundlePaths.h: derive NATRON_RESOURCES_PATH / NATRON_PLUGIN_PATH /
+  OFX_PLUGIN_PATH / OCIO / FONTCONFIG_PATH / PYTHONHOME from the .app layout
+  when the executable lives in Contents/MacOS (a dev build is unaffected).
+- tools/macos-bundle.py: copies Resources, the natron OCIO config, fonts,
+  PyPlugs and the OFX bundles into the app, collects every non-system dylib
+  into Contents/Frameworks with @rpath/@loader_path rewrites, and ad-hoc signs
+  the result. --full-ocio ships every config (aces_1.0.1 is ~830 MB).
+- patches/macos: the macOS port series (Natron, Cycles, openfx-misc).
+---
+ App/NatronApp_main.cpp           |   6 +
+ Global/MacBundlePaths.h          |  98 ++++++++++++
+ Renderer/NatronRenderer_main.cpp |   5 +
+ tools/macos-bundle.py            | 248 +++++++++++++++++++++++++++++++
+ 4 files changed, 357 insertions(+)
+ create mode 100644 Global/MacBundlePaths.h
+ create mode 100755 tools/macos-bundle.py
+
+diff --git a/App/NatronApp_main.cpp b/App/NatronApp_main.cpp
+index 708ace6..cb45cc6 100644
+--- a/App/NatronApp_main.cpp
++++ b/App/NatronApp_main.cpp
+@@ -49,6 +49,8 @@
+ 
+ #include "Engine/CLArgs.h"
+ 
++#include "Global/MacBundlePaths.h"
++
+ #ifdef NATRON_DEV_CRASH_LOG
+ #include "DevCrashHandler.h"
+ #endif
+@@ -72,6 +74,10 @@ int main(int argc, char *argv[])
+     Natron::Dev::installCrashHandler();
+ #endif
+ 
++#ifdef __APPLE__
++    Natron::setupMacBundleEnvironment();
++#endif
++
+ #ifdef DEBUG
+     boost_adaptbx::floating_point::exception_trapping trap(boost_adaptbx::floating_point::exception_trapping::division_by_zero |
+                                                            boost_adaptbx::floating_point::exception_trapping::invalid |
+diff --git a/Global/MacBundlePaths.h b/Global/MacBundlePaths.h
+new file mode 100644
+index 0000000..cbdec50
+--- /dev/null
++++ b/Global/MacBundlePaths.h
+@@ -0,0 +1,98 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * This file is part of Natron <https://natrongithub.github.io/>,
++ * (C) 2018-2023 The Natron developers
++ * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
++ *
++ * Natron is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * Natron is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with Natron.  If not, see <http://www.gnu.org/licenses/gpl-2.0.html>
++ * ***** END LICENSE BLOCK ***** */
++
++#ifndef NATRON_GLOBAL_MACBUNDLEPATHS_H
++#define NATRON_GLOBAL_MACBUNDLEPATHS_H
++
++/* Derive the runtime paths from the .app layout so a bundled Natron needs no
++ * environment variables. Only active on macOS, and only when the executable
++ * really lives inside "*.app/Contents/MacOS" (a dev build keeps using whatever
++ * the shell exported). tools/macos-bundle.py builds that layout.
++ */
++
++#if defined(__APPLE__)
++
++#include <mach-o/dyld.h>
++
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#include <limits.h>
++#include <sys/stat.h>
++
++namespace Natron {
++
++inline bool
++macBundlePathExists(const std::string& path)
++{
++    struct stat st;
++    return ::stat(path.c_str(), &st) == 0;
++}
++
++inline void
++setupMacBundleEnvironment()
++{
++    char exePath[PATH_MAX] = {0};
++    uint32_t size = sizeof(exePath);
++
++    if (_NSGetExecutablePath(exePath, &size) != 0) {
++        return;
++    }
++    const std::string exe(exePath);
++    const std::string::size_type slash = exe.find_last_of('/');
++    if (slash == std::string::npos) {
++        return;
++    }
++    const std::string macosDir  = exe.substr(0, slash);   // .../Contents/MacOS
++    const std::string contents  = macosDir + "/..";       // .../Contents
++    const std::string resources = contents + "/Resources";
++
++    if ( !macBundlePathExists(resources) ) {
++        return; // not a bundle: leave the environment alone
++    }
++
++    const auto setIfUnset = [](const char* name, const std::string& value) {
++        if ( ::getenv(name) == nullptr ) {
++            ::setenv(name, value.c_str(), 1);
++        }
++    };
++
++    setIfUnset("NATRON_RESOURCES_PATH", resources);
++    setIfUnset("NATRON_PLUGIN_PATH",    contents + "/PlugIns");
++    setIfUnset("OFX_PLUGIN_PATH",       contents + "/PlugIns/OFX");
++
++    const std::string ocio = resources + "/OpenColorIO-Configs/natron/config.ocio";
++    if ( macBundlePathExists(ocio) ) {
++        setIfUnset("OCIO", ocio);
++    }
++    const std::string fonts = resources + "/etc/fonts";
++    if ( macBundlePathExists(fonts) ) {
++        setIfUnset("FONTCONFIG_PATH", fonts);
++    }
++    const std::string pyhome = contents + "/Frameworks/python";
++    if ( macBundlePathExists(pyhome) ) {
++        setIfUnset("PYTHONHOME", pyhome);
++    }
++}
++
++} // namespace Natron
++
++#endif // __APPLE__
++#endif // NATRON_GLOBAL_MACBUNDLEPATHS_H
+diff --git a/Renderer/NatronRenderer_main.cpp b/Renderer/NatronRenderer_main.cpp
+index 5911244..a3ccd29 100644
+--- a/Renderer/NatronRenderer_main.cpp
++++ b/Renderer/NatronRenderer_main.cpp
+@@ -45,6 +45,8 @@
+ #include "Engine/AppManager.h"
+ #include "Engine/CLArgs.h"
+ 
++#include "Global/MacBundlePaths.h"
++
+ NATRON_NAMESPACE_USING
+ 
+ 
+@@ -57,6 +59,9 @@ extern "C" {
+     int main(int argc, char *argv[])
+ #endif
+ {
++#ifdef __APPLE__
++    Natron::setupMacBundleEnvironment();
++#endif
+ #ifdef DEBUG
+     boost_adaptbx::floating_point::exception_trapping trap(boost_adaptbx::floating_point::exception_trapping::division_by_zero |
+                                                            //boost_adaptbx::floating_point::exception_trapping::invalid | // crashes on macOS
+diff --git a/tools/macos-bundle.py b/tools/macos-bundle.py
+new file mode 100755
+index 0000000..0a7d5a2
+--- /dev/null
++++ b/tools/macos-bundle.py
+@@ -0,0 +1,248 @@
++#!/usr/bin/env python3
++"""Assemble a self-contained Natron.app for macOS.
++
++    python3 tools/macos-bundle.py --build build-mac --out dist
++
++Copies the app, resources, PyPlugs and the OFX bundles into the bundle, then
++collects every non-system dylib into Contents/Frameworks, points the Mach-O
++images at @rpath, and ad-hoc signs the result. No environment variables are
++needed to run it (Global/MacBundlePaths.h derives them from the bundle).
++"""
++
++import argparse
++import os
++import re
++import shutil
++import struct
++import subprocess
++import sys
++
++SYSTEM_PREFIXES = ("/usr/lib/", "/System/", "/Library/Apple/")
++
++OTOOL_LINE = re.compile(r"^\s+(\S+) \(compatibility version")
++
++
++def run(cmd, check=True):
++    r = subprocess.run(cmd, capture_output=True, text=True)
++    if check and r.returncode != 0:
++        raise RuntimeError("%s failed: %s%s" % (" ".join(cmd), r.stdout, r.stderr))
++    return r
++
++
++def deps(path):
++    out = run(["otool", "-L", path]).stdout
++    res = []
++    for line in out.splitlines()[1:]:
++        m = OTOOL_LINE.match(line)
++        if m:
++            res.append(m.group(1))
++    return res
++
++
++def is_macho(path):
++    try:
++        with open(path, "rb") as f:
++            magic = f.read(4)
++    except OSError:
++        return False
++    return magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbf\xba\xfe\xca")
++
++
++def copy_tree(src, dst):
++    if not os.path.isdir(src):
++        return
++    for root, dirs, files in os.walk(src):
++        for d in dirs:
++            rel = os.path.relpath(os.path.join(root, d), src)
++            os.makedirs(os.path.join(dst, rel), exist_ok=True)
++        for f in files:
++            s = os.path.join(root, f)
++            rel = os.path.relpath(s, src)
++            t = os.path.join(dst, rel)
++            os.makedirs(os.path.dirname(t), exist_ok=True)
++            if os.path.islink(s):
++                link = os.readlink(s)
++                if not os.path.isabs(link):
++                    if os.path.lexists(t):
++                        os.remove(t)
++                    os.symlink(link, t)
++                    continue
++                # absolute symlink (fonts, etc.): copy the target's content
++                if os.path.exists(s):
++                    shutil.copy2(os.path.realpath(s), t)
++                continue
++            shutil.copy2(s, t)
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--build", default="build-mac")
++    ap.add_argument("--out", default="dist")
++    ap.add_argument("--env", default=os.path.expanduser("~/miniforge3/envs/natron"))
++    ap.add_argument("--full-ocio", action="store_true",
++                    help="ship every OCIO config (aces_1.0.1 alone is ~830 MB)")
++    args = ap.parse_args()
++
++    E = args.env
++    root = os.path.dirname(os.path.abspath(args.build))
++    app_src = os.path.join(args.build, "App", "Natron.app")
++    app = os.path.join(args.out, "Natron.app")
++    contents = os.path.join(app, "Contents")
++    frameworks = os.path.join(contents, "Frameworks")
++
++    if not os.path.isdir(app_src):
++        sys.exit("no %s - build first" % app_src)
++
++    if os.path.isdir(args.out):
++        shutil.rmtree(args.out)
++    os.makedirs(args.out)
++    copy_tree(app_src, app)
++
++    # --- resources -------------------------------------------------------
++    res = os.path.join(contents, "Resources")
++    os.makedirs(res, exist_ok=True)
++    copy_tree(os.path.join(root, "Resources"), res)
++    ocio_src = os.path.join(args.build, "Resources", "OpenColorIO-Configs")
++    ocio_dst = os.path.join(res, "OpenColorIO-Configs")
++    if os.path.isdir(ocio_src):
++        configs = sorted(os.listdir(ocio_src)) if args.full_ocio else ["natron"]
++        for cfg in configs:
++            copy_tree(os.path.join(ocio_src, cfg), os.path.join(ocio_dst, cfg))
++    copy_tree(os.path.join(E, "etc", "fonts"), os.path.join(res, "etc", "fonts"))
++    # fontconfig still needs the env's font files on some setups
++    fonts_conf = os.path.join(res, "etc", "fonts", "fonts.conf")
++    if os.path.exists(fonts_conf):
++        txt = open(fonts_conf).read().replace(E, ".")
++        open(fonts_conf, "w").write(txt)
++
++    # --- plugins ---------------------------------------------------------
++    plugins = os.path.join(contents, "PlugIns")
++    copy_tree(os.path.join(args.build, "Plugins", "PyPlugs"),
++              os.path.join(plugins, "PyPlugs"))
++    ofx = os.path.join(plugins, "OFX")
++    os.makedirs(ofx, exist_ok=True)
++    for src in (os.path.join(os.path.expanduser("~"), "openfx-io", "build", "Plugins"),
++                os.path.join(os.path.expanduser("~"), "openfx-misc", "build")):
++        if not os.path.isdir(src):
++            continue
++        for name in os.listdir(src):
++            if name.endswith(".ofx.bundle"):
++                copy_tree(os.path.join(src, name), os.path.join(ofx, name))
++
++    # --- python ----------------------------------------------------------
++    pyhome = os.path.join(frameworks, "python")
++    # stdlib without site-packages (numpy/pip/setuptools/sqlalchemy are not used
++    # by Natron itself and pull openblas/lapack, ~400 MB)
++    libdst = os.path.join(pyhome, "lib", "python3.12")
++    for entry in os.listdir(os.path.join(E, "lib", "python3.12")):
++        if entry in ("site-packages", "test", "__pycache__"):
++            continue
++        src = os.path.join(E, "lib", "python3.12", entry)
++        dst = os.path.join(libdst, entry)
++        if os.path.isdir(src):
++            copy_tree(src, dst)
++        else:
++            os.makedirs(libdst, exist_ok=True)
++            shutil.copy2(src, dst) if not os.path.islink(src) else None
++    sp = os.path.join(pyhome, "lib", "python3.12", "site-packages")
++    for pkg in ("PySide6", "shiboken6"):
++        copy_tree(os.path.join(E, "lib", "python3.12", "site-packages", pkg),
++                  os.path.join(sp, pkg))
++
++    # --- dylibs ----------------------------------------------------------
++    os.makedirs(frameworks, exist_ok=True)
++    search = [os.path.join(E, "lib"), os.path.join(E, "lib", "qt6", "lib"),
++              os.path.join(os.path.expanduser("~"), "openpgl-install", "lib"),
++              os.path.join(os.path.expanduser("~"), "wgpu", "lib"),
++              os.path.join(args.build, "App", "Natron.app", "Contents", "MacOS"),
++              os.path.join(args.build, "Renderer")]
++
++    def find_lib(name):
++        for d in search:
++            p = os.path.join(d, name)
++            if os.path.exists(p):
++                return os.path.realpath(p)
++        return None
++
++    machos = []
++    for base, dirs, files in os.walk(contents):
++        for f in files:
++            p = os.path.join(base, f)
++            if os.path.isfile(p) and not os.path.islink(p) and is_macho(p):
++                machos.append(p)
++
++    copied = {}
++    queue = list(machos)
++    while queue:
++        m = queue.pop()
++        for dep in deps(m):
++            if dep.startswith(SYSTEM_PREFIXES):
++                continue
++            name = os.path.basename(dep)
++            if name == os.path.basename(m) or name.endswith(".ofx"):
++                continue  # the image's own install name
++            if name not in copied:
++                src = find_lib(name)
++                if src is None:
++                    print("  !! missing dep %s (needed by %s)" % (name, os.path.basename(m)))
++                    continue
++                dst = os.path.join(frameworks, name)
++                shutil.copy2(src, dst)
++                copied[name] = dst
++                queue.append(dst)
++            dst = copied[name]
++            if not dep.startswith("@rpath/"):
++                run(["install_name_tool", "-change", dep, "@rpath/" + name, m], check=False)
++
++    # every dylib: identity + rpath so the images find each other
++    for name, path in copied.items():
++        run(["install_name_tool", "-id", "@rpath/" + name, path], check=False)
++        run(["install_name_tool", "-add_rpath", "@loader_path", path], check=False)
++
++    # executables: the app and the CLI renderer
++    exes = [os.path.join(contents, "MacOS", n)
++            for n in os.listdir(os.path.join(contents, "MacOS"))
++            if is_macho(os.path.join(contents, "MacOS", n))]
++    renderer_src = os.path.join(args.build, "Renderer", "NatronRenderer")
++    if os.path.exists(renderer_src):
++        shutil.copy2(renderer_src, os.path.join(contents, "MacOS", "NatronRenderer"))
++        exes.append(os.path.join(contents, "MacOS", "NatronRenderer"))
++    for exe in exes:
++        run(["install_name_tool", "-add_rpath", "@executable_path/../Frameworks", exe], check=False)
++
++    # OFX bundles: their binaries live deeper, add the matching rpath
++    for base, dirs, files in os.walk(ofx):
++        if not base.endswith("MacOS"):
++            continue
++        for f in files:
++            p = os.path.join(base, f)
++            if is_macho(p):
++                run(["install_name_tool", "-add_rpath",
++                     "@loader_path/../../../../../Frameworks", p], check=False)
++
++    # --- sign (ad hoc) ---------------------------------------------------
++    for name, path in copied.items():
++        run(["codesign", "--force", "--sign", "-", path], check=False)
++    for base, dirs, files in os.walk(ofx):
++        for f in files:
++            p = os.path.join(base, f)
++            if is_macho(p):
++                run(["codesign", "--force", "--sign", "-", p], check=False)
++    for bundle in list(os.listdir(ofx)) if os.path.isdir(ofx) else []:
++        run(["codesign", "--force", "--sign", "-", os.path.join(ofx, bundle)], check=False)
++    run(["codesign", "--force", "--sign", "-", app], check=False)
++
++    # --- report ----------------------------------------------------------
++    total = 0
++    for base, dirs, files in os.walk(app):
++        for f in files:
++            p = os.path.join(base, f)
++            try:
++                total += os.path.getsize(p)
++            except OSError:
++                pass
++    print("bundle: %s (%.0f MB, %d dylibs)" % (app, total / 1e6, len(copied)))
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.50.1 (Apple Git-155)
+

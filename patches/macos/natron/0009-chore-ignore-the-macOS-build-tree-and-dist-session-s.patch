@@ -1,0 +1,71 @@
+From 5bedf6b1b1f5420c0e5d462de099d7149e30ea27 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 00:54:25 -0800
+Subject: [PATCH 9/9] chore: ignore the macOS build tree and dist; session
+ status (packager, DMG, patch hygiene)
+
+---
+ .gitignore           |  4 ++++
+ STATUS_2026-12-04.md | 37 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/.gitignore b/.gitignore
+index 1855321..1ec6236 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -320,3 +320,7 @@ tools/mcp/
+ tools/geoio-tests/
+ tools/mask-tests/
+ tools/trace-tests/
++
++# macOS build tree and packaging output
++/build-mac/
++/dist/
+diff --git a/STATUS_2026-12-04.md b/STATUS_2026-12-04.md
+index d641e80..cb9985d 100644
+--- a/STATUS_2026-12-04.md
++++ b/STATUS_2026-12-04.md
+@@ -316,3 +316,40 @@ Natron's CyclesRenderer only selects `ccl::DEVICE_MASK_CUDA` — there is no
+ Metal/HIP/oneAPI path, so "Cycles Metal" was never a macOS feature to restore.
+ Windows can build WITH_CUDA (documented in win-build). Author is not confident GPU
+ Cycles works on Windows/Linux either, so the item is "unverified platform-wide".
++
++## 2026-12-05 (late) — packaging (.app) + patch hygiene
++
++### Patch hygiene (item 2) — done
++- Natron: branch `macos-port`, 6 commits on top of RB-2.6 `8b19f59`
++  (build fixes / core-profile port / wgpu+deep+guiding / dialog hang+Read /
++  docs / bundler). `patches/macos/` holds the format-patch series.
++- Cycles: branch `macos-debug`, env-gated debug reports + NanoVDB fix.
++- openfx-misc: commit for the link-flag fixes.
++- `build-mac/` added to .git/info/exclude.
++
++### Packaging (item 1) — bundler done
++- `Global/MacBundlePaths.h` + calls in both mains: derive
++  NATRON_RESOURCES_PATH / NATRON_PLUGIN_PATH / OFX_PLUGIN_PATH / OCIO /
++  FONTCONFIG_PATH / PYTHONHOME from `*.app/Contents`.
++- `tools/macos-bundle.py`: assembles `dist/Natron.app` (645 MB; 2 GB with
++  --full-ocio), copies Resources + natron OCIO config + fonts + PyPlugs + OFX
++  bundles, collects 153 non-system dylibs into Contents/Frameworks with
++  @rpath/@loader_path rewrites, ad-hoc codesigns everything.
++- Verified with `env -i`: bundled NatronRenderer renders a PNG (plugins load
++  from the bundle) and the GUI opens its normal window; Project Settings shows
++  the OCIO config path inside the bundle.
++- Still open: 14.0 deployment target (Natron/OpenPGL are 26.0), Developer ID
++  signing + notarization, clean-machine test on a Mac without conda.
++
++## 2026-12-05 (night) — 14.0 rebuild + tester DMG
++
++- Rebuilt everything at CMAKE_OSX_DEPLOYMENT_TARGET=14.0: OpenPGL, Alembic 1.8.8
++  (both were 26.0), openfx-misc, Natron. Cycles/openfx-io were already 14.0.
++  Scan of the whole bundle: no Mach-O above 14.0.
++- dist/Natron.app 598 MB; dist/Natron.dmg 255 MB with Applications symlink,
++  README.txt and CFBundleVersion 2.6-20261205.
++- PySide6/shiboken6 must stay bundled (libshiboken imports PySide6.QtCore).
++- Dropped the stale Contents/MacOS/Natron-bin (26.0 leftover).
++- Verified with env -i: renderer renders a PNG from the bundle, GUI opens.
++- Commit "macos: tester DMG script; keep PySide6 in the bundle" (599f0d7 patches
++  refresh).
+-- 
+2.50.1 (Apple Git-155)
+
