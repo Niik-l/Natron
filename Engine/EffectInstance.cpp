@@ -1891,20 +1891,30 @@ EffectInstance::tryConcatenateTransforms(double time,
 
 
             // recursion upstream
+            NodePtr inputNode = input->getNode();
+            if (!inputNode) {
+                // The upstream EffectInstance outlived its Node (destroyed
+                // while this render ran): nothing safe to traverse.
+                continue;
+            }
             bool inputCanTransform = false;
-            bool inputIsDisabled  =  input->getNode()->isNodeDisabled();
+            bool inputIsDisabled  =  inputNode->isNodeDisabled();
 
             if (!inputIsDisabled) {
-                inputCanTransform = input->getNode()->getCurrentCanTransform();
+                inputCanTransform = inputNode->getCurrentCanTransform();
             }
 
 
             while ( input && (inputCanTransform || inputIsDisabled) ) {
                 //input is either disabled, or identity or can concatenate a transform too
                 if (inputIsDisabled) {
-                    int prefInput;
+                    int prefInput = -1;
                     input = input->getNearestNonDisabled();
-                    prefInput = input ? input->getNode()->getPreferredInput() : -1;
+                    if (input) {
+                        NodePtr nn = input->getNode();
+                        prefInput = (nn && nn->getEffectInstance())
+                                        ? nn->getPreferredInput() : -1;
+                    }
                     if (prefInput == -1) {
                         break;
                     }
@@ -3764,12 +3774,23 @@ EffectInstance::isIdentity_public(bool useIdentityCache, // only set to true whe
     ///EDIT: We now allow isIdentity to be called recursively.
     RECURSIVE_ACTION();
 
+    // The Node may have been torn down while this EffectInstance is still
+    // referenced by a render scheduler. Hold it and report identity with no
+    // pass-through input instead of calling Node accessors on a gone/zombie
+    // Node (clip.ntp crash class).
+    NodePtr node = getNode();
+    if (!node || !node->getEffectInstance()) {
+        *inputNb = -1;
+        *inputTime = time;
+        *inputView = view;
+        return true;
+    }
 
     bool ret = false;
-    RotoDrawableItemPtr rotoItem = getNode()->getAttachedRotoItem();
-    if ( ( rotoItem && !rotoItem->isActivated(time) ) || getNode()->isNodeDisabled() || !getNode()->hasAtLeastOneChannelToProcess() ) {
+    RotoDrawableItemPtr rotoItem = node->getAttachedRotoItem();
+    if ( ( rotoItem && !rotoItem->isActivated(time) ) || node->isNodeDisabled() || !node->hasAtLeastOneChannelToProcess() ) {
         ret = true;
-        *inputNb = getNode()->getPreferredInput();
+        *inputNb = node->getPreferredInput();
         *inputTime = time;
         *inputView = view;
     } else if ( appPTR->isBackground() && (dynamic_cast<DiskCacheNode*>(this) != NULL) ) {
@@ -3843,6 +3864,14 @@ EffectInstance::getRegionOfDefinition_public(U64 hash,
         return eStatusFailed;
     }
 
+    // Node destroyed while this EffectInstance is still referenced (render
+    // scheduler / cache): fail the query instead of calling Node accessors on
+    // a gone/zombie Node.
+    NodePtr rodNode = getNode();
+    if (!rodNode || !rodNode->getEffectInstance()) {
+        return eStatusFailed;
+    }
+
     unsigned int mipmapLevel = scale.toMipmapLevel();
     bool foundInCache = _imp->actionsCache->getRoDResult(hash, time, view, mipmapLevel, rod);
     if (foundInCache) {
@@ -3870,8 +3899,8 @@ EffectInstance::getRegionOfDefinition_public(U64 hash,
             }
         }
 
-        if ( getNode()->isNodeDisabled() ) {
-            NodePtr preferredInput = getNode()->getPreferredInputNode();
+        if ( rodNode->isNodeDisabled() ) {
+            NodePtr preferredInput = rodNode->getPreferredInputNode();
             if (!preferredInput) {
                 return eStatusFailed;
             }
@@ -4255,7 +4284,11 @@ EffectInstance::getComponentsNeededDefault(double time, ViewIdx view,
 {
     *passThroughTime = time;
     *passThroughView = view;
-    *passThroughInputNb = getNode()->getPreferredInput();
+    {
+        NodePtr node = getNode();
+        *passThroughInputNb = (node && node->getEffectInstance())
+                                  ? node->getPreferredInput() : -1;
+    }
     *processAllRequested = false;
 
     {

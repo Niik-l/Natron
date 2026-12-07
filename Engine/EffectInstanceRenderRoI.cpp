@@ -332,6 +332,15 @@ EffectInstance::renderRoI(const RenderRoIArgs & args,
         return _imp->mainInstance->renderRoI(args, outputPlanes);
     }
 
+    // The Node may already be gone (or in the post-destroy zombie state) if
+    // the request outlived a project/graph teardown. Hold it for the call and
+    // abort cleanly: retrying/reporting a failure is safe, dereferencing a
+    // null Node/effect is not.
+    NodePtr thisNode = getNode();
+    if (!thisNode || !thisNode->getEffectInstance()) {
+        return eRenderRoIRetCodeAborted;
+    }
+
     //Create the TLS data for this node if it did not exist yet
     EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
     assert(tls);
@@ -1868,6 +1877,17 @@ EffectInstance::renderRoIInternal(EffectInstance* self,
 {
     EffectInstance::RenderRoIStatusEnum retCode;
 
+    // A render can still be in flight while the project/graph tears its node
+    // down: destroyNode() resets the Node's effect (zombie Node) or drops the
+    // Node entirely, while this EffectInstancePtr keeps `self` alive. Hold the
+    // Node once and bail out instead of calling accessors that dereference a
+    // gone/null effect (the clip.ntp crash was getPreferredInput ->
+    // getNInputs with a null effect).
+    NodePtr renderNode = self->getNode();
+    if (!renderNode || !renderNode->getEffectInstance()) {
+        return eRenderRoIStatusRenderFailed;
+    }
+
     assert( !planesToRender->planes.empty() );
 
     ///Add the window to the project's available formats if the effect is a reader
@@ -1906,7 +1926,7 @@ EffectInstance::renderRoIInternal(EffectInstance* self,
     ///Notify the gui we're rendering
     NotifyRenderingStarted_RAIIPtr renderingNotifier;
     if ( !planesToRender->rectsToRender.empty() ) {
-        renderingNotifier = std::make_shared<NotifyRenderingStarted_RAII>( self->getNode().get() );
+        renderingNotifier = std::make_shared<NotifyRenderingStarted_RAII>( renderNode.get() );
     }
 
 
@@ -1929,7 +1949,7 @@ EffectInstance::renderRoIInternal(EffectInstance* self,
     bool callBegin = false;
 
     /// call beginsequenceRender here if the render is sequential
-    SequentialPreferenceEnum pref = self->getNode()->getCurrentSequentialRenderSupport();
+    SequentialPreferenceEnum pref = renderNode->getCurrentSequentialRenderSupport();
     if ( !self->isWriter() || (pref == eSequentialPreferenceNotSequential) ) {
         callBegin = true;
     }
@@ -1947,7 +1967,7 @@ EffectInstance::renderRoIInternal(EffectInstance* self,
     /*
      * All channels will be taken from this input if some channels are marked to be not processed
      */
-    int preferredInput = self->getNode()->getPreferredInput();
+    int preferredInput = renderNode->getPreferredInput();
     if ( (preferredInput != -1) && self->isInputMask(preferredInput) ) {
         preferredInput = -1;
     }

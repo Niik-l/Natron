@@ -5602,6 +5602,13 @@ Node::isLifetimeActivated(int *firstFrame,
 bool
 Node::isNodeDisabled() const
 {
+    // Post-destroy "zombie" Node (effect already reset while a render thread
+    // still holds it): treat as disabled so consumers skip it instead of
+    // dereferencing a null effect below.
+    if (!_imp->effect) {
+        return true;
+    }
+
     KnobBoolPtr b = _imp->disableNodeKnob.lock();
     bool thisDisabled = b ? b->getValue() : false;
     NodeGroup* isContainerGrp = dynamic_cast<NodeGroup*>( getGroup().get() );

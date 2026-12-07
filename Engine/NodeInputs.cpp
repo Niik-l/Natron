@@ -414,8 +414,14 @@ Node::isInputOnlyAlpha(int inputNb) const
 int
 Node::getNInputs() const
 {
-    ///MT-safe, never changes
-    assert(_imp->effect);
+    ///MT-safe, never changes.
+    ///During async node destruction `doDestroyNodeInternalEnd()` resets
+    ///`_imp->effect` while render threads may still hold this Node (a
+    ///"zombie" Node). Accessors must tolerate that: dereferencing a null
+    ///effect here was the clip.ntp crash (Node::getNInputs <- getPreferredInput).
+    if (!_imp->effect) {
+        return 0;
+    }
 
     return _imp->effect->getNInputs();
 }
@@ -1398,6 +1404,11 @@ Node::getInputNames(std::map<std::string, std::string> & inputNames) const
 int
 Node::getPreferredInputInternal(bool connected) const
 {
+    // Node may be in the post-destroy "zombie" state (effect already reset)
+    // while a render thread still holds it: no inputs are valid then.
+    if (!_imp->effect) {
+        return -1;
+    }
     int nInputs = getNInputs();
 
     if (nInputs == 0) {
