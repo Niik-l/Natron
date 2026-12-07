@@ -3320,6 +3320,48 @@ geoBuildSceneMeshCore(const GeoArchiveRuntime& rt,
         // into the faces as well made the Cycles fallback shader apply the
         // same color twice (base 0.604 x baked 0.604 — bugset #5's
         // single-vs-multi brightness gap on AnimatedMorphCube.glb).
+        // Native instancers: flatten every instance into the merged mesh.
+        // Prototype meshes already carry their prototype-subtree transform
+        // baked in; each instance contributes a copy placed by
+        // instancerWorld * instanceTransform. Without this, single-mesh mode
+        // on a PointInstancer scene found zero mesh ENTRIES and errored with
+        // "no triangle geometry found" even though the file has geometry.
+        struct InstDraw {
+            int meshIndex;
+            float world[16];
+        };
+        std::vector<InstDraw> instDraws;
+        for (std::size_t n = 0; n < data.nodes.size(); ++n) {
+            const GeoArchiveNodeData& nd = data.nodes[n];
+            if (!nd.isInstancer || nd.instancerIndex < 0 ||
+                nd.instancerIndex >= (int)data.instancers.size()) {
+                continue;
+            }
+            const GeoArchiveInstancerData& inst =
+                data.instancers[nd.instancerIndex];
+            float iw[16];
+            rt.worldMatrixAt((int)n, timeEff, fps, 0, iw);
+            for (std::size_t pi = 0; pi < inst.prototypes.size(); ++pi) {
+                const GeoArchiveInstancerPrototype& proto = inst.prototypes[pi];
+                const std::size_t nInst = proto.restTransforms.size() / 16;
+                for (std::size_t t = 0; t < nInst; ++t) {
+                    float w[16];
+                    geoArchiveMatMul(iw, &proto.restTransforms[t * 16], w);
+                    for (std::size_t k = 0; k < proto.meshIndices.size(); ++k) {
+                        const int mi = proto.meshIndices[k];
+                        if (mi < 0 || mi >= (int)st->deformed.size() ||
+                            !st->deformed[mi]) {
+                            continue;
+                        }
+                        InstDraw d;
+                        d.meshIndex = mi;
+                        std::memcpy(d.world, w, sizeof(w));
+                        instDraws.push_back(d);
+                    }
+                }
+            }
+        }
+
         std::vector<int> distinctMats;
         for (std::size_t e = 0; e < meshEntries.size(); ++e) {
             const int nodeIdx = meshEntries[e];
@@ -3327,6 +3369,18 @@ geoBuildSceneMeshCore(const GeoArchiveRuntime& rt,
             const GeoArchiveNodeData& nd = data.nodes[nodeIdx];
             if (nd.meshIndex < 0 || nd.meshIndex >= (int)data.meshes.size()) continue;
             const int mi = data.meshes[nd.meshIndex].materialIndex;
+            if (mi < 0 || mi >= (int)data.materials.size() ||
+                !data.materials[mi].present) {
+                continue;
+            }
+            bool seen = false;
+            for (std::size_t j = 0; j < distinctMats.size(); ++j) {
+                if (distinctMats[j] == mi) { seen = true; break; }
+            }
+            if (!seen) distinctMats.push_back(mi);
+        }
+        for (std::size_t d = 0; d < instDraws.size(); ++d) {
+            const int mi = data.meshes[instDraws[d].meshIndex].materialIndex;
             if (mi < 0 || mi >= (int)data.materials.size() ||
                 !data.materials[mi].present) {
                 continue;
@@ -3367,12 +3421,67 @@ geoBuildSceneMeshCore(const GeoArchiveRuntime& rt,
             totalFaceCounts += src.faceCounts.size();
             if (src.hasUVs && src.texCoordComponents == 2) anyUVs = true;
         }
+        for (std::size_t d = 0; d < instDraws.size(); ++d) {
+            const MeshData& src = *st->deformed[instDraws[d].meshIndex];
+            totalVertexFloats += src.vertices.size();
+            totalFaceIndices += src.faceIndices.size();
+            totalFaceCounts += src.faceCounts.size();
+            if (src.hasUVs && src.texCoordComponents == 2) anyUVs = true;
+        }
         mesh->vertices.reserve(totalVertexFloats);
         mesh->faceIndices.reserve(totalFaceIndices);
         mesh->faceCounts.reserve(totalFaceCounts);
         mesh->faceMaterials.reserve(totalFaceCounts);
         if (anyUVs) mesh->uvs.reserve(totalFaceIndices * 2);
         if (bakeFaceColors) mesh->vertexColors.reserve(totalFaceIndices * 3);
+
+        // Append one evaluated source mesh through `world`, baking its file
+        // material colour onto face corners (when enabled) and recording its
+        // per-face material slot. Shared by mesh entries and instanced copies.
+        auto appendPart = [&](const MeshData& src, const float world[16],
+                              int materialIndex) {
+            float partColor[3] = { -1.f, 0.f, 0.f };
+            if (bakeFaceColors && materialIndex >= 0 &&
+                materialIndex < (int)data.materials.size() &&
+                data.materials[materialIndex].present) {
+                const GeoImportMaterial& m = data.materials[materialIndex];
+                partColor[0] = (float)m.baseColor[0];
+                partColor[1] = (float)m.baseColor[1];
+                partColor[2] = (float)m.baseColor[2];
+            }
+            // Per-face material trace: the merged mesh may span several file
+            // materials - record each face's compressed slot (position+1 in
+            // usedMats, 0 = no material) so Cycles binds one shader per
+            // slot. Faces of parts with no file material get 0.
+            const std::size_t faceStart = mesh->faceCounts.size();
+            appendArchiveMesh(src, world, mesh.get(),
+                              partColor[0] >= 0.f ? partColor : nullptr);
+            const std::size_t faceEnd = mesh->faceCounts.size();
+            if (faceEnd > faceStart) {
+                mesh->faceMaterials.resize(faceEnd, 0);
+                int slot = 0;
+                bool found = false;
+                if (materialIndex >= 0 &&
+                    materialIndex < (int)data.materials.size() &&
+                    data.materials[materialIndex].present) {
+                    for (std::size_t j = 0; j < usedMats.size(); ++j) {
+                        if (usedMats[j] == materialIndex) {
+                            slot = (int)j + 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        usedMats.push_back(materialIndex);
+                        slot = (int)usedMats.size();
+                    }
+                }
+                for (std::size_t f = faceStart; f < faceEnd; ++f) {
+                    mesh->faceMaterials[f] = slot;
+                }
+            }
+        };
+
         for (std::size_t e = 0; e < meshEntries.size(); ++e) {
             // Heavy merged builds report progress/cancel here. The callback is
             // only supplied by loadSceneGeo on the GUI thread; render/frame
@@ -3393,16 +3502,7 @@ geoBuildSceneMeshCore(const GeoArchiveRuntime& rt,
                 !st->deformed[nd.meshIndex]) {
                 continue;
             }
-            float partColor[3] = { -1.f, 0.f, 0.f };
             const GeoArchiveMeshData& md = data.meshes[nd.meshIndex];
-            if (bakeFaceColors &&
-                md.materialIndex >= 0 && md.materialIndex < (int)data.materials.size() &&
-                data.materials[md.materialIndex].present) {
-                const GeoImportMaterial& m = data.materials[md.materialIndex];
-                partColor[0] = (float)m.baseColor[0];
-                partColor[1] = (float)m.baseColor[1];
-                partColor[2] = (float)m.baseColor[2];
-            }
             float world[16];
             rt.worldMatrixAt(nodeIdx, timeEff, fps, 0, world);
             if (std::getenv("NATRON_DEBUG_GEOIO")) {
@@ -3426,43 +3526,31 @@ geoBuildSceneMeshCore(const GeoArchiveRuntime& rt,
                                  (int)(mesh->uvs.size() / 2));
                 }
             }
-            // Per-face material trace: the merged mesh may span several file
-            // materials — record each face's compressed slot (position+1 in
-            // usedMats, 0 = no material) so Cycles binds one shader per
-            // slot. Faces of parts with no file material get 0.
-            const std::size_t faceStart = mesh->faceCounts.size();
-            appendArchiveMesh(*st->deformed[nd.meshIndex], world, mesh.get(),
-                              partColor[0] >= 0.f ? partColor : nullptr);
-            const std::size_t faceEnd = mesh->faceCounts.size();
-            if (faceEnd > faceStart) {
-                mesh->faceMaterials.resize(faceEnd, 0);
-                int slot = 0;
-                bool found = false;
-                if (md.materialIndex >= 0 &&
-                    md.materialIndex < (int)data.materials.size() &&
-                    data.materials[md.materialIndex].present) {
-                    for (std::size_t j = 0; j < usedMats.size(); ++j) {
-                        if (usedMats[j] == md.materialIndex) {
-                            slot = (int)j + 1;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        usedMats.push_back(md.materialIndex);
-                        slot = (int)usedMats.size();
-                    }
-                }
-                for (std::size_t f = faceStart; f < faceEnd; ++f) {
-                    mesh->faceMaterials[f] = slot;
-                }
-            }
+            appendPart(*st->deformed[nd.meshIndex], world, md.materialIndex);
             if (std::getenv("NATRON_DEBUG_GEOIO") && mesh->vertices.size() >= 3) {
                 std::fprintf(stderr,
                              "[GEOIO]   baked v0=(%.4f,%.4f,%.4f)\n",
                              mesh->vertices[0], mesh->vertices[1],
                              mesh->vertices[2]);
             }
+        }
+        // Instanced copies (after the plain mesh entries).
+        for (std::size_t d = 0; d < instDraws.size(); ++d) {
+            if (progress && (d % 128u) == 0) {
+                const double f = totalFaceCounts > 0
+                                     ? (double)mesh->faceCounts.size() / (double)totalFaceCounts
+                                     : 1.0;
+                if (!(*progress)(f)) {
+                    return MeshDataPtr();
+                }
+            }
+            const InstDraw& dr = instDraws[d];
+            if (dr.meshIndex < 0 || dr.meshIndex >= (int)st->deformed.size() ||
+                !st->deformed[dr.meshIndex]) {
+                continue;
+            }
+            appendPart(*st->deformed[dr.meshIndex], dr.world,
+                       data.meshes[dr.meshIndex].materialIndex);
         }
     } else if (chosenIdx - 1 < (int)meshEntries.size()) {
         // Single part.
@@ -3654,7 +3742,39 @@ ReadGeo::loadSceneGeo(const std::string& path, const std::function<bool(double)>
     for (int i = 0; i < (int)data.nodes.size(); ++i) {
         if (data.nodes[i].isMesh) _imp->meshEntries.push_back(i);
     }
-    if (_imp->meshEntries.empty()) {
+    // Native instancers (USD PointInstancer) have no mesh NODES: their
+    // prototype meshes live in meshes[] and are referenced by the instancer.
+    // Single-mesh mode flattens every instance in geoBuildSceneMeshCore, so a
+    // scene can be non-empty even with zero mesh entries (the city test
+    // scene). Count the instance geometry for the heavy-build gate/info.
+    std::size_t instancerCount = 0;
+    std::size_t instanceTotal = 0;
+    std::size_t instVerts = 0;
+    std::size_t instFaces = 0;
+    for (std::size_t i = 0; i < data.nodes.size(); ++i) {
+        const GeoArchiveNodeData& nd = data.nodes[i];
+        if (!nd.isInstancer || nd.instancerIndex < 0 ||
+            nd.instancerIndex >= (int)data.instancers.size()) {
+            continue;
+        }
+        ++instancerCount;
+        const GeoArchiveInstancerData& inst = data.instancers[nd.instancerIndex];
+        for (std::size_t pi = 0; pi < inst.prototypes.size(); ++pi) {
+            const GeoArchiveInstancerPrototype& proto = inst.prototypes[pi];
+            const std::size_t nInst = proto.restTransforms.size() / 16;
+            instanceTotal += nInst;
+            for (std::size_t k = 0; k < proto.meshIndices.size(); ++k) {
+                const int mi = proto.meshIndices[k];
+                if (mi < 0 || mi >= (int)data.meshes.size() ||
+                    !data.meshes[mi].mesh) {
+                    continue;
+                }
+                instVerts += (std::size_t)data.meshes[mi].mesh->numVertices * nInst;
+                instFaces += (std::size_t)data.meshes[mi].mesh->numFaces * nInst;
+            }
+        }
+    }
+    if (_imp->meshEntries.empty() && instancerCount == 0) {
         setPersistentMessage(eMessageTypeError,
             std::string(fmtName) + ": no triangle geometry found in the file");
         return;
@@ -3679,6 +3799,8 @@ ReadGeo::loadSceneGeo(const std::string& path, const std::function<bool(double)>
         totalVerts += md.mesh->numVertices;
         totalFaces += md.mesh->numFaces;
     }
+    totalVerts += instVerts;
+    totalFaces += instFaces;
     const bool heavyMerged = _imp->meshEntries.size() >= 4000 ||
                              totalVerts >= 4000000 ||
                              totalFaces >= 4000000;
@@ -3776,6 +3898,24 @@ ReadGeo::loadSceneGeo(const std::string& path, const std::function<bool(double)>
                 mat = &data.materials[md.materialIndex];
             }
         }
+        // Instancer-only scene: seed the knob mirror from the first
+        // prototype material the same way.
+        for (std::size_t i = 0; i < data.instancers.size() && !mat; ++i) {
+            const GeoArchiveInstancerData& inst = data.instancers[i];
+            for (std::size_t pi = 0; pi < inst.prototypes.size() && !mat; ++pi) {
+                const GeoArchiveInstancerPrototype& proto = inst.prototypes[pi];
+                for (std::size_t k = 0; k < proto.meshIndices.size() && !mat; ++k) {
+                    const int mi = proto.meshIndices[k];
+                    if (mi < 0 || mi >= (int)data.meshes.size()) continue;
+                    const GeoArchiveMeshData& md = data.meshes[mi];
+                    if (md.materialIndex >= 0 &&
+                        md.materialIndex < (int)data.materials.size() &&
+                        data.materials[md.materialIndex].present) {
+                        mat = &data.materials[md.materialIndex];
+                    }
+                }
+            }
+        }
     }
     if (mat && (replacingFile || materialKnobsAtDefaults() || materialKnobsMatchFile(*mat))) {
         // Seed the knob mirror from the file when the file changed, when the
@@ -3799,6 +3939,11 @@ ReadGeo::loadSceneGeo(const std::string& path, const std::function<bool(double)>
     ss << _imp->meshEntries.size() << " parts, "
        << (mesh ? mesh->numVertices : 0) << " verts, "
        << (mesh ? mesh->numFaces : 0) << " faces";
+    if (instancerCount > 0) {
+        ss << " | " << instancerCount << " instancer"
+           << (instancerCount > 1 ? "s" : "") << ", "
+           << instanceTotal << " instances";
+    }
     if (_imp->rt.isFbx) {
         ss << " | FBX";
     } else if (_imp->rt.isUsd) {

@@ -251,6 +251,13 @@ fails — v1 is static); `city` loads 8 prototype meshes + 1 instancer / 40,000 
    `prototype_0/mesh_0` turns only its instances blue (avg R 0.52->0.30, B
    0.29->0.51) and `prototype_1` only its own (G 0.51->0.29); city reports
    `prototypes=8 instances=40000 first='/MediterraneanHills/Buildings/Prototypes/prototype_0'`.
+   **Single-mesh mode** now flattens every instance into the merged mesh
+   (`instancerWorld * instanceTransform` applied per copy; prototype material
+   colors baked as face colors) instead of erroring "no triangle geometry
+   found" when the file has only PointInstancer geometry. Verified: city single
+   mode reports `0 parts, 80360000 verts, 24380000 faces | 1 instancer, 40000
+   instances`, and the 4-instance fixture renders its two red + two green cubes
+   at the authored positions.
 2. ~~`listUsdSceneObjects` (Import Cameras/Lights) still uses tinyusdz~~ **DONE
    2026-12-06**: the helper now emits full `cameras[]`/`lights[]` records (rest world
    matrix with rootMatrix baked, authored-only lens/light values matching the tinyusdz
