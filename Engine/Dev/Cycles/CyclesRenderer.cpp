@@ -1529,7 +1529,8 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
                                      const IntegratorParams* integrator,
                                      MaterialProvider* materialOverride,
                                      const std::set<std::string>* holdoutObjects,
-                                     double lensShiftX, double lensShiftY)
+                                     double lensShiftX, double lensShiftY,
+                                     double nearClip, double farClip)
 {
     if (!_impl->initialized) return;
 
@@ -2031,8 +2032,16 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
 
             cam->set_full_width(_impl->width);
             cam->set_full_height(_impl->height);
-            cam->set_nearclip(0.1f);
-            cam->set_farclip(10000.0f);
+            // Clip planes come from the source CameraProvider (like
+            // ScanlineRender). The old fixed near=0.1 sliced scenes whose
+            // units were re-expressed to small metres (a centimetre-scale USD
+            // assembly renders in a ~2 m extent, so 0.1 m cut a large chunk of
+            // the near field). Fall back only when the values are unusable.
+            const float clipNear = (nearClip > 1e-6) ? (float)nearClip : 0.1f;
+            const float clipFar = (farClip > (double)clipNear * 1.001)
+                                      ? (float)farClip : 10000.0f;
+            cam->set_nearclip(clipNear);
+            cam->set_farclip(clipFar);
 
             // Depth of Field: the thin lens, or a real lens traced in the camera
             ccl::array<float> lensRows;
@@ -4088,13 +4097,15 @@ CyclesRenderer::renderToBufferWithCamera(const SceneGraph& sg,
                                           int deepMaxSamples,
                                           float deepMergeThreshold,
                                           float deepAlphaMergeThreshold,
-                                          double lensShiftX, double lensShiftY)
+                                          double lensShiftX, double lensShiftY,
+                                          double nearClip, double farClip)
 {
     initialize(width, height, samples);
     syncSceneWithCamera(sg, camTX, camTY, camTZ, camRX, camRY, camRZ,
                         focalLength, hAperture, vAperture, time,
                         std::vector<std::string>(), nullptr, nullptr, nullptr, nullptr,
-                        nullptr, nullptr, nullptr, lensShiftX, lensShiftY);
+                        nullptr, nullptr, nullptr, lensShiftX, lensShiftY,
+                        nearClip, farClip);
 
     // Deep output: enable the film-side kernel feature and install the deep
     // driver BEFORE the render starts — PathTrace::render() syncs the deep
@@ -4194,7 +4205,8 @@ CyclesRenderer::renderToBufferWithCameraMultiPass(const SceneGraph& sg,
                                                    int deepMaxSamples,
                                                    float deepMergeThreshold,
                                                    float deepAlphaMergeThreshold,
-                                                   double lensShiftX, double lensShiftY)
+                                                   double lensShiftX, double lensShiftY,
+                                                   double nearClip, double farClip)
 {
     initialize(width, height, samples);
 
@@ -4291,7 +4303,8 @@ CyclesRenderer::renderToBufferWithCameraMultiPass(const SceneGraph& sg,
     syncSceneWithCamera(sg, camTX, camTY, camTZ, camRX, camRY, camRZ,
                         focalLength, hAperture, vAperture, time, effectiveRequested,
                         visibilityMap, activeLights, dof, motionBlur, integrator,
-                        materialOverride, holdoutObjects, lensShiftX, lensShiftY);
+                        materialOverride, holdoutObjects, lensShiftX, lensShiftY,
+                        nearClip, farClip);
 
     // Build the full list of pass names for the output driver.
     // This includes the requested standard passes plus any light group Combined passes.
@@ -4558,7 +4571,8 @@ CyclesRenderer::renderToBufferWithCameraMultiPass(const SceneGraph& sg,
         syncSceneWithCamera(sg, camTX, camTY, camTZ, camRX, camRY, camRZ,
                         focalLength, hAperture, vAperture, time, mattePasses,
                         visibilityMap, activeLights, dof, motionBlur, integrator,
-                        materialOverride, holdoutObjects, lensShiftX, lensShiftY);
+                        materialOverride, holdoutObjects, lensShiftX, lensShiftY,
+                        nearClip, farClip);
 
         std::map<std::string, std::vector<float>> matteBuffers;
         std::vector<std::string> matteAll;

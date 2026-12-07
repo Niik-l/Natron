@@ -152,6 +152,7 @@ struct CyclesPassPrepared
     double camRX = 0.0,  camRY = 0.0,  camRZ = 0.0;
     double camFL = 50.0, camHA = 24.576, camVA = 18.672;
     double camShiftX = 0.0, camShiftY = 0.0;   // normalized lens shift
+    double camNear = 0.1, camFar = 10000.0;    // camera clip planes
     bool   cameraResolved = false;
 
     // CyclesRenderPass node found while walking input 1 (if any). Callers that

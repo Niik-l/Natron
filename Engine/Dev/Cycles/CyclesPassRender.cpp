@@ -239,6 +239,8 @@ prepareCyclesPasses(EffectInstance*           effect,
         out.camVA = cam->getCameraVAperture(req.time);
         out.camShiftX = cam->getCameraLensShiftX(req.time);
         out.camShiftY = cam->getCameraLensShiftY(req.time);
+        out.camNear = cam->getCameraNear(req.time);
+        out.camFar = cam->getCameraFar(req.time);
         out.cameraResolved = true;
     }
 
@@ -301,7 +303,8 @@ executeCyclesPasses(CyclesRenderer&            renderer,
         req.deepMaxSamples,
         req.deepMergeThreshold,
         req.deepAlphaMergeThreshold,
-        prepared.camShiftX, prepared.camShiftY);
+        prepared.camShiftX, prepared.camShiftY,
+        prepared.camNear, prepared.camFar);
     if (ok && req.outCryptoManifests) {
         *req.outCryptoManifests = renderer.getCryptomatteManifests();
     }
