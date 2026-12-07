@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -453,7 +454,10 @@ GeoArchiveRuntime::ensureFrameState(double fps, int key) const
         }
     } else if (isUsd) {
         std::string err;
-        if (!evaluateUsdArchiveFrame(usdStage, data, srcTime, *st, err, &ovr)) {
+        const bool ok = usdStage
+            ? evaluateUsdArchiveFrame(usdStage, data, srcTime, *st, err, &ovr)
+            : evaluateUsdNeutralArchiveFrame(data, srcTime, *st, err, &ovr);
+        if (!ok) {
             // Evaluation failure: identity locals + rest meshes — never a
             // half-evaluated scene.
             st->nodeLocals.assign(data.nodes.size() * 16, 0.0f);
@@ -590,9 +594,20 @@ GeoArchiveRuntime::worldMatrixAt(int nodeIdx, double time, double fps,
 }
 
 bool
-GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::string& err)
+GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::string& err,
+                            const std::function<bool(double)>* progress)
 {
+    const bool dbgT = (std::getenv("NATRON_DEBUG_GEOIO") != NULL);
+    const std::chrono::steady_clock::time_point tStart =
+        std::chrono::steady_clock::now();
+    auto stamp = [dbgT, tStart](const char* what) {
+        if (!dbgT) return;
+        const std::chrono::duration<double> d =
+            std::chrono::steady_clock::now() - tStart;
+        std::fprintf(stderr, "[GEOIO] rt %-14s %.3fs\n", what, d.count());
+    };
     clear();
+    stamp("clear");
 
     // Format dispatch on the lowercase extension.
     std::string ext;
@@ -616,8 +631,14 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
         // and as the fallback when the helper is missing/fails.
         if (usdOpenUsdHelperEnabled()) {
             std::string helperErr;
-            data = loadUsdArchiveViaOpenUsdHelper(path, helperErr);
+            data = loadUsdArchiveViaOpenUsdHelper(path, helperErr, progress);
             if (!data.ok) {
+                // A user cancellation is not a helper failure: never fall back
+                // to the (also blocking) tinyusdz parse.
+                if (helperErr == "cancelled") {
+                    err = "cancelled";
+                    return false;
+                }
                 if (std::getenv("NATRON_DEBUG_GEOIO") && !helperErr.empty()) {
                     std::fprintf(stderr, "[GEOIO] OpenUSD helper unavailable, "
                                          "falling back to tinyusdz: %s\n",
@@ -634,6 +655,7 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
         return false;
     }
 
+    stamp("dispatch");
     if (!data.ok) {
         err = data.error.empty() ? std::string("The file could not be parsed.") : data.error;
         return false;
@@ -645,6 +667,7 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
             if (md.mesh) reverseMeshWinding(*md.mesh);
         }
     }
+    stamp("reverse");
 
     // Animation detection: glTF channel bindings (TRS or morph weights),
     // skinned payloads, or an FBX file with an animation stack (FBX marks
@@ -666,6 +689,7 @@ GeoArchiveRuntime::loadFile(const std::string& path, bool reverseWinding, std::s
     hasAnimation = anyAnimated;
     animTimeBegin = data.animTimeBegin;
     animTimeEnd = data.animTimeEnd;
+    stamp("anim");
 
     // Geometry-loader diagnostics: root normalization presence is the #1
     // suspect for "everything renders giant/black" — dump it at load.

@@ -1709,6 +1709,11 @@ struct GeoData {
     float localMatrix[16];
     ImagePtr texImg;
 
+    // Native instancers: N column-major instance-local transforms (N*16). When
+    // non-empty the same geometry (verts/triIndices) is drawn once per entry
+    // (world = localMatrix * instanceTransform), sharing the VBO upload.
+    std::vector<float> instanceTransforms;
+
     // Phase 3 GLSL/MRT extensions. Empty / identity for fixed-function path.
     // Phase 3D populates these for the Normal / Pref / Velocity AOVs:
     //   normals          — object-space per-vertex normals (xyz interleaved)
@@ -2363,6 +2368,45 @@ extractGeometries(EffectInstancePtr effect, double time, ViewIdx view, std::vect
 
         const int count = abcArchive->getSceneNodeCount();
         for (int i = 0; i < count; ++i) {
+            // Native instancer: emit one GeoData per prototype mesh, carrying the
+            // prototype group's instance transforms; the draw shares the VBO.
+            if (abcArchive->isInstancerAt(i)) {
+                GeoArchiveInstancerData inst;
+                if (!abcArchive->getInstancerAt(i, inst)) continue;
+                float iw[16];
+                if (!abcArchive->getEntryWorldMatrix(i, time, iw)) continue;
+                for (std::size_t pi = 0; pi < inst.prototypes.size(); ++pi) {
+                    const GeoArchiveInstancerPrototype& proto = inst.prototypes[pi];
+                    for (std::size_t mi = 0; mi < proto.meshIndices.size(); ++mi) {
+                        MeshDataPtr mesh = abcArchive->getMeshDataByMeshIndex(proto.meshIndices[mi], time);
+                        if (!mesh || mesh->numVertices == 0) continue;
+                        GeoData g;
+                        std::memcpy(g.localMatrix, iw, sizeof(iw));
+                        g.verts = mesh->vertices;
+                        fanTriangulate(mesh->faceIndices, mesh->faceCounts, g.triIndices);
+                        const int nv = (int)(g.verts.size() / 3);
+                        computeVertexNormalsFromTris(g.verts, g.triIndices, g.normals);
+                        g.uvs.assign(nv * 2, 0.5f);
+                        if (mesh->hasUVs && mesh->uvs.size() == mesh->faceIndices.size() * 2) {
+                            std::vector<char> set((size_t)nv, 0);
+                            for (size_t k = 0; k < mesh->faceIndices.size(); ++k) {
+                                const int v = mesh->faceIndices[k];
+                                if (v >= 0 && v < nv && !set[v]) {
+                                    g.uvs[v * 2 + 0] = mesh->uvs[k * 2 + 0];
+                                    g.uvs[v * 2 + 1] = mesh->uvs[k * 2 + 1];
+                                    set[v] = 1;
+                                }
+                            }
+                        }
+                        g.instanceTransforms = proto.restTransforms;
+                        g.texImg = sharedTex;
+                        stampProjector(g);
+                        out.push_back(g);
+                    }
+                }
+                continue;
+            }
+
             MeshDataPtr mesh = abcArchive->getMeshDataAt(i, time);
             if (!mesh || mesh->numVertices == 0) continue;
 
@@ -2708,7 +2752,42 @@ renderGeoObjectGlsl(const GeoData& geo, GLuint program,
     if (locOccMode >= 0)        glUniform1i(locOccMode, occUniform);
     if (locOccDepth >= 0)       glUniform1i(locOccDepth, 5);
 
-    if (shadingMode == 2) {
+    if (!geo.instanceTransforms.empty()) {
+        // Native instancer: same VBO/IBO, one draw per instance transform.
+        const std::size_t nInst = geo.instanceTransforms.size() / 16;
+        for (std::size_t ii = 0; ii < nInst; ++ii) {
+            float world[16];
+            mat4Mul(world, geo.localMatrix, &geo.instanceTransforms[ii * 16]);
+            float imvp[16];
+            mat4Mul(imvp, projViewMatrix, world);
+            float iprevMvp[16];
+            mat4Mul(iprevMvp, prevProjViewMatrix, world);
+            float inormalMat[9] = { 1, 0, 0,  0, 1, 0,  0, 0, 1 };
+            {
+                float m3[16] = {
+                    world[0], world[1], world[2], 0,
+                    world[4], world[5], world[6], 0,
+                    world[8], world[9], world[10], 0,
+                    0, 0, 0, 1
+                };
+                float inv[16];
+                if (mat4Invert(inv, m3)) {
+                    inormalMat[0] = inv[0];  inormalMat[1] = inv[4];  inormalMat[2] = inv[8];
+                    inormalMat[3] = inv[1];  inormalMat[4] = inv[5];  inormalMat[5] = inv[9];
+                    inormalMat[6] = inv[2];  inormalMat[7] = inv[6];  inormalMat[8] = inv[10];
+                }
+            }
+            if (locMvp >= 0)          glUniformMatrix4fv(locMvp, 1, GL_FALSE, imvp);
+            if (locPrevMvp >= 0)      glUniformMatrix4fv(locPrevMvp, 1, GL_FALSE, iprevMvp);
+            if (locLocalMatrix >= 0)  glUniformMatrix4fv(locLocalMatrix, 1, GL_FALSE, world);
+            if (locNormalMat >= 0)    glUniformMatrix3fv(locNormalMat, 1, GL_FALSE, inormalMat);
+            if (shadingMode == 2) {
+                glDrawElements(GL_LINES, (GLsizei)wireIndices.size(), GL_UNSIGNED_INT, 0);
+            } else {
+                glDrawElements(GL_TRIANGLES, numTris * 3, GL_UNSIGNED_INT, 0);
+            }
+        }
+    } else if (shadingMode == 2) {
         glDrawElements(GL_LINES, (GLsizei)wireIndices.size(), GL_UNSIGNED_INT, 0);
     } else {
         glDrawElements(GL_TRIANGLES, numTris * 3, GL_UNSIGNED_INT, 0);

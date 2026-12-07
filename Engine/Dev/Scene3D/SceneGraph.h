@@ -28,6 +28,7 @@
 
 #include <cmath>
 #include <string>
+#include <map>
 #include <vector>
 
 #include "../../EngineFwd.h"
@@ -52,7 +53,10 @@ enum SceneNodeType {
     eSceneNodeLight,
     eSceneNodeTransform,
     eSceneNodePath,         // Path3D rail: control points are world space, local = identity
-    eSceneNodeSplats        // ReadSplats: Gaussian splat scene, local = the node's own transform
+    eSceneNodeSplats,       // ReadSplats: Gaussian splat scene, local = the node's own transform
+    eSceneNodeInstancer     // Native instancer (UsdGeom.PointInstancer): prototype meshes
+                            // + per-instance transforms queried from ArchiveProvider
+                            // (archiveEntryIdx identifies the instancer entry).
 };
 
 /**
@@ -110,16 +114,26 @@ struct SceneNode {
     // handle sits on the pivot.
     float pivot[3];
 
+    // Local-space AABB of meshData, filled by SceneGraph::rebuild (cached by
+    // pointer + version). Lets the pivot pass and the viewport proxy work from
+    // 8 corners instead of scanning every vertex each paint.
+    bool hasBounds;
+    float boundsMin[3];
+    float boundsMax[3];
+
     SceneNode()
         : type(eSceneNodeGroup)
         , parentIndex(-1)
         , subIndex(-1)
         , visible(true)
         , archiveEntryIdx(-1)
+        , hasBounds(false)
     {
         setIdentity(localMatrix);
         setIdentity(worldMatrix);
         pivot[0] = pivot[1] = pivot[2] = 0.0f;
+        boundsMin[0] = boundsMin[1] = boundsMin[2] = 0.0f;
+        boundsMax[0] = boundsMax[1] = boundsMax[2] = 0.0f;
     }
 
     static void setIdentity(float m[16])
@@ -195,6 +209,17 @@ private:
 
     void computeWorldTransforms();
     void computeWorldRecursive(int nodeIdx);
+
+    // Cached local AABB per MeshData (pointer + version). Bounded: the cache is
+    // cleared if it grows past a large cap (per-frame baked meshes allocate new
+    // pointers).
+    struct CachedBounds {
+        unsigned long long version;
+        float mn[3];
+        float mx[3];
+    };
+    std::map<const MeshData*, CachedBounds> _boundsCache;
+    bool getMeshBounds(const MeshDataPtr& mesh, float mn[3], float mx[3]);
 
     std::vector<SceneNode> _nodes;
     std::vector<int> _rootIndices;

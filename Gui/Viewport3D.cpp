@@ -23,6 +23,7 @@
 
 #include "Viewport3D.h"
 
+#include <chrono>
 #include <cmath>
 #include <cfloat>
 #include <cstring>
@@ -113,7 +114,7 @@ CLANG_DIAG_ON(uninitialized)
 
 
 // ============================================================================
-// Section 1: Demo math functions — copied VERBATIM from ImGuizmo/example/main.cpp
+// Section 1: Demo math functions â€” copied VERBATIM from ImGuizmo/example/main.cpp
 // ============================================================================
 
 static void Cross(const float* a, const float* b, float* r)
@@ -141,12 +142,12 @@ static void Normalize(const float* a, float* r)
 // top-right-behind-camera, same as Maya's default headlight).
 //
 // Two flavors:
-//   ViewportLitFromVertexNormals — preferred when the geometry carries
+//   ViewportLitFromVertexNormals â€” preferred when the geometry carries
 //     per-vertex normals (Sphere3D / Card3D / Cube3D / Cylinder3D). The
 //     averaged local normal is transformed into eye space via the upper-left
 //     3x3 of the modelview matrix. Winding-agnostic since we use the supplied
 //     normals directly, not a cross product.
-//   ViewportLitFromVerts — fallback for ReadGeo / Alembic where we don't have
+//   ViewportLitFromVerts â€” fallback for ReadGeo / Alembic where we don't have
 //     vertex normals. Cross product of (b-a) x (c-a) gives the face normal
 //     assuming CCW-from-outside winding (the Maya/Houdini/Blender default
 //     that exporters typically produce).
@@ -274,7 +275,7 @@ static void LookAt(const float* eye, const float* at, const float* up, float* m1
    m16[15] = 1.0f;
 }
 
-// Matrix multiply — copied from ImGuizmo.cpp line 78
+// Matrix multiply â€” copied from ImGuizmo.cpp line 78
 static void FPU_MatrixF_x_MatrixF(const float* a, const float* b, float* r)
 {
    r[0] = a[0] * b[0] + a[1] * b[4] + a[2] * b[8] + a[3] * b[12];
@@ -300,7 +301,7 @@ static void FPU_MatrixF_x_MatrixF(const float* a, const float* b, float* r)
 
 
 // ============================================================================
-// Section 2: Minimal ImGui OpenGL2 renderer — copied from existing Viewport3D.cpp
+// Section 2: Minimal ImGui OpenGL2 renderer â€” copied from existing Viewport3D.cpp
 // ============================================================================
 
 static GLuint g_DevImGuiFontTexture = 0;
@@ -436,7 +437,7 @@ NATRON_NAMESPACE_ENTER
 // borderColor (RGBA, optional): when either wrap mode is GL_CLAMP_TO_BORDER, texels
 // sampled outside [0,1] return this colour. Used by Project3D "crop to frame": the
 // plate maps to [0,1], so outside the camera frustum we return an opaque base-grey
-// instead of smearing the plate's edge pixels — the geo keeps its normal shading there.
+// instead of smearing the plate's edge pixels â€” the geo keeps its normal shading there.
 static void
 uploadPreviewTextureSRGB(const float* pixels, int w, int h, GLint wrapS, GLint wrapT,
                          const float* borderColor = NULL)
@@ -576,16 +577,16 @@ findUVProjectForGeo(GuiAppInstance* app, const NodePtr& geoNode)
 
 // Borders for the Project3D viewport projection, sampled outside the plate frame [0,1] (and
 // on culled back-faces in front/back mode, where the STW is pushed out of range):
-//   * CROP ON  â†’ fully transparent: the existing alpha blend makes those fragments contribute
+//   * CROP ON  Ã¢â€ â€™ fully transparent: the existing alpha blend makes those fragments contribute
 //     nothing, so the geo is cropped away there (background/grid shows through), matching Nuke.
-//   * CROP OFF (project-on cull only) â†’ opaque base-grey: the geo stays visible, just unprojected.
+//   * CROP OFF (project-on cull only) Ã¢â€ â€™ opaque base-grey: the geo stays visible, just unprojected.
 static const float kProject3DBorderClear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 static const float kProject3DBorderGrey[4]  = { 0.45f, 0.45f, 0.45f, 1.0f };
 
 // True if vertex `idx`'s Project3D projection lands inside the plate frame [0,1] (and in front
 // of the projector). projSTW holds (s*w, t*w, w) per vertex; project-on-culled verts were
 // pushed to a (2,2,1) out-of-range value upstream, so this also rejects them. Used to crop the
-// wireframe to the projected region (only meaningful when Crop is on — see callers).
+// wireframe to the projected region (only meaningful when Crop is on â€” see callers).
 static inline bool
 project3DVertVisible(const std::vector<float>& projSTW, int idx)
 {
@@ -649,7 +650,7 @@ computeMeshVertexNormals(const std::vector<float>& verts,
 }
 
 // Resolve the Project3D previewed in the 3D viewport from a geo's material. A Project3D
-// projects directly; a MergeMat resolves to its FOREGROUND (A, then B) Project3D — the
+// projects directly; a MergeMat resolves to its FOREGROUND (A, then B) Project3D â€” the
 // fixed-function viewport can't composite layers like ScanlineRender, so it previews the
 // top projection with full settings (crop/alpha/project-on) instead of breaking. The full
 // layered composite is shown in the render; a multi-pass viewport preview is a future step.
@@ -669,7 +670,7 @@ resolveViewportProject3D(MaterialProvider* mat)
 // or several (MergeMat tree); the geo draw paints them back-to-front with alpha blending so
 // they composite, mirroring the ScanlineRender shader's per-fragment compositing.
 struct Project3DLayer {
-    const float* texPixels;          // plate pixels (in the Project3D's CachedTexture — kept alive by it)
+    const float* texPixels;          // plate pixels (in the Project3D's CachedTexture â€” kept alive by it)
     int texW, texH;
     std::vector<float> projSTW;      // per-vertex (s*w, t*w, w)
     const float* borderColor;        // clear (crop) / grey (project-on cull, no crop) / NULL (smear)
@@ -750,7 +751,7 @@ computeProject3DLayer(Project3D* p3d,
 }
 
 // Append projection layers (back-to-front) for a material `mat` to `out` (cap 4, like the
-// renderer). Project3D â†’ one layer; MergeMat â†’ background (B) first, then foreground (A) over
+// renderer). Project3D Ã¢â€ â€™ one layer; MergeMat Ã¢â€ â€™ background (B) first, then foreground (A) over
 // it with the MergeMat's operation. Mirrors ScanlineRender's flattenMaterialLayers.
 static void
 buildProject3DLayers(MaterialProvider* mat,
@@ -811,7 +812,7 @@ applyProject3DToGeo(const EffectInstancePtr& geoEffect,
 }
 
 // ============================================================================
-// Section 3: Private struct — demo-style camera + ImGuizmo state
+// Section 3: Private struct â€” demo-style camera + ImGuizmo state
 // ============================================================================
 
 // Cached coarse density lattice for a ReadVDB viewport splat preview. Sampling a
@@ -826,6 +827,129 @@ struct VdbSplatCache
     std::vector<float> density;   // normalized [0,1], nx*ny*nz (z*ny*nx + y*nx + x)
     std::vector<float> fire;      // normalized [0,1] flames/temp; empty for pure smoke
 };
+
+// Retained GPU buffers for one MeshData. Built once (versioned) and drawn with
+// glDrawElements; replaces the immediate-mode path for large scenes. The AABB
+// proxy is gone: dense scenes now draw their real geometry.
+struct GpuMeshBuffers
+{
+    GLuint vbo = 0;          // positions (float3)
+    GLuint nbo = 0;          // normals   (float3)
+    GLuint ibo = 0;          // triangle indices (uint32)
+    GLsizei indexCount = 0;
+    std::size_t vertexCount = 0;
+    unsigned long long version = 0;
+    int lastUsedSerial = -1;
+    bool valid = false;
+
+    ~GpuMeshBuffers() {}
+};
+
+static void
+deleteGpuMeshBuffers(GpuMeshBuffers& g)
+{
+    if (g.vbo) glDeleteBuffers(1, &g.vbo);
+    if (g.nbo) glDeleteBuffers(1, &g.nbo);
+    if (g.ibo) glDeleteBuffers(1, &g.ibo);
+    g = GpuMeshBuffers();
+}
+
+static bool
+buildGpuMeshBuffers(const MeshData& m, GpuMeshBuffers& g)
+{
+    if (m.numVertices == 0 || m.faceIndices.empty() || m.faceCounts.empty()) {
+        return false;
+    }
+    if (m.vertices.size() < (std::size_t)m.numVertices * 3) return false;
+
+    std::vector<unsigned int> tris;
+    tris.reserve(m.faceIndices.size());
+    std::size_t off = 0;
+    const unsigned int nv = (unsigned int)m.numVertices;
+    for (std::size_t f = 0; f < m.faceCounts.size(); ++f) {
+        const int c = m.faceCounts[f];
+        if (c < 3) {
+            off += (std::size_t)(c > 0 ? c : 0);
+            continue;
+        }
+        if (off + (std::size_t)c > m.faceIndices.size()) break;
+        for (int t = 1; t < c - 1; ++t) {
+            const unsigned int a = (unsigned int)m.faceIndices[off];
+            const unsigned int b = (unsigned int)m.faceIndices[off + t];
+            const unsigned int d = (unsigned int)m.faceIndices[off + t + 1];
+            if (a < nv && b < nv && d < nv) {
+                tris.push_back(a);
+                tris.push_back(b);
+                tris.push_back(d);
+            }
+        }
+        off += (std::size_t)c;
+    }
+    if (tris.empty()) return false;
+
+    std::vector<float> nrm((std::size_t)m.numVertices * 3, 0.0f);
+    for (std::size_t i = 0; i + 2 < tris.size(); i += 3) {
+        const unsigned int i0 = tris[i], i1 = tris[i + 1], i2 = tris[i + 2];
+        const float* p0 = &m.vertices[(std::size_t)i0 * 3];
+        const float* p1 = &m.vertices[(std::size_t)i1 * 3];
+        const float* p2 = &m.vertices[(std::size_t)i2 * 3];
+        const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+        const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+        const float nx = uy * vz - uz * vy;
+        const float ny = uz * vx - ux * vz;
+        const float nz = ux * vy - uy * vx;
+        for (int k = 0; k < 3; ++k) {
+            const unsigned int vi = tris[i + (std::size_t)k];
+            nrm[(std::size_t)vi * 3 + 0] += nx;
+            nrm[(std::size_t)vi * 3 + 1] += ny;
+            nrm[(std::size_t)vi * 3 + 2] += nz;
+        }
+    }
+    for (std::size_t v = 0; v < (std::size_t)m.numVertices; ++v) {
+        float* n = &nrm[v * 3];
+        const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (len > 1e-12f) {
+            const float il = 1.0f / len;
+            n[0] *= il; n[1] *= il; n[2] *= il;
+        } else {
+            n[0] = 0.0f; n[1] = 0.0f; n[2] = 1.0f;
+        }
+    }
+
+    while (glGetError() != GL_NO_ERROR) {}
+    glGenBuffers(1, &g.vbo);
+    glGenBuffers(1, &g.nbo);
+    glGenBuffers(1, &g.ibo);
+    if (!g.vbo || !g.nbo || !g.ibo) {
+        deleteGpuMeshBuffers(g);
+        return false;
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
+    glBufferData(GL_ARRAY_BUFFER,
+                 (GLsizeiptr)(m.vertices.size() * sizeof(float)),
+                 m.vertices.data(), GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, g.nbo);
+    glBufferData(GL_ARRAY_BUFFER,
+                 (GLsizeiptr)(nrm.size() * sizeof(float)),
+                 nrm.data(), GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                 (GLsizeiptr)(tris.size() * sizeof(unsigned int)),
+                 tris.data(), GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    if (glGetError() != GL_NO_ERROR) {
+        deleteGpuMeshBuffers(g);
+        return false;
+    }
+
+    g.indexCount = (GLsizei)tris.size();
+    g.vertexCount = (std::size_t)m.numVertices;
+    g.version = m.version;
+    g.lastUsedSerial = -1;
+    g.valid = true;
+    return true;
+}
 
 struct Viewport3DPrivate
 {
@@ -842,7 +966,7 @@ struct Viewport3DPrivate
     bool imguiInitialized;
     // This widget's own ImGui context. ImGui keeps ONE global current context,
     // so with two Viewport3Ds open the second CreateContext() silently made both
-    // widgets share it — each overwriting the other's DisplaySize/MousePos every
+    // widgets share it â€” each overwriting the other's DisplaySize/MousePos every
     // repaint. Kept per widget and made current before any ImGui/ImGuizmo call.
     ImGuiContext* imguiCtx;
     ImGuizmo::OPERATION imguizmoOp;
@@ -876,12 +1000,12 @@ struct Viewport3DPrivate
     // Toggle from the Grid button in Viewport3DTab. Default visible.
     bool showGrid;
 
-    // Viewport shading style — driven by the Shading dropdown in Viewport3DTab.
+    // Viewport shading style â€” driven by the Shading dropdown in Viewport3DTab.
     // Default Shaded+Wire so meshes show solid grey + edges (Maya-like) while
     // shapes carrying textures still display them.
     Viewport3D::ShadingMode shadingMode;
 
-    // Right-click context menu — track the press position so we only show the
+    // Right-click context menu â€” track the press position so we only show the
     // menu when the user releases without dragging (otherwise right-drag for
     // zoom/navigation would constantly trigger the menu). Threshold checked
     // in mouseReleaseEvent.
@@ -889,7 +1013,7 @@ struct Viewport3DPrivate
     bool rightPressWasNav = false;   // the RMB press mapped to a navigation action: never show the Blast menu on release
     int rightPressX, rightPressY;
 
-    // "Look Through" — when set, the viewport view+projection matrices come
+    // "Look Through" â€” when set, the viewport view+projection matrices come
     // from this Camera3D / ReadAlembicCamera instead of the orbit camera.
     // Same math helpers as ScanlineRender (CameraMath::composeProjectionMatrix
     // + RotationConventions::composeInverse), so wireframes match the actual
@@ -923,6 +1047,19 @@ struct Viewport3DPrivate
 
     // Scene graph (rebuilt each frame)
     SceneGraph sceneGraph;
+
+    // Large-scene display budget. Above the proxy budget the viewport draws
+    // cached AABB proxies instead of every mesh (MooreLane: 10.6M faces), and
+    // above the edge budget it skips the wire-overlay edge build. Both keep
+    // paint/navigation responsive and the UI thread free.
+    static const std::size_t kMeshFastPathTriBudget = 2500000;
+    static const std::size_t kMeshEdgeTriBudget = 1500000;
+    std::size_t totalMeshFaces = 0;
+    bool meshFastPath = false;          // true = use the retained GPU fast path
+    bool edgeBuildAllowed = true;
+    std::map<const MeshData*, GpuMeshBuffers> meshGpuCache;
+    std::size_t lastBudgetFaces = (std::size_t)-1;
+    int vboBuildCount = 0;   // diagnostics: VBO builds since the last paint
 
     // GL preview textures reused across paints (see bindPreviewTextureCached).
     mutable PreviewGlTextureCache previewGlTextures;
@@ -1042,7 +1179,7 @@ Viewport3D::onViewport3DSettingsChanged()
 }
 
 // Which viewport currently drives the shared ImGuizmo state. See the comment at
-// the Manipulate call in paintGL — ImGuizmo's context is a file-static, so two
+// the Manipulate call in paintGL â€” ImGuizmo's context is a file-static, so two
 // viewports manipulating at once corrupt each other's drag.
 Viewport3D* Viewport3D::s_gizmoOwner = NULL;
 
@@ -1111,7 +1248,7 @@ Viewport3D::initializeGL()
     glEnable(GL_POINT_SMOOTH);
 
     // Initialize ImGui + ImGuizmo.
-    // The ImGui *context* is CPU-side state — create it once for this widget.
+    // The ImGui *context* is CPU-side state â€” create it once for this widget.
     if (!_imp->imguiInitialized) {
         _imp->imguiCtx = ImGui::CreateContext();
         ImGui::SetCurrentContext(_imp->imguiCtx);
@@ -1126,7 +1263,7 @@ Viewport3D::initializeGL()
     // The font texture is a GL resource. QOpenGLWidget calls initializeGL again
     // whenever its GL context is recreated (e.g. when the widget is reparented
     // during a workspace/layout restore). The previous handle belongs to the now
-    // destroyed context, so delete it and rebuild against the current context —
+    // destroyed context, so delete it and rebuild against the current context â€”
     // otherwise paintGL binds a stale texture and crashes (masked by NDEBUG).
     if (g_DevImGuiFontTexture) {
         glDeleteTextures(1, &g_DevImGuiFontTexture);
@@ -1283,7 +1420,7 @@ Viewport3D::initializeGL()
     }
 
     // On-demand rendering: no auto-refresh timer. The viewport repaints only when
-    // something requests it — Gui::redrawAllViewers() (knob/graph changes, same path
+    // something requests it â€” Gui::redrawAllViewers() (knob/graph changes, same path
     // the 2D viewers use), frame changes, camera navigation, or the Refresh button.
 }
 
@@ -1298,7 +1435,7 @@ Viewport3D::resizeGL(int w, int h)
 
 
 // ============================================================================
-// Section 5: paintGL — THE CRITICAL PART
+// Section 5: paintGL â€” THE CRITICAL PART
 // ============================================================================
 
 // Helper: read T/R/S from a node's knobs
@@ -1367,14 +1504,14 @@ static void readTRSFromNode(NATRON_NAMESPACE::EffectInstancePtr effect,
 }
 
 // ==================== Look-through camera edit helpers ====================
-// When the viewport is looking through a Camera3D (NOT a ReadAlembicCamera —
+// When the viewport is looking through a Camera3D (NOT a ReadAlembicCamera â€”
 // .abc cameras get overwritten every frame so editing them is pointless), the
 // orbit / pan / dolly drag interactions write directly to that camera's
 // translateX/Y/Z and rotateX/Y/Z knobs. ReadAlembicCamera drags are ignored.
 
 // Returns the look-through camera as a Camera3DNode (writable), or nullptr.
 // All these helpers live in the file's existing NATRON_NAMESPACE block.
-// True when a node's transform is locked — either via a "lockTransform" bool
+// True when a node's transform is locked â€” either via a "lockTransform" bool
 // knob (Camera3D Lock Transform, and any future node using the same
 // convention) or via a user-level per-knob lock (right-click -> Lock
 // Parameter) on any of its TRS knobs.
@@ -1477,12 +1614,12 @@ eulerFromLookAt(const float pos[3], const float pivot[3],
     };
     double rlen = std::sqrt(right[0]*right[0] + right[1]*right[1] + right[2]*right[2]);
     if (rlen < 1e-6) {
-        // Camera looking straight up/down — pick X as right
+        // Camera looking straight up/down â€” pick X as right
         right[0] = 1; right[1] = 0; right[2] = 0;
     } else {
         right[0] /= rlen; right[1] /= rlen; right[2] /= rlen;
     }
-    // up = cross(right, fwd) — orthogonal to both
+    // up = cross(right, fwd) â€” orthogonal to both
     double up[3] = {
         right[1]*fwd[2] - right[2]*fwd[1],
         right[2]*fwd[0] - right[0]*fwd[2],
@@ -1561,8 +1698,8 @@ applyPanToCamera3D(Camera3DNode* cam, double time, const float pivot[3], int dx,
     double dist = std::sqrt(dpx*dpx + dpy*dpy + dpz*dpz);
     const double SPEED = std::max(0.05, dist) * 0.002;
 
-    // Drag right (dx>0) â†’ camera moves LEFT (scene appears to move right under camera)
-    // Drag down (dy>0) â†’ camera moves UP (scene appears to move down)
+    // Drag right (dx>0) Ã¢â€ â€™ camera moves LEFT (scene appears to move right under camera)
+    // Drag down (dy>0) Ã¢â€ â€™ camera moves UP (scene appears to move down)
     // Convention matches orbit-mode middle-drag pan.
     double newTx = (double)pos[0] - dx * SPEED * R[0][0] + dy * SPEED * R[0][1];
     double newTy = (double)pos[1] - dx * SPEED * R[1][0] + dy * SPEED * R[1][1];
@@ -1602,31 +1739,16 @@ Viewport3D::paintGL()
     purgePreviewTextures(_imp->previewGlTextures, _imp->paintSerial, 600);
     _imp->meshCache.purgeIdle(_imp->paintSerial, 600);
     _imp->splatCache.purgeIdle(_imp->paintSerial, 600);
-    // Background from Preferences > 3D Viewport, every frame (a one-off
-    // glClearColor in initializeGL could not follow a preference change).
-    {
-        SettingsPtr settings = appPTR->getCurrentSettings();
-        double r = 0.15, g = 0.15, b = 0.15;
-        settings->getViewport3DBackgroundColor(&r, &g, &b);
-        glClearColor((float)r, (float)g, (float)b, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        if ( settings->getViewport3DGradientBackground() ) {
-            // Full-screen quad in clip space, depth writes off, before the scene.
-            double tr, tg, tb, br, bg, bb;
-            settings->getViewport3DBackgroundTopColor(&tr, &tg, &tb);
-            settings->getViewport3DBackgroundBottomColor(&br, &bg, &bb);
-            glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
-            glMatrixMode(GL_MODELVIEW);  glPushMatrix(); glLoadIdentity();
-            glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glDisable(GL_LIGHTING); glDisable(GL_TEXTURE_2D);
-            glBegin(GL_QUADS);
-            glColor3f((float)br, (float)bg, (float)bb); glVertex2f(-1.f, -1.f); glVertex2f(1.f, -1.f);
-            glColor3f((float)tr, (float)tg, (float)tb); glVertex2f(1.f, 1.f);   glVertex2f(-1.f, 1.f);
-            glEnd();
-            glDepthMask(GL_TRUE); glEnable(GL_DEPTH_TEST);
-            glMatrixMode(GL_PROJECTION); glPopMatrix();
-            glMatrixMode(GL_MODELVIEW);  glPopMatrix();
-        }
-    }
+
+    const bool vpStats = (std::getenv("NATRON_VP3D_STATS") != NULL);
+    const std::chrono::steady_clock::time_point vpT0 =
+        std::chrono::steady_clock::now();
+    const int vboBuildsLast = _imp->vboBuildCount;
+    _imp->vboBuildCount = 0;
+
+    // NOTE: the framebuffer is cleared only AFTER the scene-graph rebuild
+    // below. Clearing first meant a slow rebuild blanked the previous frame
+    // (MooreLane: "geometry disappears for a second" on frame change).
 
     // 1. Build camera matrices.
     //   - "Look Through" mode: use the chosen Camera3D / ReadAlembicCamera's
@@ -1640,7 +1762,7 @@ Viewport3D::paintGL()
         if (eff) lookCam = dynamic_cast<CameraProvider*>(eff.get());
     }
 
-    // Gate rect in pixel coords — populated below when looking through a
+    // Gate rect in pixel coords â€” populated below when looking through a
     // camera, then used after the 3D pass to draw the gate outline.
     int gateX = 0, gateY = 0, gateW = _imp->viewW, gateH = _imp->viewH;
 
@@ -1678,11 +1800,11 @@ Viewport3D::paintGL()
         out[14] = (float)(mInv[2][0]*ntx + mInv[2][1]*nty + mInv[2][2]*ntz);
         out[15] = 1.f;
 
-        // Projection — both apertures, no aspect (matches ScanlineRender).
+        // Projection â€” both apertures, no aspect (matches ScanlineRender).
         CameraMath::composeProjectionMatrix(focal, hAp, vAp, near_, far_, _imp->cameraProjection,
                                             shiftX, shiftY);
 
-        // Camera gate — letterbox the 3D draw region to the camera sensor aspect
+        // Camera gate â€” letterbox the 3D draw region to the camera sensor aspect
         // so the wireframe matches ScanlineRender's output bit-perfectly. Without
         // this the projection is stretched by the pane's aspect ratio.
         if (hAp > 1e-6 && vAp > 1e-6 && _imp->viewW > 0 && _imp->viewH > 0) {
@@ -1820,6 +1942,41 @@ Viewport3D::paintGL()
                 NodesList nodes;
                 project->getNodes_recursive(nodes, true);
                 _imp->sceneGraph.rebuild(nodes, time);
+
+                // Display budget (cheap: sums cached face counts, no scan).
+                std::size_t totalFaces = 0;
+                {
+                    const std::vector<SceneNode>& snodes = _imp->sceneGraph.nodes();
+                    for (std::size_t ni = 0; ni < snodes.size(); ++ni) {
+                        if (snodes[ni].type == eSceneNodeMesh && snodes[ni].meshData) {
+                            totalFaces += snodes[ni].meshData->numFaces;
+                        }
+                    }
+                }
+                _imp->totalMeshFaces = totalFaces;
+                // Escape hatch: NATRON_VP3D_NO_FASTPATH=1 (or the old
+                // NATRON_VP3D_NO_PROXY) forces the immediate-mode path.
+                const bool fastDisabled =
+                    (std::getenv("NATRON_VP3D_NO_FASTPATH") != NULL) ||
+                    (std::getenv("NATRON_VP3D_NO_PROXY") != NULL);
+                _imp->meshFastPath = !fastDisabled &&
+                    (totalFaces > Viewport3DPrivate::kMeshFastPathTriBudget);
+                _imp->edgeBuildAllowed =
+                    (totalFaces <= Viewport3DPrivate::kMeshEdgeTriBudget);
+                // Prune GPU buffers not used recently (file reloads, animated
+                // topology). GL deletes must run with the current context.
+                if ((_imp->paintSerial % 120) == 0 && !_imp->meshGpuCache.empty()) {
+                    for (std::map<const MeshData*, GpuMeshBuffers>::iterator it =
+                             _imp->meshGpuCache.begin();
+                         it != _imp->meshGpuCache.end(); ) {
+                        if (it->second.lastUsedSerial < _imp->paintSerial - 240) {
+                            deleteGpuMeshBuffers(it->second);
+                            it = _imp->meshGpuCache.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
                 if (std::getenv("NATRON_DEBUG_VP3D")) {
                     float vmn[3] = { 1e30f, 1e30f, 1e30f };
                     float vmx[3] = { -1e30f, -1e30f, -1e30f };
@@ -1845,7 +2002,7 @@ Viewport3D::paintGL()
                                  gotMesh ? "yes" : "no",
                                  vmn[0], vmx[0], vmn[1], vmx[1], vmn[2], vmx[2]);
                     // Per-mesh dump: when two providers render differently the
-                    // counts above are not enough — this shows exactly what
+                    // counts above are not enough â€” this shows exactly what
                     // each mesh scene node holds (indices/UV/vcolor state and
                     // whether the verts are the raw file frame or baked).
                     for (size_t di = 0; di < dbgNodes.size(); ++di) {
@@ -1881,7 +2038,7 @@ Viewport3D::paintGL()
         }
     }
 
-    // 5b. Sync selection from node graph â†’ 3D viewport
+    // 5b. Sync selection from node graph Ã¢â€ â€™ 3D viewport
     if (gui) {
         NodeGraph* graph = gui->getLastSelectedGraph();
         if (graph) {
@@ -1900,10 +2057,57 @@ Viewport3D::paintGL()
         }
     }
 
+    if (vpStats) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - vpT0).count();
+        std::fprintf(stderr,
+                     "[VP3D-STATS] serial=%d rebuild=%.2fms nodes=%d faces=%zu fast=%d vboPrev=%d\n",
+                     _imp->paintSerial, ms, _imp->sceneGraph.size(),
+                     _imp->totalMeshFaces, (int)_imp->meshFastPath, vboBuildsLast);
+    }
+
+    // Background from Preferences > 3D Viewport, every frame (a one-off
+    // glClearColor in initializeGL could not follow a preference change).
+    // Done AFTER the scene-graph rebuild so a slow rebuild keeps showing the
+    // previous frame instead of a blank screen.
+    {
+        SettingsPtr settings = appPTR->getCurrentSettings();
+        double r = 0.15, g = 0.15, b = 0.15;
+        settings->getViewport3DBackgroundColor(&r, &g, &b);
+        glClearColor((float)r, (float)g, (float)b, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        if ( settings->getViewport3DGradientBackground() ) {
+            // Full-screen quad in clip space, depth writes off, before the scene.
+            double tr, tg, tb, br, bg, bb;
+            settings->getViewport3DBackgroundTopColor(&tr, &tg, &tb);
+            settings->getViewport3DBackgroundBottomColor(&br, &bg, &bb);
+            glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
+            glMatrixMode(GL_MODELVIEW);  glPushMatrix(); glLoadIdentity();
+            glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glDisable(GL_LIGHTING); glDisable(GL_TEXTURE_2D);
+            glBegin(GL_QUADS);
+            glColor3f((float)br, (float)bg, (float)bb); glVertex2f(-1.f, -1.f); glVertex2f(1.f, -1.f);
+            glColor3f((float)tr, (float)tg, (float)tb); glVertex2f(1.f, 1.f);   glVertex2f(-1.f, 1.f);
+            glEnd();
+            glDepthMask(GL_TRUE); glEnable(GL_DEPTH_TEST);
+            glMatrixMode(GL_PROJECTION); glPopMatrix();
+            glMatrixMode(GL_MODELVIEW);  glPopMatrix();
+        }
+    }
+
+    // Locator screen-size math needs the base view/projection and viewport
+    // height. Gather them ONCE per paint; the old per-transform glGet calls
+    // (3 x ~437 transforms) were synchronous pipeline stalls.
+    float locatorBaseMV[16], locatorProj[16];
+    GLint locatorVP[4] = { 0, 0, 1, 1 };
+    glGetFloatv(GL_MODELVIEW_MATRIX, locatorBaseMV);
+    glGetFloatv(GL_PROJECTION_MATRIX, locatorProj);
+    glGetIntegerv(GL_VIEWPORT, locatorVP);
+    const int locatorViewportH = locatorVP[3];
+
     // 6. Render scene nodes using ImGuizmo::RecomposeMatrixFromComponents for transforms
     // Particles are DEFERRED to a second pass after all opaque geometry:
     // they blend with depth-write off, so they must be drawn last for the
-    // depth buffer to occlude them per pixel — drawn inline, any opaque mesh
+    // depth buffer to occlude them per pixel â€” drawn inline, any opaque mesh
     // later in the node list paints over the whole cloud regardless of Z.
     const std::vector<SceneNode>& sceneNodes = _imp->sceneGraph.nodes();
     std::vector<size_t> deferredParticleNodes;
@@ -1929,7 +2133,7 @@ Viewport3D::paintGL()
 
         // Use the SceneGraph-computed world matrix instead of reading the source
         // node's TRS knobs. This is required for multi-emit nodes (e.g.
-        // ReadAlembicArchive) where many SceneNodes share one Natron source —
+        // ReadAlembicArchive) where many SceneNodes share one Natron source â€”
         // reading knobs from the source would draw them all at the same place.
         // Also picks up Group3D parent transforms correctly.
         if (sn.type == eSceneNodeCamera && sn.name == _imp->selectedNodeName) {
@@ -1948,7 +2152,48 @@ Viewport3D::paintGL()
         glMultMatrixf(sn.worldMatrix);
 
         switch (sn.type) {
-            case eSceneNodeMesh:       drawMeshNode(sn); drawMeshBBoxIfNeeded(sn); break;
+            case eSceneNodeMesh:
+                // Dense scenes draw their real geometry from a retained VBO;
+                // fall back to the rich immediate-mode path if a buffer could
+                // not be built (or when the fast path is disabled).
+                if (_imp->meshFastPath && drawMeshNodeFast(sn)) {
+                    drawMeshBBoxIfNeeded(sn);
+                    break;
+                }
+                drawMeshNode(sn);
+                drawMeshBBoxIfNeeded(sn);
+                break;
+            case eSceneNodeInstancer: {
+                // Native instancer: draw each prototype mesh once per instance
+                // transform (the instancer world matrix is already pushed).
+                NodePtr instNode = sn.sourceNode.lock();
+                EffectInstancePtr instEff = instNode ? instNode->getEffectInstance()
+                                                     : EffectInstancePtr();
+                ArchiveProvider* instAp = instEff
+                    ? dynamic_cast<ArchiveProvider*>(instEff.get()) : nullptr;
+                GeoArchiveInstancerData inst;
+                if (instAp && instAp->getInstancerAt(sn.archiveEntryIdx, inst)) {
+                    for (std::size_t pi = 0; pi < inst.prototypes.size(); ++pi) {
+                        const GeoArchiveInstancerPrototype& proto = inst.prototypes[pi];
+                        for (std::size_t mi = 0; mi < proto.meshIndices.size(); ++mi) {
+                            MeshDataPtr pm = instAp->getMeshDataByMeshIndex(proto.meshIndices[mi], -1.0);
+                            if (!pm || pm->numVertices == 0) continue;
+                            SceneNode tmp = sn;
+                            tmp.type = eSceneNodeMesh;
+                            tmp.meshData = pm;
+                            tmp.archiveEntryIdx = -1;
+                            const std::size_t nInst = proto.restTransforms.size() / 16;
+                            for (std::size_t k = 0; k < nInst; ++k) {
+                                glPushMatrix();
+                                glMultMatrixf(&proto.restTransforms[k * 16]);
+                                drawMeshNode(tmp);
+                                glPopMatrix();
+                            }
+                        }
+                    }
+                }
+                break;
+            }
             case eSceneNodeCard:       drawCardNode(sn); break;
             case eSceneNodeCamera:     drawCameraNode(sn); break;
             case eSceneNodePointCloud: drawPointCloudNode(sn); break;
@@ -1988,7 +2233,8 @@ Viewport3D::paintGL()
             }
             case eSceneNodeVolume:     drawVolumeNode(sn); break;
             case eSceneNodeLight:      drawLightNode(sn); break;
-            case eSceneNodeTransform:  drawTransformNode(sn); break;
+            case eSceneNodeTransform:  drawTransformNode(sn, locatorBaseMV,
+                                                         locatorProj, locatorViewportH); break;
             case eSceneNodePath:       drawPathNode(sn); break;
             case eSceneNodeSplats:     drawSplatsNode(sn); break;
         }
@@ -2016,7 +2262,7 @@ Viewport3D::paintGL()
         glViewport(0, 0, _imp->viewW, _imp->viewH);
 
         // Draw a thin outline around the camera gate, in pixel coords. The
-        // outline marks the edge of the camera frustum — what actually gets
+        // outline marks the edge of the camera frustum â€” what actually gets
         // rendered. The dark area outside is the letterbox.
         if (gateW > 0 && gateH > 0 &&
             (gateW < _imp->viewW || gateH < _imp->viewH)) {
@@ -2119,7 +2365,7 @@ Viewport3D::paintGL()
 
         // ImGuizmo Manipulate for selected node
         // ImGuizmo keeps ONE file-static context (ImGuizmo.cpp gContext) holding
-        // the view/projection, screen rect and in-progress drag state — it is not
+        // the view/projection, screen rect and in-progress drag state â€” it is not
         // per ImGui context, so it cannot be made per widget the way the ImGui
         // context above was. With two viewports both calling Manipulate, each
         // repaint overwrote the other's matrices and the drag delta was computed
@@ -2159,7 +2405,7 @@ Viewport3D::paintGL()
 
                 // Parent space the knobs live in: the Group3D chain above this node
                 // plus, for a Group3D / Transform3D, its own axis input. The gizmo
-                // works in world space, so seed it with Parent × Local and strip the
+                // works in world space, so seed it with Parent Ã— Local and strip the
                 // parent again before the knobs are written back; without this the
                 // handle sat at the un-parented position (a child offset by a group
                 // or an axis drew its gizmo somewhere else). An archive's user
@@ -2186,7 +2432,7 @@ Viewport3D::paintGL()
                 }
                 if (hasParent) {
                     float w[16];
-                    SceneGraph::multiply(objMat, parentM, w); // world = Parent × Local
+                    SceneGraph::multiply(objMat, parentM, w); // world = Parent Ã— Local
                     std::memcpy(objMat, w, sizeof(w));
                 }
 
@@ -2240,12 +2486,12 @@ Viewport3D::paintGL()
                     }
                 }
 
-                // Manipulate — draws gizmo AND handles interaction
+                // Manipulate â€” draws gizmo AND handles interaction
                 if (ImGuizmo::Manipulate(_imp->cameraView, _imp->cameraProjection,
                                           _imp->imguizmoOp, _imp->imguizmoMode,
                                           objMat, NULL, snapPtr))
                 {
-                    // Back to the node's own space (Local = Parent⁻¹ × World), then
+                    // Back to the node's own space (Local = Parentâ»Â¹ Ã— World), then
                     // decompose to T/R/S and back out the pivot offset so the plain
                     // translate knobs are stored.
                     float localMat[16];
@@ -2253,7 +2499,7 @@ Viewport3D::paintGL()
                     if (hasParent) {
                         float parentInv[16];
                         if ( invertMatrix4(parentM, parentInv) ) {
-                            SceneGraph::multiply(objMat, parentInv, localMat); // world first, then Parent⁻¹
+                            SceneGraph::multiply(objMat, parentInv, localMat); // world first, then Parentâ»Â¹
                         }
                     }
                     float newT[3], newR[3], newS[3];
@@ -2306,6 +2552,13 @@ Viewport3D::paintGL()
         ImGui::Render();
         ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
         glEnable(GL_DEPTH_TEST);
+    }
+
+    if (vpStats) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - vpT0).count();
+        std::fprintf(stderr, "[VP3D-STATS] serial=%d total=%.2fms thisPaintVboBuilds=%d\n",
+                     _imp->paintSerial, ms, _imp->vboBuildCount);
     }
 }
 
@@ -2620,10 +2873,10 @@ Viewport3D::mouseReleaseEvent(QMouseEvent* e)
         int bw = std::abs(_imp->boxEndX - _imp->boxStartX);
         int bh = std::abs(_imp->boxEndY - _imp->boxStartY);
         if (bw > 5 || bh > 5) {
-            // Real drag — box select points
+            // Real drag â€” box select points
             boxSelectPoints();
         } else {
-            // Tiny drag — treat as click, do object selection
+            // Tiny drag â€” treat as click, do object selection
             selectObjectAtPosition(_imp->boxStartX, _imp->boxStartY);
         }
         update();
@@ -2660,7 +2913,7 @@ Viewport3D::wheelEvent(QWheelEvent* e)
     SettingsPtr settings = appPTR->getCurrentSettings();
     if ( settings->getViewport3DInvertWheel() ) delta = -delta;
     _imp->camDistance *= (1.0f - delta * 0.1f * (float)settings->getViewport3DZoomSpeed());
-    // Clamp — wide range so large environments can be framed (the old 500
+    // Clamp â€” wide range so large environments can be framed (the old 500
     // cap couldn't even back away far enough to see a big terrain).
     _imp->camDistance = std::max(0.01f, std::min(50000.0f, _imp->camDistance));
     update();
@@ -2746,32 +2999,54 @@ Viewport3D::keyPressEvent(QKeyEvent* e)
         if (!framed && !_imp->selectedNodeName.empty()) {
             // Frame the selection's ACTUAL world-space geometry bounds, so framing
             // stays correct when the node (e.g. an archive) is scaled. A multi-emit
-            // archive shares one name across all its entries — union the world AABB of
+            // archive shares one name across all its entries â€” union the world AABB of
             // every mesh entry, transforming each vertex by that entry's worldMatrix
             // (which includes the user scale). Falls back to the node's world position
             // when it has no mesh geometry (e.g. a locator-only selection).
             const std::vector<SceneNode>& nodes = _imp->sceneGraph.nodes();
             float mn[3] = {0,0,0}, mx[3] = {0,0,0};
             bool haveBounds = false;
+            auto addWorldPoint = [&](float wx, float wy, float wz) {
+                if (!haveBounds) {
+                    mn[0]=mx[0]=wx; mn[1]=mx[1]=wy; mn[2]=mx[2]=wz;
+                    haveBounds = true;
+                } else {
+                    if (wx < mn[0]) mn[0] = wx;
+                    if (wx > mx[0]) mx[0] = wx;
+                    if (wy < mn[1]) mn[1] = wy;
+                    if (wy > mx[1]) mx[1] = wy;
+                    if (wz < mn[2]) mn[2] = wz;
+                    if (wz > mx[2]) mx[2] = wz;
+                }
+            };
             for (size_t i = 0; i < nodes.size(); ++i) {
                 if (nodes[i].name != _imp->selectedNodeName) continue;
+                const float* M = nodes[i].worldMatrix;
+                if (nodes[i].hasBounds) {
+                    // Cached local AABB (8 corners) instead of every vertex:
+                    // framing a 10M-vertex archive must not scan the mesh.
+                    for (int cx = 0; cx < 2; ++cx) {
+                        for (int cy = 0; cy < 2; ++cy) {
+                            for (int cz = 0; cz < 2; ++cz) {
+                                const float lx = cx ? nodes[i].boundsMax[0] : nodes[i].boundsMin[0];
+                                const float ly = cy ? nodes[i].boundsMax[1] : nodes[i].boundsMin[1];
+                                const float lz = cz ? nodes[i].boundsMax[2] : nodes[i].boundsMin[2];
+                                addWorldPoint(M[0]*lx + M[4]*ly + M[8]*lz + M[12],
+                                              M[1]*lx + M[5]*ly + M[9]*lz + M[13],
+                                              M[2]*lx + M[6]*ly + M[10]*lz + M[14]);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 const MeshDataPtr& md = nodes[i].meshData;
                 if (!md || md->vertices.empty()) continue;
-                const float* M = nodes[i].worldMatrix;
                 const std::vector<float>& v = md->vertices;
                 for (size_t k = 0; k + 2 < v.size(); k += 3) {
                     const float lx = v[k], ly = v[k+1], lz = v[k+2];
-                    const float wx = M[0]*lx + M[4]*ly + M[8]*lz + M[12];
-                    const float wy = M[1]*lx + M[5]*ly + M[9]*lz + M[13];
-                    const float wz = M[2]*lx + M[6]*ly + M[10]*lz + M[14];
-                    if (!haveBounds) {
-                        mn[0]=mx[0]=wx; mn[1]=mx[1]=wy; mn[2]=mx[2]=wz;
-                        haveBounds = true;
-                    } else {
-                        if (wx < mn[0]) mn[0] = wx; else if (wx > mx[0]) mx[0] = wx;
-                        if (wy < mn[1]) mn[1] = wy; else if (wy > mx[1]) mx[1] = wy;
-                        if (wz < mn[2]) mn[2] = wz; else if (wz > mx[2]) mx[2] = wz;
-                    }
+                    addWorldPoint(M[0]*lx + M[4]*ly + M[8]*lz + M[12],
+                                  M[1]*lx + M[5]*ly + M[9]*lz + M[13],
+                                  M[2]*lx + M[6]*ly + M[10]*lz + M[14]);
                 }
             }
             if (haveBounds) {
@@ -2827,7 +3102,7 @@ Viewport3D::keyPressEvent(QKeyEvent* e)
             return;
         }
 
-        // Look-through path: editable Camera3D — translate the camera node
+        // Look-through path: editable Camera3D â€” translate the camera node
         // along its current view direction (-Z in camera frame). For
         // ReadAlembicCamera (or any non-editable look-through source),
         // getEditableCamera3D returns null and we fall back to the
@@ -2958,7 +3233,7 @@ Viewport3D::pickPointAtPosition(int screenX, int screenY)
         _imp->selectedPointCol[1] = data[bestIdx * stride + 4];
         _imp->selectedPointCol[2] = data[bestIdx * stride + 5];
         // Replace multi-selection with this single index. Selection is purely
-        // visual now — committing to Blast is explicit via the right-click
+        // visual now â€” committing to Blast is explicit via the right-click
         // context menu (see contextMenuEvent).
         _imp->selectedPointIndices.clear();
         _imp->selectedPointIndices.push_back(bestIdx);
@@ -2967,7 +3242,7 @@ Viewport3D::pickPointAtPosition(int screenX, int screenY)
         return true;
     }
 
-    // No hit — clear the multi-selection.
+    // No hit â€” clear the multi-selection.
     _imp->selectedPointIndex = -1;
     _imp->selectedPointIndices.clear();
     notifyProviderSelectionChanged();
@@ -3035,7 +3310,7 @@ Viewport3D::setPaused(bool paused)
 void
 Viewport3D::requestRedraw()
 {
-    // Event-driven repaint entry point — called by Gui::redrawAllViewers() on any
+    // Event-driven repaint entry point â€” called by Gui::redrawAllViewers() on any
     // knob/graph change (same central trigger the 2D viewers use). No-op while paused.
     if (!_imp->paused) {
         update();
@@ -3100,7 +3375,7 @@ Viewport3D::showBlastContextMenu(const QPoint& globalPos)
 
     QMenu menu(this);
 
-    // Primary action: Houdini-style delete — chain a new Blast seeded with
+    // Primary action: Houdini-style delete â€” chain a new Blast seeded with
     // the selection. Same code path as the Delete key.
     QAction* createAct = menu.addAction(QString::fromUtf8("Delete Selected Points (Del)"));
     createAct->setEnabled(hasSel && hasCloud);
@@ -3149,7 +3424,7 @@ Viewport3D::createBlastFromSelection()
     // Houdini-style: append a Blast (Selection mode) downstream of the
     // displayed provider, seeded with the current viewport selection. The
     // new Blast's input cloud IS the displayed cloud, so the viewport
-    // indices are valid input indices by construction — no remapping.
+    // indices are valid input indices by construction â€” no remapping.
     std::vector<int> sel;
     NodePtr provider;
     {
@@ -3189,7 +3464,7 @@ Viewport3D::createBlastFromSelection()
         newBlast->setSelectedIndices(sel);
     }
 
-    // The selected points are deleted now — clear the viewport selection
+    // The selected points are deleted now â€” clear the viewport selection
     // (mirroring the empty selection to the old provider) and make the new
     // Blast the displayed provider.
     {
@@ -3256,7 +3531,7 @@ Viewport3D::boxSelectPoints()
         _imp->selectedPointCol[1] = data[idx * stride + 4];
         _imp->selectedPointCol[2] = data[idx * stride + 5];
     }
-    // Note: selection is purely visual now — committing to Blast is explicit
+    // Note: selection is purely visual now â€” committing to Blast is explicit
     // via the right-click context menu.
     notifyProviderSelectionChanged();
 }
@@ -3351,7 +3626,7 @@ Viewport3D::selectObjectAtPosition(int screenX, int screenY)
 
 
 // ============================================================================
-// Section 9: Scene rendering helpers — copied from old Viewport3D.cpp
+// Section 9: Scene rendering helpers â€” copied from old Viewport3D.cpp
 // ============================================================================
 
 void
@@ -3493,7 +3768,7 @@ Viewport3D::drawPointCloud() const
                             if (blast->getBlastOBB(0, bCenter, bExtent, bMatrix)) {
                                 glLineWidth(2.0f);
                                 glColor3f(1.0f, 0.2f, 0.2f); // red
-                                // Draw the box in OBB local space — matrix carries
+                                // Draw the box in OBB local space â€” matrix carries
                                 // translation + rotation so the wireframe matches a
                                 // Cube3D bounds input's rotation in the viewport.
                                 glPushMatrix();
@@ -3611,11 +3886,21 @@ Viewport3D::drawMeshNode(const SceneNode& sn) const
     const ShadingMode mode = _imp->shadingMode;
     const int nv = (int)mesh->numVertices;
 
+    // Build wire edges lazily, only for modest scenes. The eager build at
+    // load made multi-million-face assemblies unusable (MooreLane: 10.6M
+    // faces); above the budget the shaded/wire overlay is skipped.
+    if ((mode == eWireframe || mode == eShadedWire || mode == eFaceOrientation) &&
+        mesh->edgeIndices.empty() && _imp->edgeBuildAllowed &&
+        mesh->numFaces > 0 && mesh->numFaces <= 400000) {
+        importBuildEdgeIndices(mesh.get());
+        bumpMeshVersion(*mesh);
+    }
+
     // ----- Face Orientation (Blender-style front/back check) -----
     // Two cull passes over the same triangles: front faces (as wound) in
     // blue, back faces in red. Winding is the source of truth for normals
     // everywhere (viewport lighting, ScanlineRender, Cycles), so red = faces
-    // whose normals point away — candidates for the readers' Reverse Normals.
+    // whose normals point away â€” candidates for the readers' Reverse Normals.
     if (mode == eFaceOrientation) {
         auto emitAllTris = [&]() {
             glBegin(GL_TRIANGLES);
@@ -3713,7 +3998,7 @@ Viewport3D::drawMeshNode(const SceneNode& sn) const
         if (!texPixels) {
             // MeshData carries no normals; build them on demand ONLY when a projecting material
             // might use Project On front/back (a MergeMat: any layer could; a Project3D: only if
-            // not Both) — so non-projected / Both-mode meshes pay nothing. Then build the layers.
+            // not Both) â€” so non-projected / Both-mode meshes pay nothing. Then build the layers.
             EffectInstancePtr meshEff = meshSrc->getEffectInstance();
             std::vector<float> meshNormals;
             {
@@ -3980,7 +4265,7 @@ Viewport3D::drawCardNode(const SceneNode& sn) const
     Card3D::CachedTexturePtr texSnapPtr = card3dNew->getCachedTexture();
     const Card3D::CachedTexture& tex = *texSnapPtr;
 
-    // Texture + UVs — prefer a downstream UVProject (projects its img onto the card
+    // Texture + UVs â€” prefer a downstream UVProject (projects its img onto the card
     // with rewritten UVs), else the card's own cached texture.
     const float* texPixels = NULL;
     int texW = 0, texH = 0;
@@ -4563,7 +4848,7 @@ Viewport3D::drawSphereNode(const SceneNode& sn) const
     const ShadingMode mode = _imp->shadingMode;
 
     // Texture + UVs. A downstream UVProject (geo -> UVProject) projects its img
-    // (input 2) onto this geo with rewritten UVs — prefer it so the projection
+    // (input 2) onto this geo with rewritten UVs â€” prefer it so the projection
     // shows in the viewport. Otherwise use the sphere's own cached texture.
     const float* texPixels = NULL;
     int texW = 0, texH = 0;
@@ -4625,7 +4910,7 @@ Viewport3D::drawSphereNode(const SceneNode& sn) const
         float mvForLit[16];
         if (lit) glGetFloatv(GL_MODELVIEW_MATRIX, mvForLit);
         // Sphere carries per-vertex normals (sphereVerts[i].nx/ny/nz) so use
-        // those directly — winding-agnostic, always points outward.
+        // those directly â€” winding-agnostic, always points outward.
         auto litForTri = [&](int i0, int i1, int i2) -> float {
             if (!lit) return 1.0f;
             const float n0[3] = { sphereVerts[i0].nx, sphereVerts[i0].ny, sphereVerts[i0].nz };
@@ -4739,7 +5024,7 @@ Viewport3D::drawSphereNode(const SceneNode& sn) const
 
         // Crop the wireframe to the projected region when a Project3D crop is active, so the
         // cropped-away part of the geo doesn't leave stray wireframe lines. Only for the clear
-        // (crop) border — a grey/NULL border means the geo stays visible, so the wireframe does
+        // (crop) border â€” a grey/NULL border means the geo stays visible, so the wireframe does
         // too. A strip is broken whenever a vertex falls outside the projection (per-vertex
         // granularity, so the cut is at wireframe resolution, not the exact frame edge).
         const bool cropWire = (projBorderColor == kProject3DBorderClear) && (projComp == 3);
@@ -4797,7 +5082,7 @@ Viewport3D::drawCubeNode(const SceneNode& sn) const
     double time = app->getTimeLine()->currentFrame();
 
     // Wireframe-only display (Viewport Display knob): draw just the edges and
-    // skip the shaded/textured pass — used when the cube is a bounds/kill
+    // skip the shaded/textured pass â€” used when the cube is a bounds/kill
     // volume and the particles/geometry inside must stay visible. Also skips
     // the cached-texture pull (nothing to texture).
     // Auto (default): wireframe when this cube feeds a bounds input
@@ -4840,7 +5125,7 @@ Viewport3D::drawCubeNode(const SceneNode& sn) const
             glLineWidth(isSelected ? 2.0f : 1.5f);
             if (isSelected) glColor4f(1.0f, 0.85f, 0.2f, 1.0f);
             else            glColor4f(0.8f, 0.8f, 0.8f, 1.0f);
-            // 4 consecutive verts per face (generateCubeMesh layout) — one
+            // 4 consecutive verts per face (generateCubeMesh layout) â€” one
             // line loop per face gives clean quad outlines, no diagonals.
             for (size_t f = 0; f + 3 < wireVerts.size(); f += 4) {
                 glBegin(GL_LINE_LOOP);
@@ -4864,7 +5149,7 @@ Viewport3D::drawCubeNode(const SceneNode& sn) const
 
     const ShadingMode mode = _imp->shadingMode;
 
-    // Texture + UVs — prefer a downstream UVProject (projects its img with rewritten
+    // Texture + UVs â€” prefer a downstream UVProject (projects its img with rewritten
     // UVs), else the cube's own cached texture (incl. a connected material).
     const float* texPixels = NULL;
     int texW = 0, texH = 0;
@@ -5059,7 +5344,7 @@ Viewport3D::drawCylinderNode(const SceneNode& sn) const
 
     const ShadingMode mode = _imp->shadingMode;
 
-    // Texture + UVs — prefer a downstream UVProject (projects its img with rewritten
+    // Texture + UVs â€” prefer a downstream UVProject (projects its img with rewritten
     // UVs), else the cylinder's own cached texture (incl. a connected material).
     const float* texPixels = NULL;
     int texW = 0, texH = 0;
@@ -5240,7 +5525,7 @@ Viewport3D::drawCylinderNode(const SceneNode& sn) const
     }
 }
 
-// Black-body-ish fire ramp for the viewport (dark red â†’ orange â†’ yellow â†’ white),
+// Black-body-ish fire ramp for the viewport (dark red Ã¢â€ â€™ orange Ã¢â€ â€™ yellow Ã¢â€ â€™ white),
 // clamped to [0,1] for display. Mirrors the renderer's fire_color() shape.
 static void
 fireRamp(float x, float& r, float& g, float& b)
@@ -5351,7 +5636,7 @@ Viewport3D::drawVolumeNode(const SceneNode& sn) const
         if (res > 0 && !volData.empty()) {
             // Soft-splat cloud preview: sample the density field and draw each
             // sample as a soft round point-sprite through the same shader the
-            // ParticleSystem uses. Splats are sized to the sample spacing (× the
+            // ParticleSystem uses. Splats are sized to the sample spacing (Ã— the
             // node's world scale) so neighbours overlap into a continuous cloud,
             // over-blended (not additive, which blew out), with a gentle top-down
             // shade so it reads as a 3D form rather than flat haze.
@@ -5654,16 +5939,17 @@ Viewport3D::drawLightNode(const SceneNode& sn) const
 }
 
 void
-Viewport3D::drawTransformNode(const SceneNode& sn) const
+Viewport3D::drawTransformNode(const SceneNode& sn, const float baseMV[16],
+                              const float proj[16], int viewportH) const
 {
     // The dispatch loop has already applied sn.worldMatrix (= parent.world * local),
-    // so we are at this transform's world frame — draw the locator at the origin.
+    // so we are at this transform's world frame â€” draw the locator at the origin.
     // Do NOT re-apply sn.localMatrix: worldMatrix already contains it, and re-applying
     // it double-transformed the gizmo.
     //
     // Keep the locator a fixed VISUAL size by dividing each axis by the node's world
     // scale, so a baked unit scale (e.g. an FBX->Alembic cm->m conversion, common in
-    // these archives — and often non-uniform across the xform chain) doesn't balloon
+    // these archives â€” and often non-uniform across the xform chain) doesn't balloon
     // it into a viewport-spanning diamond.
     bool selected = (sn.name == _imp->selectedNodeName);
     float lineW = selected ? 3.0f : 2.0f;
@@ -5701,15 +5987,14 @@ Viewport3D::drawTransformNode(const SceneNode& sn) const
     // column 3) and the real viewport height in device pixels.
     float desiredPx = 55.0f * std::max(0.05f, locSize);
     float worldSize = locSize;
-    GLfloat mv[16], pr[16];
-    GLint vp[4];
-    glGetFloatv(GL_MODELVIEW_MATRIX, mv);
-    glGetFloatv(GL_PROJECTION_MATRIX, pr);
-    glGetIntegerv(GL_VIEWPORT, vp);
-    const float viewHpx = std::max(1.0f, (float)vp[3]);
-    const float projY = std::max(1e-6f, std::fabs(pr[5]));
+    // The dispatch loop pushed sn.worldMatrix, so node model-view =
+    // baseMV * worldMatrix. baseMV/proj were cached once per paint.
+    float mv[16];
+    SceneGraph::multiply(sn.worldMatrix, baseMV, mv); // mv = baseMV * world
+    const float viewHpx = std::max(1.0f, (float)viewportH);
+    const float projY = std::max(1e-6f, std::fabs(proj[5]));
     float worldPerPx;
-    if (pr[15] < 0.5f) {
+    if (proj[15] < 0.5f) {
         // Perspective: world units per pixel grow with depth (camera looks -Z,
         // so the origin's eye-space z is <= 0).
         const float depth = std::max(1e-3f, -mv[14]);
@@ -5730,15 +6015,15 @@ Viewport3D::drawTransformNode(const SceneNode& sn) const
     glLineWidth(lineW);
     glBegin(GL_LINES);
 
-    // X axis — red
+    // X axis â€” red
     glColor3f(1.0f, 0.2f, 0.2f);
     glVertex3f(0, 0, 0); glVertex3f(ax, 0, 0);
 
-    // Y axis — green
+    // Y axis â€” green
     glColor3f(0.2f, 1.0f, 0.2f);
     glVertex3f(0, 0, 0); glVertex3f(0, ay, 0);
 
-    // Z axis — blue
+    // Z axis â€” blue
     glColor3f(0.3f, 0.3f, 1.0f);
     glVertex3f(0, 0, 0); glVertex3f(0, 0, az);
 
@@ -6392,6 +6677,121 @@ Viewport3D::drawGroupBounds(const SceneNode& sn, const std::vector<SceneNode>& s
     glLineWidth(1.0f);
 }
 
+bool
+Viewport3D::drawMeshNodeFast(const SceneNode& sn) const
+{
+    MeshDataPtr mesh = sn.meshData;
+    if (!mesh || mesh->numVertices == 0) return false;
+
+    const MeshData* key = mesh.get();
+    std::map<const MeshData*, GpuMeshBuffers>::iterator it =
+        _imp->meshGpuCache.find(key);
+    if (it == _imp->meshGpuCache.end() ||
+        (it->second.valid &&
+         (it->second.version != mesh->version ||
+          it->second.vertexCount != (std::size_t)mesh->numVertices)) ||
+        !it->second.valid) {
+        if (it != _imp->meshGpuCache.end()) {
+            deleteGpuMeshBuffers(it->second);
+            _imp->meshGpuCache.erase(it);
+        }
+        GpuMeshBuffers g;
+        if (!buildGpuMeshBuffers(*mesh, g)) {
+            return false;
+        }
+        ++_imp->vboBuildCount;
+        it = _imp->meshGpuCache.insert(std::make_pair(key, g)).first;
+    }
+
+    GpuMeshBuffers& g = it->second;
+    if (!g.valid || g.indexCount == 0) return false;
+    g.lastUsedSerial = _imp->paintSerial;
+
+    // One-shot state setup (no per-mesh glGet/glIsEnabled queries) and the
+    // full shading ladder. Previously every mode drew the same lit fill.
+    const ShadingMode mode = _imp->shadingMode;
+    glUseProgram(0);
+    glDisable(GL_TEXTURE_2D);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
+    glVertexPointer(3, GL_FLOAT, 0, 0);
+
+    const bool lit = (mode == eShaded || mode == eShadedWire);
+    if (lit) {
+        glEnable(GL_LIGHTING);
+        glEnable(GL_LIGHT0);
+        glEnable(GL_COLOR_MATERIAL);
+        glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+        glEnable(GL_NORMALIZE);
+        GLfloat lpos[4] = { kViewportLightDirEye[0], kViewportLightDirEye[1],
+                            kViewportLightDirEye[2], 0.0f };
+        GLfloat ldif[4] = { 0.85f, 0.85f, 0.85f, 1.0f };
+        GLfloat lamb[4] = { 0.25f, 0.25f, 0.25f, 1.0f };
+        glLightfv(GL_LIGHT0, GL_POSITION, lpos);
+        glLightfv(GL_LIGHT0, GL_DIFFUSE, ldif);
+        glLightfv(GL_LIGHT0, GL_AMBIENT, lamb);
+        glEnableClientState(GL_NORMAL_ARRAY);
+        glBindBuffer(GL_ARRAY_BUFFER, g.nbo);
+        glNormalPointer(GL_FLOAT, 0, 0);
+    } else {
+        glDisable(GL_LIGHTING);
+    }
+
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.ibo);
+    if (mode == eWireframe) {
+        glColor3f(0.75f, 0.75f, 0.75f);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        glDrawElements(GL_TRIANGLES, g.indexCount, GL_UNSIGNED_INT, 0);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    } else if (mode == eShadedWire) {
+        glColor3f(0.72f, 0.74f, 0.78f);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, 1.0f);
+        glDrawElements(GL_TRIANGLES, g.indexCount, GL_UNSIGNED_INT, 0);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        // Above the edge budget the per-triangle wire overlay is both very
+        // dense and a second full pass over millions of triangles (MooreLane:
+        // 21M). Keep Shaded+Wire as a clean shaded fill there; Wireframe still
+        // draws the lines explicitly.
+        if (_imp->edgeBuildAllowed) {
+            glDisable(GL_LIGHTING);
+            glColor3f(0.32f, 0.32f, 0.32f);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            glDrawElements(GL_TRIANGLES, g.indexCount, GL_UNSIGNED_INT, 0);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        }
+    } else if (mode == eFaceOrientation) {
+        glDisable(GL_LIGHTING);
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        glColor3f(0.25f, 0.45f, 1.0f);
+        glDrawElements(GL_TRIANGLES, g.indexCount, GL_UNSIGNED_INT, 0);
+        glCullFace(GL_FRONT);
+        glColor3f(1.0f, 0.30f, 0.25f);
+        glDrawElements(GL_TRIANGLES, g.indexCount, GL_UNSIGNED_INT, 0);
+        glCullFace(GL_BACK);
+        glDisable(GL_CULL_FACE);
+    } else {
+        // eFlat / eShaded
+        glColor3f(lit ? 0.72f : 0.55f, lit ? 0.74f : 0.58f, lit ? 0.78f : 0.62f);
+        glDrawElements(GL_TRIANGLES, g.indexCount, GL_UNSIGNED_INT, 0);
+    }
+
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    if (lit) {
+        glDisableClientState(GL_NORMAL_ARRAY);
+        glDisable(GL_NORMALIZE);
+        glDisable(GL_COLOR_MATERIAL);
+        glDisable(GL_LIGHT0);
+        glDisable(GL_LIGHTING);
+    }
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glDisable(GL_CULL_FACE);
+    return true;
+}
+
 void
 Viewport3D::drawMeshBBoxIfNeeded(const SceneNode& sn) const
 {
@@ -6405,16 +6805,25 @@ Viewport3D::drawMeshBBoxIfNeeded(const SceneNode& sn) const
     KnobIPtr kb = effect->getKnobByName("showBBox");
     KnobBool* showKnob = dynamic_cast<KnobBool*>(kb.get());
     if (!showKnob || !showKnob->getValue()) return;
-    if (!sn.meshData || sn.meshData->vertices.empty()) return;
 
-    float mn[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
-    float mx[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-    const std::vector<float>& vtx = sn.meshData->vertices;
-    for (size_t v = 0; v + 2 < vtx.size(); v += 3) {
-        const float x = vtx[v], y = vtx[v + 1], z = vtx[v + 2];
-        mn[0] = std::min(mn[0], x); mx[0] = std::max(mx[0], x);
-        mn[1] = std::min(mn[1], y); mx[1] = std::max(mx[1], y);
-        mn[2] = std::min(mn[2], z); mx[2] = std::max(mx[2], z);
+    float mn[3], mx[3];
+    if (sn.hasBounds) {
+        // Cached local AABB from SceneGraph::rebuild: no 10M-vertex scan.
+        for (int c = 0; c < 3; ++c) {
+            mn[c] = sn.boundsMin[c];
+            mx[c] = sn.boundsMax[c];
+        }
+    } else {
+        if (!sn.meshData || sn.meshData->vertices.empty()) return;
+        mn[0] = mn[1] = mn[2] = FLT_MAX;
+        mx[0] = mx[1] = mx[2] = -FLT_MAX;
+        const std::vector<float>& vtx = sn.meshData->vertices;
+        for (size_t v = 0; v + 2 < vtx.size(); v += 3) {
+            const float x = vtx[v], y = vtx[v + 1], z = vtx[v + 2];
+            mn[0] = std::min(mn[0], x); mx[0] = std::max(mx[0], x);
+            mn[1] = std::min(mn[1], y); mx[1] = std::max(mx[1], y);
+            mn[2] = std::min(mn[2], z); mx[2] = std::max(mx[2], z);
+        }
     }
     if (mn[0] > mx[0] || mn[1] > mx[1] || mn[2] > mx[2]) return;
 

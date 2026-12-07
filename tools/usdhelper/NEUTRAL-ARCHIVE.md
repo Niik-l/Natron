@@ -23,7 +23,7 @@ by `{ "offset": <bytes>, "count": <elements>, "type": "f32"|"i32"|"u32"|"f64" }`
 {
   "format": "natron-geoarchive",
   "version": 1,
-  "generator": { "name": "usdhelper", "version": "0.1.0", "usd": "26.11" },
+  "generator": { "name": "usdhelper", "version": "0.2.0", "usd": "26.11" },
   "source": "C:/.../scene.usd",
   "upAxis": "Y" | "Z",
   "metersPerUnit": 1.0,
@@ -37,7 +37,9 @@ by `{ "offset": <bytes>, "count": <elements>, "type": "f32"|"i32"|"u32"|"f64" }`
   "meshes": [ ... ],
   "materials": [ ... ],
   "instancers": [ ... ],
-  "sceneObjects": [ ... ]
+  "sceneObjects": [ ... ],
+  "cameras": [ ... ],
+  "lights": [ ... ]
 }
 ```
 
@@ -57,9 +59,17 @@ Parents-before-children. `parent` indexes `nodes`, -1 = root.
   "role": "",                  // "prototype" for hidden instancer prototypes
   "hasTrs": false,
   "matrix": [16 floats],       // rest local, Natron column-major
-  "chanTr": -1, "chanRot": -1, "chanSc": -1, "chanWeights": -1
+  "chanTr": -1, "chanRot": -1, "chanSc": -1, "chanWeights": -1,
+  "anim": {                    // OPTIONAL: xform time samples
+    "times": [0.0417, 1.0],    // absolute source seconds (timeCode / tps)
+    "matrices": {offset,count,type:"f32"}   // N*16, column-major
+  }
 }
 ```
+
+Node `anim.matrices` are the composed local matrix at each authored xformOp
+time code. The frame evaluator linearly interpolates between samples; integer
+frames land exactly on a sample for normal frame-rate playback.
 
 ### meshes[]
 
@@ -80,9 +90,17 @@ into their instancer's local frame).
   "texCoordComponents": 2,
   "vertexColors": {offset,count,type:"f32"},  // per-corner r,g,b (optional)
   "hasVertexColors": false,
-  "vertexColorsAreMaterial": false
+  "vertexColorsAreMaterial": false,
+  "anim": {                    // OPTIONAL: point (vertex) time samples
+    "times": [0.0417, 1.0],
+    "points": {offset,count,type:"f32"}     // N * numVertices * 3
+  }
 }
 ```
+
+Mesh `anim` carries per-time vertex positions (same vertex count, so topology,
+UVs and vertex colors are reused). Topology animation is not carried; instancer
+transforms are still a single static sample in v1.
 
 ### materials[]
 
@@ -121,8 +139,45 @@ exists as a reserved flag for formats that do emit prototype nodes.
 
 `{ "path", "name", "type" }` for cameras/lights (Archive Contents tree).
 
+### cameras[] / lights[]
+
+Full rest-pose data for ReadGeo's **Import Cameras / Import Lights** buttons
+(consumed via `listUsdSceneObjectsViaHelper`). Matrices are the composed world
+matrix with `rootMatrix` (upAxis + metersPerUnit) baked in, Natron
+column-major. Lens/light attributes are sampled at `timeCodeUsed` and only when
+authored, matching the tinyusdz `listUsdSceneObjects` leg.
+
+```jsonc
+// cameras[]
+{
+  "path": "/World/Camera", "name": "Camera",
+  "world": [16 floats],
+  "focalLength": 50.0, "hAperture": 20.955, "vAperture": 15.2908,  // mm
+  "nearClip": 0.1, "farClip": 1000000.0,
+  "orthographic": false,
+  "shiftX": 0.0, "shiftY": 0.0,   // apertureOffset / aperture
+  "sensorFit": 1                   // 0 Independent, 1 Horizontal, 2 Vertical
+}
+
+// lights[]   kind: 0 Point, 1 Distant, 2 Spot, 3 Area, 4 Dome
+{
+  "path": "/World/Key", "name": "Key", "type": "RectLight",
+  "world": [16 floats],
+  "kind": 3,
+  "color": [1.0, 1.0, 1.0],
+  "intensity": 1.0, "exposure": 0.0,
+  "radius": 0.5,                   // sphere/disk/cylinder
+  "width": 1.0, "height": 1.0,     // RectLight
+  "length": 1.0,                   // CylinderLight
+  "angle": 1.06,                   // DistantLight: 2 * authored angle (deg)
+  "textureFile": "C:/.../env.exr"  // DomeLight HDRI (optional)
+}
+```
+
 ## v1 limits
 
-Static sample only (no animation samplers); `UsdSkel` rest pose; curves are
-tessellated to 4-sided tubes; deeper `UsdShade` deferred. See
+Xform + mesh-point animation samplers are carried (absolute-time seconds); the
+neutral evaluator interpolates them. Not carried: topology animation, `UsdSkel`
+skinning (rest pose only), morph targets, animated instancer transforms. Curves
+are tessellated to 4-sided tubes; deeper `UsdShade` deferred. See
 `Engine/Dev/OPENUSD-SCOPE.md`.

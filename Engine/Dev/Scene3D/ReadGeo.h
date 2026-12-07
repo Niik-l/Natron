@@ -123,6 +123,10 @@ public:
      * @param time Current time for animated transforms. Pass -1 for frame 0.
      */
     virtual MeshDataPtr getMeshData(double time = -1) const OVERRIDE;
+    // Scene formats (single mode): return the cached built snapshot (stable
+    // pointer, no per-call deep copy). Falls back to getMeshData() for
+    // sequences / legacy/non-scene sources.
+    virtual MeshDataPtr getMeshDataForDisplay(double time = -1) const OVERRIDE;
 
     /**
      * @brief Update the transform matrix for the given time.
@@ -200,6 +204,10 @@ public:
     bool getEntryWorldMatrix(int idx, double time, float outWorld[16]) const OVERRIDE;
     bool getRootMatrix(float outRoot[16]) const OVERRIDE;
     MaterialProvider* getEntryMaterialProvider(int idx) const OVERRIDE;
+    bool isInstancerAt(int idx) const OVERRIDE;
+    bool getInstancerAt(int idx, GeoArchiveInstancerData& out) const OVERRIDE;
+    MeshDataPtr getMeshDataByMeshIndex(int meshIndex, double time = -1.0) const OVERRIDE;
+    MaterialProvider* getMeshMaterialProviderByMeshIndex(int meshIndex) const OVERRIDE;
     /** @brief Per-face file materials of the single-mode MERGED mesh
      *  (the Cycles consumer). count = distinct file materials present on the
      *  last merged build (0 = none — consumers fall back to the node-level
@@ -280,7 +288,8 @@ private:
     // behavior onto ReadGeo's own state (rt / visible / entryMaterials /
     // seqRt under _meshMutex — the caller holds it). The knob-visibility
     // switch, filter application and info line mirror the archive node.
-    void loadArchiveGeo(const std::string& path);
+    void loadArchiveGeo(const std::string& path,
+                        const std::function<bool(double)>* progress = nullptr);
     // Re-build Materials: standalone ReadGeo + Material3D node set beside this
     // node that replicates the archive-mode output (ported from
     // ReadGeoArchive::rebuildMaterialsSet). Multi-emit mode only.
@@ -374,6 +383,10 @@ private:
     // called from render workers and the 3D-viewport paint.
     mutable std::mutex _meshMutex;
     mutable MeshDataPtr _lastMeshData;
+    // Last mesh successfully handed to display-only consumers. Kept across a
+    // reload so a frame change during a re-parse keeps the previous geometry
+    // on screen instead of dropping the SceneNode for 1-2 s.
+    mutable MeshDataPtr _lastDisplayMesh;
 };
 
 NATRON_NAMESPACE_EXIT

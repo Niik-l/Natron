@@ -41,6 +41,11 @@ public:
 
     /** Mesh at `time`. -1 means "static / frame 0". May return null. */
     virtual MeshDataPtr getMeshData(double time) const = 0;
+
+    /** Display/render fetch. Implementations may return their cached immutable
+     *  snapshot (the same pointer across calls) instead of a per-call copy.
+     *  The caller must treat the result as read-only. Defaults to getMeshData(). */
+    virtual MeshDataPtr getMeshDataForDisplay(double time) const { return getMeshData(time); }
 };
 
 NATRON_NAMESPACE_EXIT

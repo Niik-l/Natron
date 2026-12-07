@@ -31,6 +31,7 @@
 #include "../../KnobSerialization.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cassert>
 #include <cctype>
 #include <cmath>
@@ -681,6 +682,9 @@ struct ReadGeoPrivate
     // index. Guarded by _meshMutex (loaded under it; read on render threads).
     std::vector<int> visible;
     mutable std::map<int, std::shared_ptr<RGEntryMaterialAdapter>> entryMaterials;
+    // Prototype-mesh materials for native instancers, keyed by ARCHIVE MESH
+    // INDEX (prototype meshes have no node entry). Same lock as above.
+    mutable std::map<int, std::shared_ptr<RGEntryMaterialAdapter>> meshMaterials;
 
     // Single-mode merged mesh per-face file materials (the Cycles consumer):
     // distinct material indices of the last merged build (first-use order —
@@ -1416,6 +1420,7 @@ ReadGeo::knobChanged(KnobI* k, ValueChangedReasonEnum /*reason*/,
             _imp->seq = GeoSequenceInfo();
             _imp->visible.clear();
             _imp->entryMaterials.clear();
+            _imp->meshMaterials.clear();
             _imp->mergedMaterialList.clear();
             _imp->mergedMaterialAdapters.clear();
             _imp->seqRt.clear();
@@ -1568,6 +1573,16 @@ ReadGeo::loadGeoFromFile(const std::string& path)
     // Serialise (re)loads against getMeshData readers on render threads.
     std::unique_lock<std::mutex> lk(_meshMutex);
 
+    const bool dbgLoad = (std::getenv("NATRON_DEBUG_GEOIO") != NULL);
+    const std::chrono::steady_clock::time_point tLoadStart =
+        std::chrono::steady_clock::now();
+    auto loadStamp = [dbgLoad, tLoadStart](const char* what) {
+        if (!dbgLoad) return;
+        const std::chrono::duration<double> d =
+            std::chrono::steady_clock::now() - tLoadStart;
+        std::fprintf(stderr, "[GEOIO] load %-16s %.3fs\n", what, d.count());
+    };
+
     // GUI-only progress bridge: heavy scene builds start a ProgressPanel task
     // inside loadSceneGeo; this callback pumps the GUI safely by releasing the
     // load lock during processEvents (a re-entrant viewport/getMeshData call
@@ -1605,6 +1620,7 @@ ReadGeo::loadGeoFromFile(const std::string& path)
     _imp->frameCache.clear();
     _imp->visible.clear();
     _imp->entryMaterials.clear();
+    _imp->meshMaterials.clear();
     _imp->mergedMaterialList.clear();
     _imp->mergedMaterialAdapters.clear();
     _imp->seqRt.clear();
@@ -1615,7 +1631,8 @@ ReadGeo::loadGeoFromFile(const std::string& path)
     _imp->abcLoaded = false;
 
     if (path.empty()) {
-        // No file — no morph targets either; drop any weight knobs from a
+        _lastDisplayMesh.reset();
+        // No file �?" no morph targets either; drop any weight knobs from a
         // previously loaded file.
         std::vector<GeoMorphTargetRef> none;
         if (syncMorphWeightKnobs(none)) {
@@ -1669,6 +1686,9 @@ ReadGeo::loadGeoFromFile(const std::string& path)
     // DIFFERENT file? loadPath (not `path`) — sequences resolve to frame 0.
     const std::string prevLoaded = _imp->loadedFilePath;
     const bool fileChanged = prevLoaded.empty() ? false : (prevLoaded != loadPath);
+    if (fileChanged) {
+        _lastDisplayMesh.reset();
+    }
     const bool multiEmit = isMultiEmit();
     if (multiEmit) {
         // Object-hierarchy mode: the formats the GeoArchiveRuntime parse
@@ -1676,7 +1696,7 @@ ReadGeo::loadGeoFromFile(const std::string& path)
         // hierarchy support lands in phase 3 — keep the message explicit.
         if (e == ".gltf" || e == ".glb" || e == ".fbx" ||
             e == ".usd" || e == ".usda" || e == ".usdc" || e == ".usdz") {
-            loadArchiveGeo(path);
+            loadArchiveGeo(path, progressFn ? &progressFn : nullptr);
         } else if (e == ".obj") {
             loadObjArchiveGeo(path);
         } else if (e == ".abc") {
@@ -1701,6 +1721,7 @@ ReadGeo::loadGeoFromFile(const std::string& path)
             ".abc (Alembic) or .obj (Wavefront).");
     }
 
+    loadStamp("dispatch");
     // Non-scene formats carry no morph targets: drop any weight knobs left
     // over from a previous scene-format file (the runtime is not touched
     // here — loadSceneGeo manages it for the scene formats).
@@ -1743,16 +1764,24 @@ ReadGeo::loadGeoFromFile(const std::string& path)
     }
 
     _imp->isLoading = false;
+    loadStamp("pre-metadata");
     // Re-read metadata so getPreferredMetadata picks up the new
     // hasAnimatedXform / hasAnimatedVerts flags (Scene3D + ScanlineRender
     // cache need to see frame-varying when the new file has animation).
     refreshMetadata_public(true);
+    loadStamp("metadata");
 
     // Auto-refresh the consumer widgets (Archive contents tree). Outside
-    // _meshMutex — the slot calls getEntryTree which takes it (the
+    // _meshMutex - the slot calls getEntryTree which takes it (the
     // ReadAlembicArchive deadlock lesson).
     lk.unlock();
     Q_EMIT archiveReloaded();
+    // The loader may finish before any consumer repaint is scheduled (scripted
+    // graph creation, project open, or a Cycles viewer that rendered while the
+    // archive was still parsing). Refresh every viewer once the mesh cache is
+    // publishable, outside _meshMutex.
+    if (getApp()) getApp()->redrawAllViewers();
+    loadStamp("emit");
 }
 
 void
@@ -3585,10 +3614,32 @@ ReadGeo::loadSceneGeo(const std::string& path, const std::function<bool(double)>
     _imp->rt.clear();
 
     const bool reverse = _imp->reverseNormals.lock() && _imp->reverseNormals.lock()->getValue();
+
+    // USD parse (helper process + neutral archive) can be the long pole on
+    // large assemblies; give it the pumping/cancellable progress bridge.
+    AppInstancePtr parseApp = getApp();
+    NodePtr parseNode = getNode();
+    const bool showParseProgress = progress && isUsd && parseApp && parseNode &&
+                                   !parseApp->isBackground();
+    if (showParseProgress) {
+        parseApp->progressStart(parseNode,
+            tr("Loading geometry...").toStdString(), "readgeo_load", true);
+    }
+
     std::string err;
-    if (!_imp->rt.loadFile(path, reverse, err)) {
-        setPersistentMessage(eMessageTypeError, err);
+    if (!_imp->rt.loadFile(path, reverse, err, progress)) {
+        if (err == "cancelled") {
+            setPersistentMessage(eMessageTypeWarning,
+                tr("Loading canceled.").toStdString());
+        } else {
+            setPersistentMessage(eMessageTypeError, err);
+        }
+        if (showParseProgress) parseApp->progressEnd(parseNode);
         return;
+    }
+    if (showParseProgress) {
+        (*progress)(0.5);
+        parseApp->progressEnd(parseNode);
     }
     // Single-mesh mode applies transforms in its own build step (the merged
     // path multiplies worldMatrixAt into the corners; the single-part path
@@ -3826,7 +3877,13 @@ ReadGeo::buildSceneMesh(double time, const std::function<bool(double)>* progress
 
     const bool bake = imp->bakeTransforms.lock() && imp->bakeTransforms.lock()->getValue();
 
-    const std::tuple<int, int, bool> cacheKey(key, chosenIdx, bake);
+    // Frame-invariant files (no animated channels, not a sequence) produce the
+    // same merged geometry on every frame: cache one build and let frame
+    // changes reuse it (MooreLane: 10M verts would otherwise rebuild per frame).
+    const bool frameInvariant = (!imp->rt.hasAnimation && !imp->seq.isSequence);
+    const int evalKey = frameInvariant ? 0 : key;
+
+    const std::tuple<int, int, bool> cacheKey(evalKey, chosenIdx, bake);
     {
         std::map<std::tuple<int, int, bool>, MeshDataPtr>::const_iterator it =
             imp->builtCache.find(cacheKey);
@@ -3836,23 +3893,24 @@ ReadGeo::buildSceneMesh(double time, const std::function<bool(double)>* progress
     const double fps = getApp() ? getApp()->getProjectFrameRate() : 24.0;
     // Non-frozen sub-frame time (motion blur) lerps rigid transforms via
     // worldMatrixAt; the frozen evaluation maps to the exact frame.
-    const double timeEff = frozen ? (double)(key + 1) : time;
+    const double timeEff = frameInvariant ? 1.0
+                         : (frozen ? (double)(key + 1) : time);
 
     // Morph-weight override: fill the runtime store from the user's weight
     // knobs at the frame time the key maps to (matching the frame-cache
     // granularity — the same snap the file's animated weights get through
     // ensureFrameState). Must run before ensureFrameState: the evaluators
     // read the store. Caller holds _meshMutex.
-    applyMorphOverrideAt((double)(key + 1));
+    applyMorphOverrideAt((double)(evalKey + 1));
 
-    const std::shared_ptr<const GeoArchiveFrameEval> st = imp->rt.ensureFrameState(fps, key);
+    const std::shared_ptr<const GeoArchiveFrameEval> st = imp->rt.ensureFrameState(fps, evalKey);
 
     const std::string chosenLabel =
         (chosenIdx >= 0 && chosenIdx < (int)imp->partLabels.size())
             ? imp->partLabels[chosenIdx] : std::string();
     std::vector<int> usedMats;
     MeshDataPtr mesh = geoBuildSceneMeshCore(imp->rt, st, imp->meshEntries, chosenLabel,
-                                             chosenIdx, bake, fps, timeEff, key, &usedMats,
+                                             chosenIdx, bake, fps, timeEff, evalKey, &usedMats,
                                              progress);
     if (!mesh) {
         return MeshDataPtr();
@@ -4169,7 +4227,8 @@ ReadGeo::applyModeVisibility()
 }
 
 void
-ReadGeo::loadArchiveGeo(const std::string& path)
+ReadGeo::loadArchiveGeo(const std::string& path,
+                        const std::function<bool(double)>* progress)
 {
     // Caller (loadGeoFromFile) holds _meshMutex and the isLoading guard; the
     // multi state was already cleared there.
@@ -4196,16 +4255,54 @@ ReadGeo::loadArchiveGeo(const std::string& path)
 
     const bool reverse = _imp->reverseNormals.lock() &&
                          _imp->reverseNormals.lock()->getValue();
+
+    // Progress bridge: the USD helper can spend seconds composing/serializing
+    // a large scene. progress() releases the node mutex and pumps the GUI so
+    // the app stays responsive and the load can be cancelled.
+    AppInstancePtr progressApp = getApp();
+    NodePtr progressNode = getNode();
+    const bool showProgress = progress && progressApp && progressNode &&
+                              !progressApp->isBackground();
+    if (showProgress) {
+        progressApp->progressStart(progressNode,
+            tr("Loading geometry...").toStdString(), "readgeo_load", true);
+    }
+
+    const std::chrono::steady_clock::time_point tArchiveStart =
+        std::chrono::steady_clock::now();
     std::string err;
-    if (!_imp->rt.loadFile(referencePath, reverse, err)) {
-        setPersistentMessage(eMessageTypeError, err);
+    if (!_imp->rt.loadFile(referencePath, reverse, err, progress)) {
+        if (err == "cancelled") {
+            setPersistentMessage(eMessageTypeWarning,
+                tr("Loading canceled.").toStdString());
+        } else {
+            setPersistentMessage(eMessageTypeError, err);
+        }
         _imp->seq = GeoSequenceInfo();
         _imp->seqRt.clear();
+        if (showProgress) progressApp->progressEnd(progressNode);
         return;
     }
-    _imp->rt.bakeMeshWorld = _imp->bakeTransforms.lock() &&
-                             _imp->bakeTransforms.lock()->getValue();
+    // Multi-emit never bakes: the SceneNodes carry the file hierarchy and
+    // every consumer (viewport/Scanline/Cycles) applies the world matrices.
+    // Baking here re-transformed the ENTIRE archive on every frame change
+    // (e.g. MooreLane: 10.4M vertices per frame -> multi-second UI freeze).
+    _imp->rt.bakeMeshWorld = false;
+    if (std::getenv("NATRON_DEBUG_GEOIO")) {
+        const std::chrono::duration<double> d =
+            std::chrono::steady_clock::now() - tArchiveStart;
+        std::fprintf(stderr, "[GEOIO] load archive-parse   %.3fs\n", d.count());
+    }
     finishArchiveGeo(path);
+    if (std::getenv("NATRON_DEBUG_GEOIO")) {
+        const std::chrono::duration<double> d =
+            std::chrono::steady_clock::now() - tArchiveStart;
+        std::fprintf(stderr, "[GEOIO] load archive-finish  %.3fs\n", d.count());
+    }
+    if (showProgress) {
+        (*progress)(1.0);
+        progressApp->progressEnd(progressNode);
+    }
 }
 
 void
@@ -4522,8 +4619,8 @@ ReadGeo::ensureSequenceFrameArch(double time, bool* outFallbackToReference) cons
                                        "Sequence frame " + std::to_string(frame) + ": " + err);
         return std::shared_ptr<GeoArchiveRuntime>();
     }
-    frt->bakeMeshWorld = _imp->bakeTransforms.lock() &&
-                         _imp->bakeTransforms.lock()->getValue();
+    // Inherit the owning runtime's decision (multi-emit = never bake).
+    frt->bakeMeshWorld = _imp->rt.bakeMeshWorld;
 
     // Hierarchy consistency: the frame file must carry the reference's node
     // layout; a mismatching frame cannot be sampled safely (hold the
@@ -4972,22 +5069,14 @@ ReadGeo::getMeshDataAt(int idx, double time) const
     // Wireframe edges: the multi-emit payload producers (glTF/FBX frame
     // evaluation, OBJ multi, abc engine) never built edgeIndices — the
     // 3D viewport's wire/shaded-wire draws read mesh->edgeIndices and
-    // showed nothing. Build them lazily here (the same density gate as the
+    // showed nothing. The viewport builds them lazily (budgeted) instead; doing
     // single-mesh merged path in geoBuildSceneMeshCore, wrt faceIndices);
     // edges are derived from topology only, so the in-place per-frame
     // vertex mutation is unaffected and the cached payloads stay valid.
     // The edge build mutates a CACHED payload, so it must happen under the
     // same mesh mutex the impl (and its callers) run under.
-    MeshDataPtr out;
-    {
-        std::lock_guard<std::mutex> lk(_meshMutex);
-        out = getMeshDataAtImpl(idx, time);
-        if (out && out->numVertices > 0 && out->edgeIndices.empty() &&
-            !out->faceIndices.empty() && out->faceIndices.size() <= 4000000) {
-            importBuildEdgeIndices(out.get());
-        }
-    }
-    return out;
+    std::lock_guard<std::mutex> lk(_meshMutex);
+    return getMeshDataAtImpl(idx, time);
 }
 
 MeshDataPtr
@@ -5038,8 +5127,9 @@ ReadGeo::getMeshDataAtImpl(int idx, double time) const
     }
     // Entries whose payload depends on the frame evaluation: skinned
     // (CPU skinning), baked (world bake), and morph-carrying RIGID meshes.
-    const bool bakeOn = _imp->bakeTransforms.lock() &&
-                        _imp->bakeTransforms.lock()->getValue();
+    // Multi-emit never bakes (rt.bakeMeshWorld is false there), so a static
+    // archive mesh must not be pulled through ensureFrameState every frame.
+    const bool bakeOn = _imp->rt.bakeMeshWorld;
     const bool needsFrame = (md.skinIndex >= 0) || bakeOn ||
                             (md.morphs && !md.morphs->targets.empty());
     if (!_imp->seq.isSequence && (!needsFrame || time < 0.0)) {
@@ -5212,6 +5302,77 @@ ReadGeo::getEntryMaterialProvider(int idx) const
             m.baseColor[0], m.baseColor[1], m.baseColor[2], (int)m.present);
         std::fflush(stderr);
     }
+    return adapter.get();
+}
+
+bool
+ReadGeo::isInstancerAt(int idx) const
+{
+    std::lock_guard<std::mutex> lk(_meshMutex);
+    if (_imp->abcLoaded || !_imp->sceneLoaded) return false;
+    if (idx < 0 || idx >= (int)_imp->visible.size()) return false;
+    const int srcIdx = _imp->visible[idx];
+    if (srcIdx < 0 || srcIdx >= (int)_imp->rt.data.nodes.size()) return false;
+    const GeoArchiveNodeData& nd = _imp->rt.data.nodes[srcIdx];
+    return nd.isInstancer && nd.instancerIndex >= 0 &&
+           nd.instancerIndex < (int)_imp->rt.data.instancers.size();
+}
+
+bool
+ReadGeo::getInstancerAt(int idx, GeoArchiveInstancerData& out) const
+{
+    std::lock_guard<std::mutex> lk(_meshMutex);
+    if (_imp->abcLoaded || !_imp->sceneLoaded) return false;
+    if (idx < 0 || idx >= (int)_imp->visible.size()) return false;
+    const int srcIdx = _imp->visible[idx];
+    if (srcIdx < 0 || srcIdx >= (int)_imp->rt.data.nodes.size()) return false;
+    const GeoArchiveNodeData& nd = _imp->rt.data.nodes[srcIdx];
+    if (!nd.isInstancer || nd.instancerIndex < 0 ||
+        nd.instancerIndex >= (int)_imp->rt.data.instancers.size()) {
+        return false;
+    }
+    out = _imp->rt.data.instancers[nd.instancerIndex];
+    return true;
+}
+
+MeshDataPtr
+ReadGeo::getMeshDataByMeshIndex(int meshIndex, double /*time*/) const
+{
+    std::lock_guard<std::mutex> lk(_meshMutex);
+    if (_imp->abcLoaded || !_imp->sceneLoaded) return MeshDataPtr();
+    const GeoArchiveResult& data = _imp->rt.data;
+    if (meshIndex < 0 || meshIndex >= (int)data.meshes.size()) {
+        return MeshDataPtr();
+    }
+    const GeoArchiveMeshData& md = data.meshes[meshIndex];
+    if (!md.mesh) return MeshDataPtr();
+    // Native-instancer prototype meshes are emitted by the OpenUSD helper as
+    // pre-baked static samples (the prototype subtree transform is baked into
+    // the vertices); serve that persistent payload. Per-frame prototype
+    // deformation is a later phase.
+    return md.mesh;
+}
+
+MaterialProvider*
+ReadGeo::getMeshMaterialProviderByMeshIndex(int meshIndex) const
+{
+    std::lock_guard<std::mutex> lk(_meshMutex);
+    if (_imp->abcLoaded || !_imp->sceneLoaded) return nullptr;
+    if (meshIndex < 0 || meshIndex >= (int)_imp->rt.data.meshes.size()) {
+        return nullptr;
+    }
+    std::map<int, std::shared_ptr<RGEntryMaterialAdapter> >::const_iterator it =
+        _imp->meshMaterials.find(meshIndex);
+    if (it != _imp->meshMaterials.end()) return it->second.get();
+    const GeoArchiveMeshData& md = _imp->rt.data.meshes[meshIndex];
+    if (md.materialIndex < 0 ||
+        md.materialIndex >= (int)_imp->rt.data.materials.size() ||
+        !_imp->rt.data.materials[md.materialIndex].present) {
+        return nullptr;
+    }
+    std::shared_ptr<RGEntryMaterialAdapter> adapter =
+        std::make_shared<RGEntryMaterialAdapter>(_imp->rt.data.materials[md.materialIndex]);
+    _imp->meshMaterials[meshIndex] = adapter;
     return adapter.get();
 }
 
@@ -5561,7 +5722,21 @@ ReadGeo::importUsdSceneObjects(bool wantCameras)
     std::vector<GeoArchiveCameraData> cameras;
     std::vector<GeoArchiveLightData> lights;
     std::string err;
-    if (!listUsdSceneObjects(filePath, &cameras, &lights, err)) {
+    bool listed = false;
+    if (usdOpenUsdHelperEnabled()) {
+        listed = listUsdSceneObjectsViaHelper(filePath, &cameras, &lights, err);
+        if (!listed && std::getenv("NATRON_DEBUG_GEOIO")) {
+            std::fprintf(stderr, "[GEOIO] Import Cameras/Lights: OpenUSD helper "
+                                 "unavailable, falling back to tinyusdz: %s\n",
+                         err.c_str());
+        }
+    }
+    if (!listed) {
+        cameras.clear();
+        lights.clear();
+        listed = listUsdSceneObjects(filePath, &cameras, &lights, err);
+    }
+    if (!listed) {
         setPersistentMessage(eMessageTypeError,
             std::string("Import Cameras/Lights: ") + err);
         return;
@@ -5893,6 +6068,7 @@ ReadGeo::adoptSharedArchivePart(const GeoArchiveResult& partArchive,
     _imp->frameCache.clear();
     _imp->visible.clear();
     _imp->entryMaterials.clear();
+    _imp->meshMaterials.clear();
     _imp->seqRt.clear();
     _imp->abcEntries.clear();
     _imp->abcVisible.clear();
@@ -6521,6 +6697,41 @@ ReadGeo::getMeshDataAtSeqFrame(double time) const
     }
     _imp->frameCache.put(frame, mesh);
     return MeshDataPtr(new MeshData(*mesh));
+}
+
+MeshDataPtr
+ReadGeo::getMeshDataForDisplay(double time) const
+{
+    // Single-mesh scene formats: hand out the cached built snapshot. It is
+    // immutable after insertion, so the viewport/SceneGraph can hold the same
+    // pointer across paints (bounds/VBO caches stay warm). getMeshData() keeps
+    // its copy-on-read behaviour for consumers that need an isolated snapshot.
+    MeshDataPtr out;
+    bool singleMulti = false;
+    bool loaded = false;
+    bool seq = false;
+    {
+        std::lock_guard<std::mutex> lk(_meshMutex);
+        if (_imp) {
+            singleMulti = isMultiEmit();
+            loaded = _imp->sceneLoaded;
+            seq = _imp->seq.isSequence;
+        }
+        if (_imp && !singleMulti && !seq) {
+            if (loaded) out = buildSceneMesh(time);
+            if (!out) out = _lastDisplayMesh;
+            if (out) _lastDisplayMesh = out;
+        }
+    }
+    if (!out) out = getMeshData(time);
+    if (std::getenv("NATRON_DEBUG_GEOIO")) {
+        std::fprintf(stderr,
+                     "[GEOIO] display time=%.3f multi=%d loaded=%d seq=%d verts=%zu faces=%zu\n",
+                     time, (int)singleMulti, (int)loaded, (int)seq,
+                     out ? out->numVertices : (size_t)0,
+                     out ? out->numFaces : (size_t)0);
+    }
+    return out;
 }
 
 MeshDataPtr

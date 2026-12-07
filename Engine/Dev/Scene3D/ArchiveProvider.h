@@ -121,6 +121,32 @@ public:
      *  when null. Precedence in every consumer: downstream override >
      *  GeoMaterialOverride per-part > THIS entry material > node material. */
     virtual MaterialProvider* getEntryMaterialProvider(int idx) const { (void)idx; return nullptr; }
+
+    // --- Native instancers (UsdGeom.PointInstancer) ------------------------
+    // An archive entry may be a native instancer instead of a mesh: it carries
+    // prototype mesh indices + per-instance transforms. Consumers share one
+    // mesh per prototype (Cycles ccl::Mesh / Scanline geometry) and draw one
+    // instance per transform instead of duplicating geometry.
+
+    /** @brief True when visible entry `idx` is a native instancer node. */
+    virtual bool isInstancerAt(int idx) const { (void)idx; return false; }
+
+    /** @brief Fill the instancer record for visible entry `idx`.
+     *  @return false when the entry is not an instancer. */
+    virtual bool getInstancerAt(int idx, GeoArchiveInstancerData& out) const
+    { (void)idx; (void)out; return false; }
+
+    /** @brief Fetch a mesh by its ARCHIVE MESH INDEX (not entry index) — used
+     *  for instancer prototypes, which have no owning node entry. Returns the
+     *  persistent rest/evaluated payload (same address across calls) or null.
+     *  Pass time < 0 to skip per-frame evaluation. */
+    virtual MeshDataPtr getMeshDataByMeshIndex(int meshIndex, double time = -1.0) const
+    { (void)meshIndex; (void)time; return MeshDataPtr(); }
+
+    /** @brief File-authored material for an instancer prototype mesh, or
+     *  nullptr (falls back to the node/override material like entries). */
+    virtual MaterialProvider* getMeshMaterialProviderByMeshIndex(int meshIndex) const
+    { (void)meshIndex; return nullptr; }
 };
 
 NATRON_NAMESPACE_EXIT

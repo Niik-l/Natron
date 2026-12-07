@@ -321,3 +321,8 @@ tools/geoio-tests/
 tools/mask-tests/
 tools/trace-tests/
 tools/usd-scene-tests/
+# Vendored OpenUSD helper runtime (python-3.14 embeddable + usd-core cp314
+# wheel); large binaries staged by 06-install, not committed.
+tools/usdhelper/vendor/
+tools/usdhelper/native/build/
+tools/usdhelper/native/.deps/

@@ -89,6 +89,57 @@ log "Python stdlib (lib/python$PYV)"
 rm -rf "$I/lib/python$PYV"
 cp -r "$MINGW/lib/python$PYV" "$I/lib/python$PYV"
 
+# --- OpenUSD helper (bundled CPython 3.14 embeddable + usd-core wheel) ---
+# The MSYS2 Python cannot load the MSVC usd-core wheel (it links python314.dll,
+# while MSYS2 ships libpython3.14.dll), so ship the official embeddable runtime
+# plus the cp314 wheel. Staged at bin/usdhelper; ReadGeo auto-discovers it, so
+# the OpenUSD import path is on by default with no environment variables.
+USDH_SRC="$NATRON_ROOT/Natron/tools/usdhelper"
+USDH_VENDOR="$USDH_SRC/vendor"
+USDH_PYZIP="$USDH_VENDOR/python-3.14.0-embed-amd64.zip"
+USDH_WHEEL="$USDH_VENDOR/usd_core-26.11-cp314-none-win_amd64.whl"
+USDH_NP_WHEEL="$USDH_VENDOR/numpy-2.5.5-cp314-cp314-win_amd64.whl"
+if [ -f "$USDH_PYZIP" ] && [ -f "$USDH_WHEEL" ]; then
+  log "OpenUSD helper (python 3.14 embeddable + usd-core 26.11)"
+  rm -rf "$I/bin/usdhelper"
+  mkdir -p "$I/bin/usdhelper/python/Lib/site-packages"
+  cp "$USDH_SRC/usdhelper.py" "$I/bin/usdhelper/"
+  ( cd "$I/bin/usdhelper/python" && unzip -oq "$USDH_PYZIP" )
+  ( cd "$I/bin/usdhelper/python/Lib/site-packages" && unzip -oq "$USDH_WHEEL" )
+  # NumPy accelerates the helper's large-mesh primvar expansion (optional; the
+  # helper falls back to pure Python when it is absent).
+  if [ -f "$USDH_NP_WHEEL" ]; then
+    ( cd "$I/bin/usdhelper/python/Lib/site-packages" && unzip -oq "$USDH_NP_WHEEL" )
+  fi
+  printf 'python314.zip\n.\nLib/site-packages\nimport site\n' \
+    > "$I/bin/usdhelper/python/python314._pth"
+  # Optional native helper (MSVC + usd_ms.dll). Static mesh scenes go through
+  # this; ReadGeo falls back to the Python helper for unsupported features.
+  USDH_NATIVE="$USDH_SRC/native/build/usdhelper_native.exe"
+  if [ -f "$USDH_NATIVE" ]; then
+    cp "$USDH_NATIVE" "$I/bin/usdhelper/"
+    for f in usd_ms.dll tbb12.dll tbbmalloc.dll tbbmalloc_proxy.dll; do
+      [ -f "$I/bin/usdhelper/python/Lib/site-packages/pxr/$f" ] && \
+        cp "$I/bin/usdhelper/python/Lib/site-packages/pxr/$f" "$I/bin/usdhelper/"
+    done
+    for f in python314.dll vcruntime140.dll vcruntime140_1.dll; do
+      [ -f "$I/bin/usdhelper/python/$f" ] && \
+        cp "$I/bin/usdhelper/python/$f" "$I/bin/usdhelper/"
+    done
+    [ -f "$USDH_SRC/native/build/msvcp140.dll" ] && \
+      cp "$USDH_SRC/native/build/msvcp140.dll" "$I/bin/usdhelper/"
+    ok "native OpenUSD helper staged (usdhelper_native.exe)"
+  fi
+  usdver="$("$I/bin/usdhelper/python/python.exe" -c "from pxr import Usd; print('.'.join(map(str,Usd.GetVersion())))" 2>/dev/null || true)"
+  if [ -n "$usdver" ]; then
+    ok "OpenUSD helper staged (usd $usdver)"
+  else
+    warn "OpenUSD helper staged but pxr import failed — ReadGeo falls back to tinyusdz"
+  fi
+else
+  warn "OpenUSD helper vendor files missing (tools/usdhelper/vendor) — skipping; ReadGeo USD uses tinyusdz"
+fi
+
 # --- OFX plugins into .ofx.bundle/Contents/Win64 ---
 log "OFX plugins (Misc, CImg, IO, Arena)"
 install_ofx() { # name srcpath

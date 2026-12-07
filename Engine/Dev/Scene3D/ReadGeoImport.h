@@ -44,6 +44,7 @@
 #include "MeshData.h"
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -168,6 +169,12 @@ struct GeoArchiveNodeData
     // WEIGHTS targets the node's mesh morph targets (glTF "weights" path;
     // FBX weights are evaluated live inside ufbx instead).
     int chanTr = -1, chanRot = -1, chanSc = -1, chanWeights = -1;
+
+    // OpenUSD neutral-archive path: composed local-matrix time samples for this
+    // node's xform animation, in ABSOLUTE source seconds (timeCode / tps).
+    // Empty = static (use localMatrix). Num samples = animTimes.size().
+    std::vector<double> animTimes;
+    std::vector<float> animMatrices;   // animTimes.size() * 16, column-major
 };
 
 /** One morph target (glTF morph target / FBX blend shape) of a mesh piece:
@@ -217,6 +224,12 @@ struct GeoArchiveMeshData
     // animation channels bind there (a skinned mesh entry attaches to the
     // archive root, so parentIndex can't reach the owner).
     int morphNodeIndex = -1;
+
+    // OpenUSD neutral-archive path: per-time vertex samples (absolute seconds,
+    // parallel to `mesh->numVertices`). Empty = static. Topology animation is
+    // not carried in v1.
+    std::vector<double> animTimes;
+    std::vector<float> animPoints;     // animTimes.size() * numVertices * 3
 };
 
 /** One prototype group of a native instancer: the mesh entries it
@@ -400,6 +413,18 @@ bool evaluateUsdArchiveFrame(void* stage,
                              std::string& err,
                              const GeoArchiveMorphOverride* morphOverride = NULL);
 
+/** Evaluate one frame of a USD archive loaded through the OpenUSD helper
+ *  (neutral `.usdarc`, no live Stage / no tinyusdz). Uses the per-node matrix
+ *  samples and per-mesh point samples carried in the archive; static entries
+ *  replay their rest pose. `srcTime` is relative to `data.animTimeBegin` and
+ *  the samples are in absolute source seconds. Implemented in
+ *  ReadGeoArchiveUsdNeutral.cpp. */
+bool evaluateUsdNeutralArchiveFrame(const GeoArchiveResult& data,
+                                    double srcTime,
+                                    GeoArchiveFrameEval& out,
+                                    std::string& err,
+                                    const GeoArchiveMorphOverride* morphOverride = NULL);
+
 // --- OpenUSD out-of-process helper (Engine/Dev/OPENUSD-SCOPE.md) -----------
 //
 // The pxr-backed helper (tools/usdhelper/usdhelper.py) composes the stage,
@@ -419,12 +444,15 @@ bool usdOpenUsdHelperEnabled();
  *  malformed archive); callers then fall back to tinyusdz. Implemented in
  *  ReadGeoArchiveUsdNeutral.cpp. */
 GeoArchiveResult loadUsdArchiveViaOpenUsdHelper(const std::string& sourcePath,
-                                                std::string& err);
+                                                std::string& err,
+                                                const std::function<bool(double)>* progress = nullptr);
 
 /** Parse an existing neutral archive file into GeoArchiveResult (no helper
- *  process). Exposed for tests/tools. */
+ *  process). Exposed for tests/tools. `progress` receives 0..1 and returns
+ *  false to cancel. */
 GeoArchiveResult loadUsdNeutralArchive(const std::string& neutralPath,
-                                       std::string& err);
+                                       std::string& err,
+                                       const std::function<bool(double)>* progress = nullptr);
 
 // --- USD cameras & lights (ReadGeo "Import Cameras" / "Import Lights") -----
 //
@@ -489,6 +517,17 @@ bool listUsdSceneObjects(const std::string& path,
                          std::vector<GeoArchiveCameraData>* cameras,
                          std::vector<GeoArchiveLightData>* lights,
                          std::string& err);
+
+/** Helper-backed variant of listUsdSceneObjects(). Runs (or reuses) the OpenUSD
+ *  pxr helper for `sourcePath` and reads the cameras/lights it emitted, so
+ *  Import Cameras/Lights matches the geometry the helper imported (composed
+ *  references, deinstanced, stage-normalized). Returns false with `err` set
+ *  when the helper is disabled/unavailable; callers then fall back to
+ *  listUsdSceneObjects(). Implemented in ReadGeoArchiveUsdNeutral.cpp. */
+bool listUsdSceneObjectsViaHelper(const std::string& sourcePath,
+                                  std::vector<GeoArchiveCameraData>* cameras,
+                                  std::vector<GeoArchiveLightData>* lights,
+                                  std::string& err);
 
 // --- shared per-frame runtime (GeoArchiveRuntime, ReadGeoImport.cpp) -------
 //
@@ -570,7 +609,8 @@ struct GeoArchiveRuntime
      *  (channel bindings, skinned payloads, or an FBX animation stack).
      *  Caller holds the data guard. Returns false with `err` filled when
      *  the file cannot be read or parsed. */
-    bool loadFile(const std::string& path, bool reverseWinding, std::string& err);
+    bool loadFile(const std::string& path, bool reverseWinding, std::string& err,
+                  const std::function<bool(double)>* progress = nullptr);
 
 private:
     mutable std::mutex frameMutex;

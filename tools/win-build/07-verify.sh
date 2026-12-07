@@ -67,4 +67,32 @@ ok "Qt image-format plugins present (jpg, tiff, webp)"
 
 if grep -qi "Failed to import qtpy" <<<"$out"; then warn "qtpy import warning present (check DLL bundling in App/ and Renderer/)"
 else ok "qtpy OK"; fi
+
+# --- OpenUSD helper (bundled CPython 3.14 + usd-core) ---
+USDH="$I/bin/usdhelper"
+if [ -f "$USDH/python/python.exe" ] && [ -f "$USDH/usdhelper.py" ]; then
+  usdver="$("$USDH/python/python.exe" "$USDH/usdhelper.py" --version 2>&1 || true)"
+  grep -q "usdhelper" <<<"$usdver" || die "OpenUSD helper --version failed: $usdver"
+  ok "OpenUSD helper OK ($usdver)"
+  if [ -f "$USDH/usdhelper_native.exe" ]; then
+    nver="$(cd "$USDH" && ./usdhelper_native.exe --version 2>&1 || true)"
+    grep -q "usdhelper_native" <<<"$nver" || die "native OpenUSD helper --version failed: $nver"
+    ok "native OpenUSD helper OK ($nver)"
+  fi
+  fixture="$NATRON_ROOT/Natron/tools/geoio-tests/assets/usd_cube.usda"
+  if [ -f "$fixture" ]; then
+    tmpd="$(mktemp -d)"
+    if "$USDH/python/python.exe" "$USDH/usdhelper.py" --input "$fixture" --out "$tmpd/x.usdarc" >/dev/null 2>&1 \
+       && [ -s "$tmpd/x.usdarc" ]; then
+      ok "OpenUSD helper round-trip OK"
+    else
+      rm -rf "$tmpd"; die "OpenUSD helper round-trip failed"
+    fi
+    rm -rf "$tmpd"
+  else
+    log "SKIP OpenUSD helper round-trip (usd_cube fixture absent)"
+  fi
+else
+  warn "OpenUSD helper not staged — ReadGeo USD uses tinyusdz fallback"
+fi
 ok "Phase 07 (verify) complete — install at $I is good"

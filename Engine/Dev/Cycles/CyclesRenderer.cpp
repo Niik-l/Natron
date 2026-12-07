@@ -2268,6 +2268,170 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
         const SceneNode& sn = sceneNodes[i];
         if (!sn.visible) continue;
 
+        // --- Native instancer (UsdGeom.PointInstancer via OpenUSD helper) ---
+        // One shared ccl::Mesh per prototype mesh index + one ccl::Object per
+        // instance transform (true Cycles instancing, no geometry duplication).
+        if (sn.type == eSceneNodeInstancer) {
+            NodePtr instSrc = sn.sourceNode.lock();
+            if (!instSrc) continue;
+            EffectInstancePtr instEff = instSrc->getEffectInstance();
+            ArchiveProvider* instAp = instEff
+                ? dynamic_cast<ArchiveProvider*>(instEff.get()) : nullptr;
+            GeoArchiveInstancerData instData;
+            if (!instAp || !instAp->getInstancerAt(sn.archiveEntryIdx, instData)) {
+                continue;
+            }
+            const ccl::Transform baseTfm = natronMatrixToCyclesTransform(sn.worldMatrix);
+
+            NodePtr matOverrideNode = sn.materialNode.lock();
+            MaterialProvider* partMat = matOverrideNode
+                ? dynamic_cast<MaterialProvider*>(matOverrideNode->getEffectInstance().get())
+                : nullptr;
+
+            std::map<int, ccl::Mesh*> protoMeshes;
+            for (std::size_t pi = 0; pi < instData.prototypes.size(); ++pi) {
+                const GeoArchiveInstancerPrototype& proto = instData.prototypes[pi];
+                for (std::size_t mi = 0; mi < proto.meshIndices.size(); ++mi) {
+                    const int meshIndex = proto.meshIndices[mi];
+                    if (protoMeshes.find(meshIndex) != protoMeshes.end()) continue;
+                    MeshDataPtr md = instAp->getMeshDataByMeshIndex(meshIndex, time);
+                    if (!md || md->numVertices == 0) {
+                        protoMeshes[meshIndex] = nullptr;
+                        continue;
+                    }
+
+                    ccl::Mesh* pm = scene->create_node<ccl::Mesh>();
+                    std::vector<int> tri;
+                    std::vector<ccl::float2> triUV;
+                    const bool hasUV = md->hasUVs && !md->uvs.empty();
+                    const bool uvsPerCorner = hasUV &&
+                        md->uvs.size() >= md->faceIndices.size() * 2;
+                    std::size_t off = 0;
+                    for (std::size_t f = 0; f < md->numFaces; ++f) {
+                        const int cnt = md->faceCounts[f];
+                        for (int t = 1; t < cnt - 1; ++t) {
+                            const int i0 = md->faceIndices[off];
+                            const int i1 = md->faceIndices[off + t];
+                            const int i2 = md->faceIndices[off + t + 1];
+                            tri.push_back(i0);
+                            tri.push_back(i1);
+                            tri.push_back(i2);
+                            if (hasUV) {
+                                if (uvsPerCorner) {
+                                    triUV.push_back(ccl::make_float2(md->uvs[off * 2], md->uvs[off * 2 + 1]));
+                                    triUV.push_back(ccl::make_float2(md->uvs[(off + t) * 2], md->uvs[(off + t) * 2 + 1]));
+                                    triUV.push_back(ccl::make_float2(md->uvs[(off + t + 1) * 2], md->uvs[(off + t + 1) * 2 + 1]));
+                                } else if (i0 >= 0 && i0 < md->numVertices &&
+                                           i1 >= 0 && i1 < md->numVertices &&
+                                           i2 >= 0 && i2 < md->numVertices) {
+                                    triUV.push_back(ccl::make_float2(md->uvs[i0 * 2], md->uvs[i0 * 2 + 1]));
+                                    triUV.push_back(ccl::make_float2(md->uvs[i1 * 2], md->uvs[i1 * 2 + 1]));
+                                    triUV.push_back(ccl::make_float2(md->uvs[i2 * 2], md->uvs[i2 * 2 + 1]));
+                                }
+                            }
+                        }
+                        off += cnt;
+                    }
+                    pm->reserve_mesh(md->numVertices, tri.size() / 3);
+                    for (std::size_t v = 0; v < md->numVertices; ++v) {
+                        pm->add_vertex(ccl::make_float3(md->vertices[v * 3],
+                                                        md->vertices[v * 3 + 1],
+                                                        md->vertices[v * 3 + 2]));
+                    }
+                    for (std::size_t t = 0; t + 2 < tri.size(); t += 3) {
+                        pm->add_triangle(tri[t], tri[t + 1], tri[t + 2], 0, true);
+                    }
+                    if (!triUV.empty() && triUV.size() == (tri.size() / 3) * 3) {
+                        ccl::Attribute* uvAttr = pm->attributes.add(
+                            ccl::ATTR_STD_UV, ccl::ustring("UVMap"));
+                        ccl::float2* uvDst = uvAttr->data_float2();
+                        for (std::size_t c = 0; c < triUV.size(); ++c) uvDst[c] = triUV[c];
+                    }
+                    if (md->hasVertexColors &&
+                        md->vertexColors.size() == md->faceIndices.size() * 3) {
+                        std::vector<ccl::float4> triCol;
+                        triCol.reserve(tri.size());
+                        std::size_t coff = 0;
+                        for (std::size_t f = 0; f < md->numFaces; ++f) {
+                            const int cnt = md->faceCounts[f];
+                            const float* c = &md->vertexColors[coff * 3];
+                            for (int t = 1; t < cnt - 1; ++t) {
+                                for (int k = 0; k < 3; ++k) {
+                                    triCol.push_back(ccl::make_float4(c[0], c[1], c[2], 1.0f));
+                                }
+                            }
+                            coff += cnt;
+                        }
+                        if (triCol.size() == (tri.size() / 3) * 3) {
+                            ccl::Attribute* colAttr = pm->attributes.add(
+                                ccl::ustring("geo_face_color"), ccl::TypeRGBA,
+                                ccl::ATTR_ELEMENT_CORNER);
+                            ccl::float4* cDst = colAttr->data_float4();
+                            for (std::size_t c = 0; c < triCol.size(); ++c) cDst[c] = triCol[c];
+                        }
+                    }
+
+                    MaterialProvider* mp = partMat;
+                    if (!mp) mp = materialOverride;
+                    if (!mp) mp = instAp->getMeshMaterialProviderByMeshIndex(meshIndex);
+                    if (!mp) mp = dynamic_cast<MaterialProvider*>(instEff.get());
+                    ccl::Shader* shader = mp ? createMaterialShader(scene, mp, time) : nullptr;
+                    if (!shader) {
+                        shader = scene->create_node<ccl::Shader>();
+                        shader->name = ccl::ustring("default_surface");
+                        auto pg = ccl::make_unique<ccl::ShaderGraph>();
+                        ccl::PrincipledBsdfNode* bsdf = pg->create_node<ccl::PrincipledBsdfNode>();
+                        bsdf->set_base_color(ccl::make_float3(0.6f, 0.6f, 0.6f));
+                        bsdf->set_roughness(0.5f);
+                        pg->connect(bsdf->output("BSDF"), pg->output()->input("Surface"));
+                        shader->set_graph(std::move(pg));
+                        shader->tag_update(scene);
+                    }
+                    ccl::array<ccl::Node*> usedShaders;
+                    usedShaders.push_back_slow(shader);
+                    pm->set_used_shaders(usedShaders);
+                    protoMeshes[meshIndex] = pm;
+                }
+            }
+
+            const std::string instVisKey = instSrc->getScriptName_mt_safe();
+            for (std::size_t pi = 0; pi < instData.prototypes.size(); ++pi) {
+                const GeoArchiveInstancerPrototype& proto = instData.prototypes[pi];
+                const int nInst = (int)(proto.restTransforms.size() / 16);
+                for (int k = 0; k < nInst; ++k) {
+                    const ccl::Transform instTfm =
+                        baseTfm * natronMatrixToCyclesTransform(
+                                     &proto.restTransforms[(std::size_t)k * 16]);
+                    for (std::size_t mi = 0; mi < proto.meshIndices.size(); ++mi) {
+                        std::map<int, ccl::Mesh*>::const_iterator it =
+                            protoMeshes.find(proto.meshIndices[mi]);
+                        if (it == protoMeshes.end() || !it->second) continue;
+                        ccl::Object* obj = scene->create_node<ccl::Object>();
+                        obj->set_geometry(it->second);
+                        obj->set_tfm(instTfm);
+                        applyCryptoNames(obj, sg, sn, instSrc);
+                        if (visibilityMap) {
+                            std::map<std::string, ObjectVisibility>::const_iterator vit =
+                                visibilityMap->find(instVisKey);
+                            if (vit != visibilityMap->end()) {
+                                if (vit->second.isExcluded) {
+                                    obj->set_visibility(0);
+                                } else {
+                                    obj->set_visibility(vit->second.rayVisibility);
+                                    obj->set_use_holdout(vit->second.isHoldout);
+                                }
+                            }
+                        }
+                        if (holdoutObjects && holdoutObjects->count(instVisKey)) {
+                            obj->set_use_holdout(true);
+                        }
+                        obj->tag_update(scene);
+                    }
+                }
+            }
+            continue;
+        }
+
         // --- Particles: render as PointCloud or instanced geo ---
         if (sn.type == eSceneNodeParticles) {
             NodePtr srcNode = sn.sourceNode.lock();

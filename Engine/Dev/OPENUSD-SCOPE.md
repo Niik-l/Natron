@@ -8,8 +8,22 @@ implementation. tinyusdz stays frozen as a legacy read-only bridge (see that dec
 
 - **Backend:** OpenUSD (`pxr`) becomes the USD import engine for `ReadGeo`.
 - **Delivery:** an **out-of-process pxr helper**. Natron never links `pxr`.
-- **Helper runtime:** Natron's own bundled **Python 3.14** plus the **`usd-core` wheel**
-  (confirmed: `usd_core-26.11-cp314-none-win_amd64.whl`, 13.7 MB, wheel-only).
+- **Helper runtime:** an **official CPython 3.14 embeddable** distribution plus the
+  **`usd-core` wheel** (`usd_core-26.11-cp314-none-win_amd64.whl`, 13.7 MB). The MSYS2
+  Python cannot load this MSVC wheel (it links `python314.dll`, MSYS2 ships
+  `libpython3.14.dll`), hence the separate embeddable runtime.
+- **Native helper (2026-12-07):** a small MSVC `usdhelper_native.exe` now links the
+  wheel's `usd_ms.dll` and writes the same neutral archive for static mesh scenes
+  (hierarchy, transforms, materials, UVs, cameras, lights). It exits 3 for instancers,
+  curves, skinning, or animation so `ReadGeo` falls back to the Python helper. MooreLane
+  buffer output is byte-identical to the Python helper. Build/stage notes are in
+  `Natron/tools/usdhelper/README.md`.
+  **Verified 2026-12-07:** `usd_read_test` 18/18 (native static legs, Python fallback for
+  the animated fixture); `4004MooreLane_Assembly.usda` native vs Python `.usdarc`
+  byte-identical (SHA-256 match, 922,818,770 bytes; Natron loads `707 parts, 10417179
+  verts, 10619777 faces` through the native helper) and `Kitchen_set.usd` likewise;
+  classroom, city and humanfemale exit 3 and fall back to Python as designed;
+  `usd_camlight_test` DONE_OK (native archive carries 1 camera / 4 lights).
 - **Output:** the helper emits a **neutral archive directly** against the
   `GeoArchiveResult` / `GeoArchiveFrameEval` contract (decided 2026-12-05). No
   flatten-to-`.usdc` intermediate; `ReadGeo` no longer re-parses through tinyusdz on the
@@ -69,8 +83,8 @@ usdhelper --input <source.usd*> --out <temp.usdc> --time <default|frame> \
           --report <manifest.json> [--options <json>]
 ```
 
-- Runs under `Natron-install/bin/usdhelper/python` (staged from Natron's bundled 3.14 +
-  `usd-core`); never `Blender`.
+- Runs under `Natron-install/bin/usdhelper/python` (staged official CPython 3.14
+  embeddable + `usd-core`); never `Blender`.
 - Emits progress lines on stderr; `ReadGeo` forwards them to `progressStart/Update` and
   kills the child on cancel.
 - Exit code + manifest (`source`, `helperVersion`, `usdVersion`, counts, warnings,
@@ -140,13 +154,17 @@ usdhelper --input <source.usd*> --out <temp.usdc> --time <default|frame> \
 
 ## 6. Packaging and build integration
 
-- Vendor/pin `usd-core` (26.11, cp314) in the local package set or a helper venv staged by
-  `06-install`; do **not** depend on Blender at runtime.
+- Vendor/pin `usd-core` (26.11, cp314) + `python-3.14.0-embed-amd64.zip` under
+  `Natron/tools/usdhelper/vendor/` (gitignored); `06-install` unpacks them into
+  `Natron-install/bin/usdhelper/`. Do **not** depend on Blender at runtime.
 - Track the helper under `Natron/tools/usdhelper/`; install to
-  `Natron-install/bin/usdhelper/`.
-- `06-install` stages the venv + script; `07-verify` runs `usdhelper --version` and a
+  `Natron-install/bin/usdhelper/` with `python/python.exe` + `usdhelper.py`.
+- `ReadGeo` auto-discovers `<exe>/../bin/usdhelper`; `NATRON_USD_OPENUSD` /
+  `NATRON_USD_HELPER_PY` / `NATRON_USD_HELPER_SCRIPT` remain as overrides.
+- `06-install` stages the runtime + script; `07-verify` runs `usdhelper --version` and a
   minimal USD round-trip, and confirms `ReadGeo` still loads the existing USD fixtures.
-- Keep tinyusdz and the `NATRON_HAVE_USD` gate; add a separate helper-availability probe.
+- Keep tinyusdz and the `NATRON_HAVE_USD` gate as the fallback until the helper bundle
+  ships everywhere.
 
 ## 7. Risks / mitigations
 
@@ -207,12 +225,70 @@ fails — v1 is static); `city` loads 8 prototype meshes + 1 instancer / 40,000 
 73,664 verts (exact truth match).
 
 **Not yet done (next):**
-1. Consumer-side native instancer rendering: SceneGraph `eSceneNodeInstancer`,
-   `ArchiveProvider::getInstancerAt`/`getMeshDataByMeshIndex`, Cycles shared-`ccl::Mesh`
-   + per-instance `ccl::Object`, ScanlineRender `GeoData`/instance, Viewport3D draw, and
-   ArchiveTreeWidget rows. Until then `city` parses but does not draw.
-2. `listUsdSceneObjects` (Import Cameras/Lights) still uses tinyusdz; move it onto the
-   helper (camera/light data is already emitted in the archive).
-3. Animation samplers (xform/points time samples) so the neutral path matches tinyusdz's
-   USD animation; then flip the helper to the default and retire the tinyusdz USD path.
-4. `usd-core` staging in `06-install` + a `07-verify` helper round-trip check.
+1. ~~Consumer-side native instancer rendering~~ **DONE 2026-12-06**: `ArchiveProvider`
+   gained `isInstancerAt`/`getInstancerAt`/`getMeshDataByMeshIndex`/
+   `getMeshMaterialProviderByMeshIndex` (implemented by ReadGeo over the visible idx
+   space; prototype meshes keyed by archive mesh index). SceneGraph emits
+   `eSceneNodeInstancer`; Cycles builds one shared `ccl::Mesh` per prototype mesh index
+   plus one `ccl::Object` per instance transform; ScanlineRender shares the VBO and
+   draws once per instance (`GeoData::instanceTransforms`); Viewport3D draws prototype
+   meshes per instance. Also fixed `tools/usd-scene-tests/scripts/flatten_usd.py`
+   erasing PointInstancer arrays (it copied the empty default instead of the time
+   sample). Verified: `city` rig IoU 0.998–0.9998, EV ±0.03, PSNR ~72 dB vs Blender.
+   Remaining polish: ArchiveTreeWidget rows for prototype meshes/instances.
+2. ~~`listUsdSceneObjects` (Import Cameras/Lights) still uses tinyusdz~~ **DONE
+   2026-12-06**: the helper now emits full `cameras[]`/`lights[]` records (rest world
+   matrix with rootMatrix baked, authored-only lens/light values matching the tinyusdz
+   leg) and `listUsdSceneObjectsViaHelper()` consumes them, reusing the geometry-load
+   `.usdarc` when present; tinyusdz remains the fallback. `usd_camlight_test.py`
+   DONE_OK on both paths.
+3. ~~Animation samplers (xform/points time samples)~~ **DONE 2026-12-06**: the helper
+   emits per-node composed-local-matrix samples (`anim.matrices`) and per-mesh point
+   samples (`anim.points`) at authored time codes (absolute seconds); the neutral
+   archive stores them on `GeoArchiveNodeData`/`GeoArchiveMeshData` and
+   `evaluateUsdNeutralArchiveFrame()` interpolates them in-process (no pxr at render
+   time). `usd_anim_cube` renders pixel-identical to the tinyusdz path and the smoke
+   suite is 18/18 DONE_OK.
+4. ~~`usd-core` staging + default helper~~ **DONE 2026-12-06**: `06-install` stages an
+   official CPython 3.14 embeddable + `usd-core` 26.11 cp314 wheel at
+   `Natron-install/bin/usdhelper/` (the MSYS2 Python cannot load the MSVC wheel:
+   `python314.dll` vs `libpython3.14.dll`); `07-verify` runs `usdhelper --version` and a
+   fixture round-trip. `usdOpenUsdHelperEnabled()` now defaults ON when a staged bundle
+   or explicit env vars are present (`NATRON_USD_OPENUSD=0` forces the tinyusdz path);
+   the dev `build-qt6` tree without a staged bundle still falls back to tinyusdz.
+
+**2026-12-06 material fixes (helper parity):** once the helper became the default,
+classroom rendered plain white. Three helper bugs were fixed in `usdhelper.py`:
+(1) an unauthored/connected `emissiveColor` yielded `None`, and
+`to_float3(None, [1,1,1])` enabled white emission on every material — only a real
+value may enable emission now; (2) newer `pxr` returns a `UsdShade.ConnectableAPI`
+from `GetConnectedSource()`, so `GetIdAttr()` threw and **all** texture maps were
+dropped — the source is now normalized to a `UsdShade.Shader` (classroom textures
+resolve again); (3) `inputs:normal` is filtered to real normal-map filenames (the
+classroom asset wires AO/albedo images there). Also the helper cache key now includes
+the helper script's size/mtime so a helper upgrade invalidates old `.usdarc` files.
+Classroom authored now matches Blender's brightness (RGB avg 0.00166 vs 0.0019;
+white before), humanfemale rig IoU 1.0, `usd_read_test` 18/18, camlight DONE_OK.
+
+**2026-12-06 performance (MooreLane assembly):** `4004MooreLane_Assembly.usda` is10.4M verts / 10.6M faces / 707 meshes / 1144 nodes and is entirely left-handed.
+Fixes: (1) helper NumPy path - pxr Vt arrays convert to NumPy with zero copy, the
+left-handed winding flip is a vectorized per-face permutation, and buffer writing
+uses `array` (helper 129 s -> ~5 s; NumPy shipped in `tools/usdhelper/vendor` and
+staged by `06-install`); (2) the `.usdarc` is reused when the normalized source path + helper
+content hash match (cold load ~6 s, reload ~0.6 s; GUI/Renderer share it; the
+`%TEMP%` cache is bounded to ~4 GB); (3) multi-emit no longer bakes
+mesh vertices per frame (that re-transformed 10.4M vertices on every frame
+change); (4) SceneGraph caches local AABBs and the pivot pass no longer scans
+every vertex per paint; (5) edge-index building is lazy/budgeted; (6) the 3D
+viewport draws real geometry from a compact retained VBO above 2.5M triangles
+(the AABB proxy stopgap was removed); (7) the helper wait and
+neutral parse expose cancellable progress that pumps the GUI event loop. Parity
+on classroom/kitchen/humanfemale/city is unchanged. The AABB proxy is a temporary
+stopgap; see **`USD-PERFORMANCE-PLAN.md`** for the compiled-helper, GPU-VBO viewport,
+retained SceneGraph and persistent-Cycles-sync plan (with Blender/Gaffer/Hydra
+research).
+
+**Remaining polish:** ArchiveTreeWidget rows for instancer prototype meshes; remove the
+legacy tinyusdz USD reader once the helper bundle ships everywhere (it is now only a
+fallback). Temp `.usdarc` files (hundreds of MB for large scenes) currently persist in
+`%TEMP%` until the OS cleans them.

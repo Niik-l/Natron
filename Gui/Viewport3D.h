@@ -193,6 +193,10 @@ private:
 
     // Per-node draw methods (called from paintGL via SceneGraph traversal)
     void drawMeshNode(const SceneNode& sn) const;
+    // Large-scene fast path: draw a versioned retained VBO (real geometry)
+    // instead of the immediate-mode path. Returns false if a buffer could not
+    // be built, in which case the caller falls back to drawMeshNode().
+    bool drawMeshNodeFast(const SceneNode& sn) const;
     void drawCardNode(const SceneNode& sn) const;
     void drawCameraNode(const SceneNode& sn) const;
     void drawCameraMotionTrail(const SceneNode& sn, const std::vector<SceneNode>& all) const;
@@ -218,7 +222,8 @@ private:
     void drawParticlesNode(const SceneNode& sn) const;
     void drawVolumeNode(const SceneNode& sn) const;
     void drawLightNode(const SceneNode& sn) const;
-    void drawTransformNode(const SceneNode& sn) const;
+    void drawTransformNode(const SceneNode& sn, const float baseMV[16],
+                           const float proj[16], int viewportH) const;
 
     Gui* _gui;
     std::unique_ptr<Viewport3DPrivate> _imp;

@@ -83,6 +83,50 @@ SceneGraph::SceneGraph()
 {
 }
 
+bool
+SceneGraph::getMeshBounds(const MeshDataPtr& mesh, float mn[3], float mx[3])
+{
+    if (!mesh) return false;
+    const std::vector<float>& v = mesh->vertices;
+    if (v.size() < 3) return false;
+
+    const MeshData* key = mesh.get();
+    std::map<const MeshData*, CachedBounds>::iterator it = _boundsCache.find(key);
+    if (it != _boundsCache.end() && it->second.version == mesh->version) {
+        for (int c = 0; c < 3; ++c) {
+            mn[c] = it->second.mn[c];
+            mx[c] = it->second.mx[c];
+        }
+        return true;
+    }
+
+    float a[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+    float b[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+    for (std::size_t i = 0; i + 2 < v.size(); i += 3) {
+        for (int c = 0; c < 3; ++c) {
+            const float x = v[i + c];
+            if (x < a[c]) a[c] = x;
+            if (x > b[c]) b[c] = x;
+        }
+    }
+    if (!(a[0] <= b[0] && a[1] <= b[1] && a[2] <= b[2])) {
+        return false;
+    }
+    if (_boundsCache.size() > 60000) {
+        _boundsCache.clear();
+    }
+    CachedBounds cb;
+    cb.version = mesh->version;
+    for (int c = 0; c < 3; ++c) {
+        cb.mn[c] = a[c];
+        cb.mx[c] = b[c];
+        mn[c] = a[c];
+        mx[c] = b[c];
+    }
+    _boundsCache[key] = cb;
+    return true;
+}
+
 void
 SceneGraph::buildTRS(float tx, float ty, float tz,
                      float rx, float ry, float rz,
@@ -317,7 +361,7 @@ SceneGraph::rebuild(const NodesList& allNodes, double time)
             }
         }
         if (meshProv) {
-            MeshDataPtr mesh = meshProv->getMeshData(time);
+            MeshDataPtr mesh = meshProv->getMeshDataForDisplay(time);
             if (!mesh || mesh->numVertices == 0) continue;
 
             SceneNode sn;
@@ -325,6 +369,9 @@ SceneGraph::rebuild(const NodesList& allNodes, double time)
             sn.name = nodeName;
             sn.sourceNode = node;
             sn.meshData = mesh; // Renderers can read this directly now.
+            if (getMeshBounds(mesh, sn.boundsMin, sn.boundsMax)) {
+                sn.hasBounds = true;
+            }
 
             // Use knob-based T/R/S (same as Sphere3D, Card3D, etc.)
             KnobIPtr kTX = effect->getKnobByName("translateX");
@@ -384,22 +431,35 @@ SceneGraph::rebuild(const NodesList& allNodes, double time)
                 KnobChoice* pc = kPV ? dynamic_cast<KnobChoice*>(kPV.get()) : NULL;
                 const int pivotMode = pc ? pc->getValue() : -1; // -1: no knob
                 if (pivotMode == 0) {
-                    float emn[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
-                    float emx[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-                    const std::vector<float>& mv = mesh->vertices;
-                    for (size_t k = 0; k + 2 < mv.size(); k += 3) {
-                        const float lx = mv[k], ly = mv[k + 1], lz = mv[k + 2];
-                        const float wx = embedded[0] * lx + embedded[4] * ly + embedded[8] * lz + embedded[12];
-                        const float wy = embedded[1] * lx + embedded[5] * ly + embedded[9] * lz + embedded[13];
-                        const float wz = embedded[2] * lx + embedded[6] * ly + embedded[10] * lz + embedded[14];
-                        if (wx < emn[0]) emn[0] = wx; else if (wx > emx[0]) emx[0] = wx;
-                        if (wy < emn[1]) emn[1] = wy; else if (wy > emx[1]) emx[1] = wy;
-                        if (wz < emn[2]) emn[2] = wz; else if (wz > emx[2]) emx[2] = wz;
-                    }
-                    if (emn[0] <= emx[0] && emn[1] <= emx[1] && emn[2] <= emx[2]) {
-                        pv[0] = 0.5f * (emn[0] + emx[0]);
-                        pv[1] = 0.5f * (emn[1] + emx[1]);
-                        pv[2] = 0.5f * (emn[2] + emx[2]);
+                    // Cached local AABB * 8 corners instead of every vertex
+                    // (MooreLane: 10.4M vertices scanned per paint otherwise).
+                    float lmn[3], lmx[3];
+                    if (getMeshBounds(mesh, lmn, lmx)) {
+                        float emn[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+                        float emx[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+                        for (int cx = 0; cx < 2; ++cx) {
+                            for (int cy = 0; cy < 2; ++cy) {
+                                for (int cz = 0; cz < 2; ++cz) {
+                                    const float lx = cx ? lmx[0] : lmn[0];
+                                    const float ly = cy ? lmx[1] : lmn[1];
+                                    const float lz = cz ? lmx[2] : lmn[2];
+                                    const float wx = embedded[0] * lx + embedded[4] * ly + embedded[8] * lz + embedded[12];
+                                    const float wy = embedded[1] * lx + embedded[5] * ly + embedded[9] * lz + embedded[13];
+                                    const float wz = embedded[2] * lx + embedded[6] * ly + embedded[10] * lz + embedded[14];
+                                    if (wx < emn[0]) emn[0] = wx;
+                                    if (wx > emx[0]) emx[0] = wx;
+                                    if (wy < emn[1]) emn[1] = wy;
+                                    if (wy > emx[1]) emx[1] = wy;
+                                    if (wz < emn[2]) emn[2] = wz;
+                                    if (wz > emx[2]) emx[2] = wz;
+                                }
+                            }
+                        }
+                        if (emn[0] <= emx[0] && emn[1] <= emx[1] && emn[2] <= emx[2]) {
+                            pv[0] = 0.5f * (emn[0] + emx[0]);
+                            pv[1] = 0.5f * (emn[1] + emx[1]);
+                            pv[2] = 0.5f * (emn[2] + emx[2]);
+                        }
                     }
                 } else if (pivotMode == 1) {
                     pv[0] = embedded[12];
@@ -579,19 +639,25 @@ SceneGraph::rebuild(const NodesList& allNodes, double time)
                         }
                         if (pivotMode == 0 && im) {
                             MeshDataPtr md = abcArchive->getMeshDataAt(i, time);
-                            if (md && md->numVertices > 0) {
+                            float lmn[3], lmx[3];
+                            if (md && md->numVertices > 0 && getMeshBounds(md, lmn, lmx)) {
                                 const float* W = &entryW[(size_t)i * 16];
-                                const std::vector<float>& vtx = md->vertices;
                                 float emn[3] = {  FLT_MAX,  FLT_MAX,  FLT_MAX };
                                 float emx[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-                                for (size_t v = 0; v + 2 < vtx.size(); v += 3) {
-                                    const float x = vtx[v], y = vtx[v + 1], z = vtx[v + 2];
-                                    const float wx = W[0]*x + W[4]*y + W[8]*z  + W[12];
-                                    const float wy = W[1]*x + W[5]*y + W[9]*z  + W[13];
-                                    const float wz = W[2]*x + W[6]*y + W[10]*z + W[14];
-                                    emn[0]=std::min(emn[0],wx); emx[0]=std::max(emx[0],wx);
-                                    emn[1]=std::min(emn[1],wy); emx[1]=std::max(emx[1],wy);
-                                    emn[2]=std::min(emn[2],wz); emx[2]=std::max(emx[2],wz);
+                                for (int cx = 0; cx < 2; ++cx) {
+                                    for (int cy = 0; cy < 2; ++cy) {
+                                        for (int cz = 0; cz < 2; ++cz) {
+                                            const float x = cx ? lmx[0] : lmn[0];
+                                            const float y = cy ? lmx[1] : lmn[1];
+                                            const float z = cz ? lmx[2] : lmn[2];
+                                            const float wx = W[0]*x + W[4]*y + W[8]*z  + W[12];
+                                            const float wy = W[1]*x + W[5]*y + W[9]*z  + W[13];
+                                            const float wz = W[2]*x + W[6]*y + W[10]*z + W[14];
+                                            emn[0]=std::min(emn[0],wx); emx[0]=std::max(emx[0],wx);
+                                            emn[1]=std::min(emn[1],wy); emx[1]=std::max(emx[1],wy);
+                                            emn[2]=std::min(emn[2],wz); emx[2]=std::max(emx[2],wz);
+                                        }
+                                    }
                                 }
                                 // This entry's own centre — used when the user clicks THIS mesh.
                                 entryPivots[(size_t)i*3+0] = 0.5f*(emn[0]+emx[0]);
@@ -659,8 +725,16 @@ SceneGraph::rebuild(const NodesList& allNodes, double time)
                         // No mesh data (e.g. empty mesh) — fall back to locator.
                         sn.type = eSceneNodeTransform;
                     }
+                } else if (abcArchive->isInstancerAt(i)) {
+                    // Native instancer: prototype meshes + instance transforms
+                    // are queried by the renderers through the provider.
+                    sn.type = eSceneNodeInstancer;
                 } else {
                     sn.type = eSceneNodeTransform;
+                }
+                if (sn.meshData &&
+                    getMeshBounds(sn.meshData, sn.boundsMin, sn.boundsMax)) {
+                    sn.hasBounds = true;
                 }
                 sn.name = nodeName + entryName; // e.g. "ReadAlembicArchive1/Camera01Trackers/Tracker1"
                 sn.sourceNode = node;
