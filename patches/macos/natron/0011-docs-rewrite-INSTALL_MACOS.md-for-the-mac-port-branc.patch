@@ -1,7 +1,7 @@
 From f370b0746b2a27b1d6082b383a221f2ca3cc2e32 Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 01:22:26 -0800
-Subject: [PATCH 11/18] docs: rewrite INSTALL_MACOS.md for the mac-port branch
+Subject: [PATCH 11/19] docs: rewrite INSTALL_MACOS.md for the mac-port branch
 
 The old text described MacPorts/Qt4/Qt5/Python 2.7 and OS X 10.6-10.14, none of
 which applies. Replaced with the verified recipe: quick start, requirements,

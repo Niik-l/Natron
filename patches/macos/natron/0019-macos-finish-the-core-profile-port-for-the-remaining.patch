@@ -1,0 +1,371 @@
+From 327007777dcbd28fce2481c8b1fe5b21a1904bf6 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 05:06:22 -0800
+Subject: [PATCH 19/19] macos: finish the core-profile port for the remaining
+ GUI surfaces
+
+TimeLineGui, CurveWidget(+Private), CurveGui, DopeSheetView, TextRenderer,
+HostOverlay, ViewerTab20 and CustomParamInteract still drew with the
+fixed-function pipeline.  Under the 4.1 core context the app now requests, those
+calls are no-ops: the timeline ruler, curve-editor grid, dope-sheet rows and
+viewer overlays rendered blank (confirmed on the running build).
+
+They now include Gui/GLCompat.h, which maps the legacy entry points onto the
+compat layer.  GLCompat gained glColor4d / glRotated / glTranslated /
+glMultMatrixd, glGetDoublev for the projection/modelview queries the overlays
+make, and no-op client-attribute stack calls.
+
+Also drops the leftover unconditional [VP3D]/splat debug prints (the env-gated
+ones stay) and makes the compat macros apply on every platform: the app sets a
+4.1 core default format everywhere, and Windows/Linux already require GL 4.3.
+---
+ Gui/CurveGui.cpp             |  2 ++
+ Gui/CurveWidget.cpp          |  2 ++
+ Gui/CurveWidgetPrivate.cpp   |  2 ++
+ Gui/CustomParamInteract.cpp  |  2 ++
+ Gui/DopeSheetView.cpp        |  2 ++
+ Gui/GLCompat.cpp             | 23 +++++++++++++++++++++
+ Gui/GLCompat.h               | 40 +++++++++++++++++++++++++++++++++++-
+ Gui/HostOverlay.cpp          |  2 ++
+ Gui/TextRenderer.cpp         |  2 ++
+ Gui/TimeLineGui.cpp          |  2 ++
+ Gui/ViewerTab20.cpp          |  2 ++
+ Gui/Viewport3D.cpp           | 28 -------------------------
+ Gui/Viewport3DSplatCache.cpp |  8 +++++---
+ Gui/Viewport3DTab.cpp        |  2 --
+ 14 files changed, 85 insertions(+), 34 deletions(-)
+
+diff --git a/Gui/CurveGui.cpp b/Gui/CurveGui.cpp
+index 32386f6..3f02652 100644
+--- a/Gui/CurveGui.cpp
++++ b/Gui/CurveGui.cpp
+@@ -48,6 +48,8 @@
+ 
+ #include <QOpenGLContext>
+ 
++#include "Gui/GLCompat.h"
++
+ NATRON_NAMESPACE_ENTER
+ 
+ CurveGui::CurveGui(CurveWidget *curveWidget,
+diff --git a/Gui/CurveWidget.cpp b/Gui/CurveWidget.cpp
+index a52108e..e15d6b1 100644
+--- a/Gui/CurveWidget.cpp
++++ b/Gui/CurveWidget.cpp
+@@ -66,6 +66,8 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
+ 
+ #include <QOpenGLContext>
+ 
++#include "Gui/GLCompat.h"
++
+ NATRON_NAMESPACE_ENTER
+ 
+ /*****************************CURVE WIDGET***********************************************/
+diff --git a/Gui/CurveWidgetPrivate.cpp b/Gui/CurveWidgetPrivate.cpp
+index e68c313..c6b0180 100644
+--- a/Gui/CurveWidgetPrivate.cpp
++++ b/Gui/CurveWidgetPrivate.cpp
+@@ -65,6 +65,8 @@
+ #define AXIS_MAX 100000.
+ #define AXIS_MIN -100000.
+ 
++#include "Gui/GLCompat.h"
++
+ NATRON_NAMESPACE_ENTER
+ 
+ 
+diff --git a/Gui/CustomParamInteract.cpp b/Gui/CustomParamInteract.cpp
+index 3ae944b..6fcbcfc 100644
+--- a/Gui/CustomParamInteract.cpp
++++ b/Gui/CustomParamInteract.cpp
+@@ -48,6 +48,8 @@
+ #include <QOpenGLContext>
+ 
+ 
++#include "Gui/GLCompat.h"
++
+ NATRON_NAMESPACE_ENTER
+ 
+ struct CustomParamInteractPrivate
+diff --git a/Gui/DopeSheetView.cpp b/Gui/DopeSheetView.cpp
+index b0c7bc0..4469805 100644
+--- a/Gui/DopeSheetView.cpp
++++ b/Gui/DopeSheetView.cpp
+@@ -78,6 +78,8 @@
+ 
+ #define NATRON_DOPESHEET_MIN_RANGE_FIT 10
+ 
++#include "Gui/GLCompat.h"
++
+ NATRON_NAMESPACE_ENTER
+ 
+ 
+diff --git a/Gui/GLCompat.cpp b/Gui/GLCompat.cpp
+index 8f7450b..4404a09 100644
+--- a/Gui/GLCompat.cpp
++++ b/Gui/GLCompat.cpp
+@@ -1008,6 +1008,29 @@ getFloatv(GLenum pname, GLfloat* out)
+     ::glGetFloatv(pname, out);
+ }
+ 
++void
++getDoublev(GLenum pname, GLdouble* out)
++{
++    if (!out) {
++        return;
++    }
++    const Mat4* m = 0;
++    if (pname == GL_MODELVIEW_MATRIX) {
++        m = &ctx().state.modelview;
++    } else if (pname == GL_PROJECTION_MATRIX) {
++        m = &ctx().state.projection;
++    } else if (pname == GL_TEXTURE_MATRIX) {
++        m = &ctx().state.modelview;
++    }
++    if (m) {
++        for (int i = 0; i < 16; ++i) {
++            out[i] = (GLdouble)m->m[i];
++        }
++        return;
++    }
++    ::glGetDoublev(pname, out);
++}
++
+ void
+ enable(GLenum cap)
+ {
+diff --git a/Gui/GLCompat.h b/Gui/GLCompat.h
+index 1017de0..03defc8 100644
+--- a/Gui/GLCompat.h
++++ b/Gui/GLCompat.h
+@@ -41,10 +41,11 @@ void texCoord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q);
+ void normal3f(GLfloat x, GLfloat y, GLfloat z);
+ 
+ // Scalar variants the older widgets call (Histogram: glVertex2d/glVertex2i/
+-// glColor3d; ViewportVR: glVertex2d).
++// glColor3d; ViewportVR: glVertex2d; overlay/curve code: glColor4d).
+ inline void vertex2d(GLdouble x, GLdouble y) { vertex2f((GLfloat)x, (GLfloat)y); }
+ inline void vertex2i(GLint x, GLint y) { vertex2f((GLfloat)x, (GLfloat)y); }
+ inline void color3d(GLdouble r, GLdouble g, GLdouble b) { color3f((GLfloat)r, (GLfloat)g, (GLfloat)b); }
++inline void color4d(GLdouble r, GLdouble g, GLdouble b, GLdouble a) { color4f((GLfloat)r, (GLfloat)g, (GLfloat)b, (GLfloat)a); }
+ inline void texCoord2i(GLint s, GLint t) { texCoord2f((GLfloat)s, (GLfloat)t); }
+ 
+ // Matrix stacks (projection / modelview / texture)
+@@ -62,6 +63,31 @@ void ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
+ void frustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
+              GLdouble nearVal, GLdouble farVal);
+ void getFloatv(GLenum pname, GLfloat* out);
++void getDoublev(GLenum pname, GLdouble* out);
++
++// Double variants used by the overlays and the curve editor.
++inline void rotated(GLdouble angle, GLdouble x, GLdouble y, GLdouble z)
++{
++    rotatef((GLfloat)angle, (GLfloat)x, (GLfloat)y, (GLfloat)z);
++}
++inline void translated(GLdouble x, GLdouble y, GLdouble z)
++{
++    translatef((GLfloat)x, (GLfloat)y, (GLfloat)z);
++}
++inline void multMatrixd(const GLdouble* m)
++{
++    GLfloat f[16];
++    for (int i = 0; i < 16; ++i) {
++        f[i] = (GLfloat)m[i];
++    }
++    multMatrixf(f);
++}
++
++// The client-attribute stack is fixed-function state that no longer exists in a
++// core profile; the compat layer tracks client arrays itself, so these are
++// no-ops kept only so the call sites compile and stay symmetric.
++inline void pushClientAttrib(GLbitfield) {}
++inline void popClientAttrib() {}
+ 
+ // State
+ void enable(GLenum cap);
+@@ -98,6 +124,11 @@ void vertexAttribPointer(GLuint index, GLint size, GLenum type,
+ } // namespace Natron
+ 
+ // --- Map the legacy fixed-function names onto the compat layer -------------
++//
++// Enabled on every platform: the app now requests a 4.1 core default format
++// everywhere (Windows/Linux already require OpenGL 4.3), so the fixed-function
++// entry points are invalid on all three.  Opt out per TU with
++// NATRON_GUI_GLCOMPAT_NO_MACROS when a file needs the real core entry points.
+ #ifndef NATRON_GUI_GLCOMPAT_NO_MACROS
+ #define glBegin        ::Natron::GLCompat::begin
+ #define glEnd          ::Natron::GLCompat::end
+@@ -105,6 +136,7 @@ void vertexAttribPointer(GLuint index, GLint size, GLenum type,
+ #define glVertex2d     ::Natron::GLCompat::vertex2d
+ #define glVertex2i     ::Natron::GLCompat::vertex2i
+ #define glColor3d      ::Natron::GLCompat::color3d
++#define glColor4d      ::Natron::GLCompat::color4d
+ #define glTexCoord2i   ::Natron::GLCompat::texCoord2i
+ #define glVertex3f     ::Natron::GLCompat::vertex3f
+ #define glVertex3d     ::Natron::GLCompat::vertex3d
+@@ -122,11 +154,17 @@ void vertexAttribPointer(GLuint index, GLint size, GLenum type,
+ #define glPushMatrix   ::Natron::GLCompat::pushMatrix
+ #define glPopMatrix    ::Natron::GLCompat::popMatrix
+ #define glTranslatef   ::Natron::GLCompat::translatef
++#define glTranslated   ::Natron::GLCompat::translated
+ #define glRotatef      ::Natron::GLCompat::rotatef
++#define glRotated      ::Natron::GLCompat::rotated
+ #define glScalef       ::Natron::GLCompat::scalef
+ #define glOrtho        ::Natron::GLCompat::ortho
+ #define glFrustum      ::Natron::GLCompat::frustum
+ #define glGetFloatv    ::Natron::GLCompat::getFloatv
++#define glGetDoublev   ::Natron::GLCompat::getDoublev
++#define glMultMatrixd  ::Natron::GLCompat::multMatrixd
++#define glPushClientAttrib ::Natron::GLCompat::pushClientAttrib
++#define glPopClientAttrib  ::Natron::GLCompat::popClientAttrib
+ 
+ #define glEnable       ::Natron::GLCompat::enable
+ #define glDisable      ::Natron::GLCompat::disable
+diff --git a/Gui/HostOverlay.cpp b/Gui/HostOverlay.cpp
+index 5efe644..3faaab9 100644
+--- a/Gui/HostOverlay.cpp
++++ b/Gui/HostOverlay.cpp
+@@ -60,6 +60,8 @@
+ #define M_PI 3.14159265358979323846264338327950288419717
+ #endif
+ 
++#include "Gui/GLCompat.h"
++
+ NATRON_NAMESPACE_ENTER
+ 
+ // IMPORTANT NOTE:
+diff --git a/Gui/TextRenderer.cpp b/Gui/TextRenderer.cpp
+index b5ddccf..1acee0a 100644
+--- a/Gui/TextRenderer.cpp
++++ b/Gui/TextRenderer.cpp
+@@ -41,6 +41,8 @@ CLANG_DIAG_ON(uninitialized)
+ #include <QPainter>
+ #include <QOpenGLWidget>
+ 
++#include "Gui/GLCompat.h"
++
+ NATRON_NAMESPACE_ENTER
+ 
+ #define TEXTURE_SIZE 256
+diff --git a/Gui/TimeLineGui.cpp b/Gui/TimeLineGui.cpp
+index 19825f6..a8d7203 100644
+--- a/Gui/TimeLineGui.cpp
++++ b/Gui/TimeLineGui.cpp
+@@ -65,6 +65,8 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
+ 
+ #include <QOpenGLContext>
+ 
++#include "Gui/GLCompat.h"
++
+ NATRON_NAMESPACE_ENTER
+ 
+ #define TICK_HEIGHT 7
+diff --git a/Gui/ViewerTab20.cpp b/Gui/ViewerTab20.cpp
+index 3e48665..c681552 100644
+--- a/Gui/ViewerTab20.cpp
++++ b/Gui/ViewerTab20.cpp
+@@ -56,6 +56,8 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
+ #include "Gui/ViewerGL.h"
+ 
+ 
++#include "Gui/GLCompat.h"
++
+ NATRON_NAMESPACE_ENTER
+ 
+ #ifdef NATRON_TRANSFORM_AFFECTS_OVERLAYS
+diff --git a/Gui/Viewport3D.cpp b/Gui/Viewport3D.cpp
+index 9fee5ad..27af187 100644
+--- a/Gui/Viewport3D.cpp
++++ b/Gui/Viewport3D.cpp
+@@ -1127,22 +1127,7 @@ Viewport3D::resetCamera()
+ void
+ Viewport3D::initializeGL()
+ {
+-    {
+-        QOpenGLContext* ctx = context();
+-        QSurfaceFormat f = ctx ? ctx->format() : QSurfaceFormat();
+-        std::fprintf(stderr, "[VP3D] initializeGL ctx=%p valid=%d ver=%d.%d profile=%d\n",
+-                     (void*)ctx, ctx ? (int)ctx->isValid() : -1,
+-                     f.majorVersion(), f.minorVersion(), (int)f.profile());
+-        std::fflush(stderr);
+-    }
+     GLCompat::reset();
+-    {
+-        const GLubyte* ver = glGetString(GL_VERSION);
+-        const GLubyte* sl = glGetString(GL_SHADING_LANGUAGE_VERSION);
+-        std::fprintf(stderr, "[Viewport3D] GL_VERSION=%s GLSL=%s\n",
+-                     ver ? (const char*)ver : "?", sl ? (const char*)sl : "?");
+-        std::fflush(stderr);
+-    }
+     glEnable(GL_DEPTH_TEST);
+     glClearColor(0.15f, 0.15f, 0.15f, 1.0f);
+     glEnable(GL_POINT_SMOOTH);
+@@ -1350,8 +1335,6 @@ Viewport3D::initializeGL()
+ void
+ Viewport3D::showEvent(QShowEvent* e)
+ {
+-    std::fprintf(stderr, "[VP3D] showEvent\n");
+-    std::fflush(stderr);
+     QOpenGLWidget::showEvent(e);
+     // On-demand rendering: force the first frame when the tab becomes visible.
+     update();
+@@ -1363,8 +1346,6 @@ Viewport3D::resizeGL(int w, int h)
+     _imp->viewW = w;
+     _imp->viewH = h;
+     glViewport(0, 0, w, h);
+-    std::fprintf(stderr, "[VP3D] resizeGL %dx%d\n", w, h);
+-    std::fflush(stderr);
+     // On-demand rendering: a resize recreates the widget's FBO, so schedule a
+     // repaint or the tab stays black until some other event requests one.
+     update();
+@@ -1672,15 +1653,6 @@ applyDollyToCamera3D(Camera3DNode* cam, double time, const float pivot[3], int d
+ void
+ Viewport3D::paintGL()
+ {
+-    {
+-        static int s_paintCount = 0;
+-        ++s_paintCount;
+-        if (s_paintCount <= 5 || (s_paintCount % 120) == 0) {
+-            std::fprintf(stderr, "[VP3D] paint #%d %dx%d visible=%d paused=%d\n",
+-                         s_paintCount, _imp->viewW, _imp->viewH, (int)isVisible(), (int)_imp->paused);
+-            std::fflush(stderr);
+-        }
+-    }
+     ++_imp->paintSerial;
+     purgePreviewTextures(_imp->previewGlTextures, _imp->paintSerial, 600);
+     _imp->meshCache.purgeIdle(_imp->paintSerial, 600);
+diff --git a/Gui/Viewport3DSplatCache.cpp b/Gui/Viewport3DSplatCache.cpp
+index 7b1bf10..b9a1665 100644
+--- a/Gui/Viewport3DSplatCache.cpp
++++ b/Gui/Viewport3DSplatCache.cpp
+@@ -136,9 +136,11 @@ Viewport3DSplatCache::acquire(const SplatDataPtr& data, float opacityThreshold,
+         ++_uploads;
+         // One line per upload (not per paint): shows in a console launch that
+         // repaints reuse the buffer, and what a scene costs in graphics memory.
+-        std::fprintf(stderr, "[Viewport3D] splat preview uploaded: %llu points, %.1f MB (upload %llu)\n",
+-                     (unsigned long long)n, (double)e.bytes / (1024.0 * 1024.0), _uploads);
+-        std::fflush(stderr);
++        if (std::getenv("NATRON_SPLAT_DEBUG")) {
++            std::fprintf(stderr, "[Viewport3D] splat preview uploaded: %llu points, %.1f MB (upload %llu)\n",
++                         (unsigned long long)n, (double)e.bytes / (1024.0 * 1024.0), _uploads);
++            std::fflush(stderr);
++        }
+     }
+     // An empty result is cached too (count 0), so a scene with nothing above the
+     // threshold is not rebuilt on every paint.
+diff --git a/Gui/Viewport3DTab.cpp b/Gui/Viewport3DTab.cpp
+index ed81047..9b6b855 100644
+--- a/Gui/Viewport3DTab.cpp
++++ b/Gui/Viewport3DTab.cpp
+@@ -675,8 +675,6 @@ Viewport3DTab::onFrameSpinChanged(int value)
+ void
+ Viewport3DTab::showEvent(QShowEvent* e)
+ {
+-    std::fprintf(stderr, "[VP3D] tab showEvent\n");
+-    std::fflush(stderr);
+     QWidget::showEvent(e);
+     // The viewport renders on demand; when its tab becomes visible, ask for a
+     // frame (unless the user paused it).
+-- 
+2.50.1 (Apple Git-155)
+
