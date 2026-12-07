@@ -1009,6 +1009,18 @@ getFloatv(GLenum pname, GLfloat* out)
 }
 
 void
+getMatrices(GLfloat* projection, GLfloat* modelview)
+{
+    State& s = ctx().state;
+    if (projection) {
+        std::memcpy(projection, s.projection.m, sizeof(s.projection.m));
+    }
+    if (modelview) {
+        std::memcpy(modelview, s.modelview.m, sizeof(s.modelview.m));
+    }
+}
+
+void
 getDoublev(GLenum pname, GLdouble* out)
 {
     if (!out) {
@@ -1228,3 +1240,14 @@ vertexAttribPointer(GLuint index, GLint size, GLenum type,
 
 } // namespace GLCompat
 } // namespace Natron
+
+#if defined(__APPLE__)
+// Stable C entry point: OFX plug-ins run in this process and seed their own
+// core-profile compat layer with the host matrices before drawing an interact.
+extern "C" __attribute__((visibility("default"))) void
+NatronGLCompatGetMatrices(float* projection, float* modelview)
+{
+    Natron::GLCompat::getMatrices(projection, modelview);
+}
+#endif
+

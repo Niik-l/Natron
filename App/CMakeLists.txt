@@ -28,6 +28,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/DevCrashHandler.cpp")
     list(APPEND Natron_SOURCES DevCrashHandler.cpp)
 endif()
 add_executable(Natron ${Natron_SOURCES})
+
+if(APPLE)
+    # Export the GLCompat C entry points for OFX plug-ins loaded into this
+    # process (they resolve them with dlsym and seed their compat layer).
+    target_link_options(Natron PRIVATE "-Wl,-export_dynamic")
+endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/DevCrashHandler.cpp")
     target_compile_definitions(Natron PRIVATE NATRON_DEV_CRASH_LOG)
     if(WIN32)

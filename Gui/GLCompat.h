@@ -65,6 +65,11 @@ void frustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
 void getFloatv(GLenum pname, GLfloat* out);
 void getDoublev(GLenum pname, GLdouble* out);
 
+// Read back the current projection/modelview (column-major).  Used by the
+// macOS bridge that lets OFX plug-ins seed their own compat layer with the
+// matrices the host established for the overlay draw.
+void getMatrices(GLfloat* projection, GLfloat* modelview);
+
 // Double variants used by the overlays and the curve editor.
 inline void rotated(GLdouble angle, GLdouble x, GLdouble y, GLdouble z)
 {
