@@ -159,10 +159,16 @@ def main():
             shutil.copy2(src, dst) if not os.path.islink(src) else None
     # PySide6/shiboken6 ARE required at runtime: libshiboken imports
     # PySide6.QtCore to initialise the bindings even when no user script uses it.
+    # qtpy is what Engine/AppManager.cpp imports on startup to reach the same
+    # bindings from the Python side; without it every launch logs
+    # "Failed to import qtpy.QtCore" and PyPlugs that use Qt cannot run.
+    # packaging is qtpy's only dependency.
     sp = os.path.join(pyhome, "lib", "python3.12", "site-packages")
-    for pkg in ("PySide6", "shiboken6"):
-        copy_tree(os.path.join(E, "lib", "python3.12", "site-packages", pkg),
-                  os.path.join(sp, pkg))
+    for pkg in ("PySide6", "shiboken6", "qtpy", "packaging"):
+        srcpkg = os.path.join(E, "lib", "python3.12", "site-packages", pkg)
+        if not os.path.isdir(srcpkg):
+            continue
+        copy_tree(srcpkg, os.path.join(sp, pkg))
 
     # --- dylibs ----------------------------------------------------------
     os.makedirs(frameworks, exist_ok=True)
