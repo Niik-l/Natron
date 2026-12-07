@@ -81,7 +81,13 @@ def main():
     ap.add_argument("--env", default=os.path.expanduser("~/miniforge3/envs/natron"))
     ap.add_argument("--full-ocio", action="store_true",
                     help="ship every OCIO config (aces_1.0.1 alone is ~830 MB)")
+    ap.add_argument("--ofx", action="append", metavar="DIR",
+                    help="directory holding *.ofx.bundle (repeatable; default: "
+                         "~/openfx-io/build/Plugins and ~/openfx-misc/build)")
     args = ap.parse_args()
+    if not args.ofx:
+        args.ofx = [os.path.expanduser("~/openfx-io/build/Plugins"),
+                    os.path.expanduser("~/openfx-misc/build")]
 
     E = args.env
     root = os.path.dirname(os.path.abspath(args.build))
@@ -129,8 +135,7 @@ def main():
               os.path.join(plugins, "PyPlugs"))
     ofx = os.path.join(plugins, "OFX")
     os.makedirs(ofx, exist_ok=True)
-    for src in (os.path.join(os.path.expanduser("~"), "openfx-io", "build", "Plugins"),
-                os.path.join(os.path.expanduser("~"), "openfx-misc", "build")):
+    for src in args.ofx:
         if not os.path.isdir(src):
             continue
         for name in os.listdir(src):
