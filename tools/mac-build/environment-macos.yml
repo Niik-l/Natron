@@ -1,0 +1,54 @@
+# macOS build environment for the Natron 3D fork (Niik-l/Natron, branch mac-port).
+#
+#   conda env create -f tools/mac-build/environment-macos.yml
+#
+# Works for osx-64 and osx-arm64 (every package ships both).  This is the
+# requested-package list, not a full lock: conda resolves the versions.  The
+# tree that was verified shipped Qt 6.12.1, PySide6 6.12.1, Python 3.12.14,
+# OpenImageIO 3.2, OpenColorIO 2.6, OpenEXR 3.5, OpenVDB 14, TBB 2023.2,
+# Embree 4.4, OpenImageDenoise 2.5, OpenSubdiv 3.7.
+name: natron
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - cmake
+  - ninja
+  - pkg-config
+  # Qt 6 + Python binding (shiboken/PySide6 are linked statically into the app,
+  # but libshiboken imports PySide6.QtCore at startup, so it must be importable)
+  - qt6-main
+  - pyside6
+  - qtpy
+  # image / colour / video
+  - openimageio
+  - opencolorio
+  - openexr
+  - imath
+  - libpng
+  - libtiff
+  - libjpeg-turbo
+  - libraw
+  - ffmpeg
+  - libdeflate
+  - zlib
+  # core build dependencies
+  - libboost
+  - libboost-devel          # ships the CMake configs; plain libboost has none
+  - fmt
+  - expat
+  - cairo
+  - freetype
+  - glew
+  # Cycles / FastVolumeRender / SplatRender
+  - openvdb
+  - embree
+  - openimagedenoise
+  - nanovdb-dev
+  - tbb-devel
+  - libopensubdiv           # Cycles OpenSubdiv (3.7)
+  - pugixml
+# Deliberately absent:
+#  * "alembic" on conda-forge is the Python SQLAlchemy migration tool, not the
+#    C++ library — 00-deps.sh builds C++ Alembic 1.8.8 from source.
+#  * openpgl is not packaged for conda — 02-openpgl.sh builds v0.7.0 from source.

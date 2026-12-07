@@ -324,3 +324,4 @@ tools/trace-tests/
 # macOS build tree and packaging output
 /build-mac/
 /dist/
+/tools/mac-build/logs/
