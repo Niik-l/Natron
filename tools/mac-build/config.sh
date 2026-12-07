@@ -40,7 +40,7 @@ NATRON_JOBS="${NATRON_JOBS:-}"   # empty = JOBS, capped at 8 (moc/autogen race)
 
 # ---- Source refs -----------------------------------------------------
 # The macOS work lives on branches, not tags — see patches/macos/README.md.
-CYCLES_REPO="https://github.com/alejandroua/cycles.git"
+CYCLES_REPO="https://github.com/Niik-l/cycles.git"
 CYCLES_REF="macos-debug"          # 5e561ff: NanoVDB 32.x fix + NATRON_*_DEBUG reports
 OPENFX_MISC_REPO="https://github.com/alejandroua/openfx-misc.git"
 OPENFX_MISC_REF="macos"           # 2f0629fc: -Wl,-exported_symbols_list, no -bundle
