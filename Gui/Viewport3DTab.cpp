@@ -675,8 +675,6 @@ Viewport3DTab::onFrameSpinChanged(int value)
 void
 Viewport3DTab::showEvent(QShowEvent* e)
 {
-    std::fprintf(stderr, "[VP3D] tab showEvent\n");
-    std::fflush(stderr);
     QWidget::showEvent(e);
     // The viewport renders on demand; when its tab becomes visible, ask for a
     // frame (unless the user paused it).

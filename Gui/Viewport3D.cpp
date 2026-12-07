@@ -1127,22 +1127,7 @@ Viewport3D::resetCamera()
 void
 Viewport3D::initializeGL()
 {
-    {
-        QOpenGLContext* ctx = context();
-        QSurfaceFormat f = ctx ? ctx->format() : QSurfaceFormat();
-        std::fprintf(stderr, "[VP3D] initializeGL ctx=%p valid=%d ver=%d.%d profile=%d\n",
-                     (void*)ctx, ctx ? (int)ctx->isValid() : -1,
-                     f.majorVersion(), f.minorVersion(), (int)f.profile());
-        std::fflush(stderr);
-    }
     GLCompat::reset();
-    {
-        const GLubyte* ver = glGetString(GL_VERSION);
-        const GLubyte* sl = glGetString(GL_SHADING_LANGUAGE_VERSION);
-        std::fprintf(stderr, "[Viewport3D] GL_VERSION=%s GLSL=%s\n",
-                     ver ? (const char*)ver : "?", sl ? (const char*)sl : "?");
-        std::fflush(stderr);
-    }
     glEnable(GL_DEPTH_TEST);
     glClearColor(0.15f, 0.15f, 0.15f, 1.0f);
     glEnable(GL_POINT_SMOOTH);
@@ -1350,8 +1335,6 @@ Viewport3D::initializeGL()
 void
 Viewport3D::showEvent(QShowEvent* e)
 {
-    std::fprintf(stderr, "[VP3D] showEvent\n");
-    std::fflush(stderr);
     QOpenGLWidget::showEvent(e);
     // On-demand rendering: force the first frame when the tab becomes visible.
     update();
@@ -1363,8 +1346,6 @@ Viewport3D::resizeGL(int w, int h)
     _imp->viewW = w;
     _imp->viewH = h;
     glViewport(0, 0, w, h);
-    std::fprintf(stderr, "[VP3D] resizeGL %dx%d\n", w, h);
-    std::fflush(stderr);
     // On-demand rendering: a resize recreates the widget's FBO, so schedule a
     // repaint or the tab stays black until some other event requests one.
     update();
@@ -1672,15 +1653,6 @@ applyDollyToCamera3D(Camera3DNode* cam, double time, const float pivot[3], int d
 void
 Viewport3D::paintGL()
 {
-    {
-        static int s_paintCount = 0;
-        ++s_paintCount;
-        if (s_paintCount <= 5 || (s_paintCount % 120) == 0) {
-            std::fprintf(stderr, "[VP3D] paint #%d %dx%d visible=%d paused=%d\n",
-                         s_paintCount, _imp->viewW, _imp->viewH, (int)isVisible(), (int)_imp->paused);
-            std::fflush(stderr);
-        }
-    }
     ++_imp->paintSerial;
     purgePreviewTextures(_imp->previewGlTextures, _imp->paintSerial, 600);
     _imp->meshCache.purgeIdle(_imp->paintSerial, 600);

@@ -48,6 +48,8 @@
 #include <QOpenGLContext>
 
 
+#include "Gui/GLCompat.h"
+
 NATRON_NAMESPACE_ENTER
 
 struct CustomParamInteractPrivate
