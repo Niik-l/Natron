@@ -238,7 +238,8 @@ SequenceFileDialog::SequenceFileDialog( QWidget* parent, // necessary to transmi
     _lookInCombobox = new FileDialogComboBox(this, _buttonsWidget);
     _lookInCombobox->setMinimumWidth(200);
     _buttonsLayout->addWidget(_lookInCombobox);
-    QObject::connect( _lookInCombobox, SIGNAL(activated(QString)), this, SLOT(onLookingComboboxChanged(QString)) );
+    // Qt 6 removed QComboBox::activated(const QString&); textActivated is its replacement.
+    QObject::connect( _lookInCombobox, SIGNAL(textActivated(QString)), this, SLOT(onLookingComboboxChanged(QString)) );
     _lookInCombobox->setInsertPolicy(QComboBox::NoInsert);
     _lookInCombobox->setDuplicatesEnabled(false);
 
