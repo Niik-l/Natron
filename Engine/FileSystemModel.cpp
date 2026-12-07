@@ -190,6 +190,7 @@ struct FileSystemModelPrivate
     std::unique_ptr<QFileSystemWatcher> watcher;
     QTimer* watchDebounce = nullptr;
     QString pendingWatchDir;
+    QDateTime lastWatchMtime;
 
     ///The root of the file-system: "MyComputer" for Windows or '/' for Unix
     FileSystemItemPtr rootItem;
@@ -1348,6 +1349,7 @@ FileSystemModel::setRootPath(const QString& path)
         if ( !previousRootPath.isEmpty() ) {
             _imp->watcher->removePath(previousRootPath);
         }
+        _imp->lastWatchMtime = QFileInfo( item->absoluteFilePath() ).lastModified();
         _imp->watcher->removePath( QDir::rootPath() );
         const QStringList watched = _imp->watcher->directories();
         if ( !watched.contains( item->absoluteFilePath() ) ) {
@@ -1434,6 +1436,17 @@ FileSystemModel::onWatchedDirectoryChanged(const QString& directory)
 void
 FileSystemModel::onWatchedDirectoryChangedNow(const QString& directory)
 {
+    // A directory's modification time only changes when its entries change;
+    // reading it (which the refresh itself does) does not.  Ignoring events with
+    // an unchanged mtime breaks the refresh -> event -> refresh loop and keeps a
+    // real external change reaching the view.
+    if (directory == _imp->currentRootPath) {
+        const QDateTime mtime = QFileInfo(directory).lastModified();
+        if (mtime.isValid() && mtime == _imp->lastWatchMtime) {
+            return;
+        }
+        _imp->lastWatchMtime = mtime;
+    }
     FileSystemItemPtr item = _imp->getItemFromPath(directory);
 
     if (item) {
