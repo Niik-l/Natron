@@ -12,11 +12,15 @@ needs no Homebrew, no `/Library/OFX` and no environment variables.
 ## Quick start
 
 ```sh
-git clone -b mac-port https://github.com/Niik-l/Natron.git
+git clone --recursive -b mac-port https://github.com/Niik-l/Natron.git
 cd Natron
 tools/mac-build/build-all.sh
 # -> dist/Natron.app  +  dist/Natron.dmg
 ```
+
+`--recursive` matters: `libs/OpenFX`, `libs/SequenceParsing` and `libs/google-breakpad`
+are submodules, and CMake fails on missing HostSupport sources without them.
+`01-sources.sh` initialises them too, so a plain clone also works.
 
 `build-all.sh` is idempotent: re-running it re-fetches the pinned sources and
 rebuilds only what changed.  Each phase also runs standalone
