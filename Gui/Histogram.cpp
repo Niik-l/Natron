@@ -71,6 +71,11 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
    them through the same compat layer the viewers use. The histogram's own real
    GL paths (VBO/FBO histogram, textures, buffers) keep the real entry points. */
 #include "Gui/GLCompat.h"
+/* The histogram also makes real GL calls (VBOs, FBOs, state) and must reach the
+   driver with them.  On macOS <OpenGL/gl3.h> declares the functions themselves,
+   so the #undefs alone are enough.  Elsewhere glad maps these names with
+   #define, and GLCompat.h replaced that mapping, so the name would be
+   undeclared -- restore glad's mapping after the #undef. */
 #undef glEnable
 #undef glDisable
 #undef glGetFloatv
@@ -82,6 +87,21 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
 #undef glVertexAttribPointer
 #undef glEnableVertexAttribArray
 #undef glDisableVertexAttribArray
+
+#ifndef __NATRON_OSX__
+#define glEnable                       glad_glEnable
+#define glDisable                      glad_glDisable
+#define glGetFloatv                    glad_glGetFloatv
+#define glPushAttrib                   glad_glPushAttrib
+#define glPopAttrib                    glad_glPopAttrib
+#define glBindBuffer                   glad_glBindBuffer
+#define glDrawArrays                   glad_glDrawArrays
+#define glDrawElements                 glad_glDrawElements
+#define glVertexAttribPointer          glad_glVertexAttribPointer
+#define glEnableVertexAttribArray      glad_glEnableVertexAttribArray
+#define glDisableVertexAttribArray     glad_glDisableVertexAttribArray
+#endif
+
 #include "Gui/TextRenderer.h"
 #include "Gui/ViewerGL.h"
 #include "Gui/ViewerTab.h"
