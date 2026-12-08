@@ -135,15 +135,7 @@ void vertexAttribPointer(GLuint index, GLint size, GLenum type,
 // drawing code is shared with the macOS port (their compatibility context also
 // compiles the shaders, and their OFX plug-ins keep using the real GL entry
 // points they call directly).
-/* The compat layer replaces the fixed-function entry points only where the
-   context has none: macOS, whose maximum profile is 4.1 core.  Windows and Linux
-   keep Qt's compatibility context, where the real entry points exist and the
-   ported `#version 410 core` shaders are fed by the legacy client arrays the
-   legacy API maps onto generic attribs (glVertexPointer -> attrib 0, ...).
-   Enabling the macros there replaced a working native path with an emulation:
-   the 3D viewport came out with black patches on a 3266-part / 1M-vertex model.
-   Verified on Windows: macros off renders the viewport correctly. */
-#if !defined(NATRON_GUI_GLCOMPAT_NO_MACROS) && defined(__NATRON_OSX__)
+#ifndef NATRON_GUI_GLCOMPAT_NO_MACROS
 #define glBegin        ::Natron::GLCompat::begin
 #define glEnd          ::Natron::GLCompat::end
 #define glVertex2f     ::Natron::GLCompat::vertex2f
