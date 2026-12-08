@@ -308,7 +308,12 @@ TimeLineGui::resizeGL(int width,
     if (height == 0) {
         height = 1;
     }
-    glViewport (0, 0, width, height);
+    // The widget's FBO is at the device-pixel size while Qt hands resizeGL the
+    // device-independent size: scale the viewport, or the whole timeline is
+    // drawn into the lower-left 1/dpr of the pane on a HiDPI screen (the ruler
+    // and ticks then stop short of the right edge).
+    const double dpr = devicePixelRatioF();
+    glViewport(0, 0, (GLsizei)((double)width * dpr + 0.5), (GLsizei)((double)height * dpr + 0.5));
 }
 
 void

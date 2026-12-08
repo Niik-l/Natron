@@ -63,6 +63,8 @@
 
 #include "Global/Macros.h"
 
+#include "Global/GLCompatHooks.h"
+
 #include <cassert>
 
 #ifdef DEBUG
@@ -293,12 +295,21 @@ public:
         }
 #endif
         glPushAttrib(mask);
+        if (glCompatAttribPush) {
+            glCompatAttribPush(mask);
+        }
 #ifdef DEBUG
         glCheckError();
 #endif
     }
 
-    ~GLProtectAttrib() { glPopAttrib(); }
+    ~GLProtectAttrib()
+    {
+        if (glCompatAttribPop) {
+            glCompatAttribPop();
+        }
+        glPopAttrib();
+    }
 
 private:
 #ifdef DEBUG
@@ -343,9 +354,19 @@ public:
 #endif
         glMatrixMode(_mode);
         glPushMatrix();
+        if (glCompatMatrixPush) {
+            glCompatMatrixPush(_mode);
+        }
     }
 
-    ~GLProtectMatrix() { glMatrixMode(_mode); glPopMatrix(); }
+    ~GLProtectMatrix()
+    {
+        glMatrixMode(_mode);
+        glPopMatrix();
+        if (glCompatMatrixPop) {
+            glCompatMatrixPop(_mode);
+        }
+    }
 
 private:
     GLenum _mode;

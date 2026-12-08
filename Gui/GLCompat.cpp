@@ -258,6 +258,53 @@ ctx()
     return *p;
 }
 
+namespace {
+
+// GLProtectMatrix(GL_PROJECTION) / (GL_MODELVIEW) must move the emulation's
+// own stack, not just the driver's (see Global/GLCompatHooks.h).
+void
+protectMatrixPush(GLenum mode)
+{
+    if (mode == GL_PROJECTION) {
+        ctx().state.projStack.push_back(ctx().state.projection);
+    } else {
+        ctx().state.mvStack.push_back(ctx().state.modelview);
+    }
+}
+
+void
+protectMatrixPop(GLenum mode)
+{
+    if (mode == GL_PROJECTION) {
+        if (!ctx().state.projStack.empty()) {
+            ctx().state.projection = ctx().state.projStack.back();
+            ctx().state.projStack.pop_back();
+        }
+    } else {
+        if (!ctx().state.mvStack.empty()) {
+            ctx().state.modelview = ctx().state.mvStack.back();
+            ctx().state.mvStack.pop_back();
+        }
+    }
+}
+
+// Installed at load time so that even the first GLProtectAttrib/GLProtectMatrix
+// scope in a process is mirrored into the emulation.
+struct ProtectHooksInstaller
+{
+    ProtectHooksInstaller()
+    {
+        glCompatAttribPush = &pushAttrib;
+        glCompatAttribPop = &popAttrib;
+        glCompatMatrixPush = &protectMatrixPush;
+        glCompatMatrixPop = &protectMatrixPop;
+    }
+};
+
+ProtectHooksInstaller gProtectHooksInstaller;
+
+} // anonymous namespace
+
 // --------------------------------------------------------------------------
 // Shaders
 // --------------------------------------------------------------------------
