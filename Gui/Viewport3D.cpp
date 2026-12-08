@@ -1028,10 +1028,12 @@ Viewport3D::Viewport3D(Gui* gui,
 {
     Q_UNUSED(shareWidget);
 
-    // macOS has no compatibility profile above OpenGL 2.1, but the viewport
-    // needs shaders (GLSL 330/410) and the fixed-function API is emulated by
-    // GLCompat on top of a core context.  Request 4.1 core for this widget
-    // only: the 2D viewers stay on Qt's default (legacy) context.
+    // macOS caps OpenGL at 4.1 and has no compatibility profile, so this widget
+    // asks for a 4.1 core context; the fixed-function calls it makes are
+    // emulated by GLCompat on top of it.  The request is per-widget so the 2D
+    // viewers keep the application default format.  Windows/Linux keep Qt's
+    // compatibility default here and run the same GLSL 410 shaders through
+    // GLCompat, which needs no core profile of its own.
 #ifdef __NATRON_OSX__
     {
         QSurfaceFormat fmt = format();
