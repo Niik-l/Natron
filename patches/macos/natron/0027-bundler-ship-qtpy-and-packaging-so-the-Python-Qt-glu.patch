@@ -1,7 +1,7 @@
 From 6075c91159ed209802b0312d7b7ad95f2024f9ed Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 15:37:12 -0800
-Subject: [PATCH 27/27] bundler: ship qtpy and packaging so the Python Qt glue
+Subject: [PATCH 27/29] bundler: ship qtpy and packaging so the Python Qt glue
  loads
 
 Engine/AppManager.cpp imports qtpy (and qtpy.QtCore / qtpy.QtGui) on every

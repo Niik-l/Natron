@@ -1,7 +1,7 @@
 From a010e7202c829d1bca4872b0cc50ce635f473264 Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 01:22:27 -0800
-Subject: [PATCH 12/27] bundler: --ofx instead of hardcoded ~/openfx-* paths
+Subject: [PATCH 12/29] bundler: --ofx instead of hardcoded ~/openfx-* paths
 
 Lets tools/mac-build/06-bundle.sh pass the actual build dirs (NATRON_ROOT may
 not be /Users/wsm); the default keeps the old behaviour.
