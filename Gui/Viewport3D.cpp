@@ -386,6 +386,11 @@ static void ImGui_ImplOpenGL2_RenderDrawData(ImDrawData* drawData)
     glDisableClientState(GL_COLOR_ARRAY);
     glDisableClientState(GL_TEXTURE_COORD_ARRAY);
     glDisableClientState(GL_VERTEX_ARRAY);
+    // The scissor box is set per draw command above; leave no scissor enabled
+    // for the rest of the frame. glPopAttrib() only restores the enable bit
+    // through GL_ENABLE_BIT, and the compat layer's attribute stack used on
+    // macOS does not model the scissor state at all, so be explicit.
+    glDisable(GL_SCISSOR_TEST);
     glPopAttrib();
 }
 
@@ -924,7 +929,13 @@ struct Viewport3DPrivate
     bool  orbitAboutPivot;
     float orbitTargetOffset[3]; // camTarget - orbitPivot as (right, up, forward) components
     float orbitUpSign;          // LookAt up-hint sign when the offset was captured
+    // viewW/viewH are the sizes Qt hands to resizeGL (device-independent
+    // pixels, i.e. what the widget and the mouse coordinates use). fbW/fbH are
+    // the same size in device pixels, which is what the FBO and glViewport
+    // work in - on a HiDPI screen (dpr > 1) they differ, and using the logical
+    // size for the viewport drew the scene into a corner of the FBO.
     int viewW, viewH;
+    int fbW, fbH;
 
     // Scene graph (rebuilt each frame)
     SceneGraph sceneGraph;
@@ -1001,6 +1012,8 @@ struct Viewport3DPrivate
         , orbitTargetOffset{0, 0, 0}
         , orbitUpSign(1.f)
         , viewH(100)
+        , fbW(100)
+        , fbH(100)
         , pointSize(2.0f)
         , gizmoDragging(false)
         , paused(false)
@@ -1349,7 +1362,19 @@ Viewport3D::resizeGL(int w, int h)
 {
     _imp->viewW = w;
     _imp->viewH = h;
-    glViewport(0, 0, w, h);
+    // The widget's FBO is at the device-pixel size, but Qt hands resizeGL the
+    // device-independent size. Scale for the viewport, or the scene is drawn
+    // into the lower-left 1/dpr of the pane on a HiDPI screen (and the rest of
+    // the FBO keeps whatever was there before - the "black areas").
+    const double dpr = devicePixelRatioF();
+    _imp->fbW = (int)((double)w * dpr + 0.5);
+    _imp->fbH = (int)((double)h * dpr + 0.5);
+    glViewport(0, 0, _imp->fbW, _imp->fbH);
+    if (std::getenv("NATRON_VP_DEBUG")) {
+        std::fprintf(stderr, "[VP3D] resizeGL w=%d h=%d dpr=%.3f fb=%dx%d widget=%dx%d windowDpr=%.3f\n",
+                     w, h, dpr, _imp->fbW, _imp->fbH, width(), height(),
+                     window() ? window()->devicePixelRatioF() : -1.0);
+    }
     // On-demand rendering: a resize recreates the widget's FBO, so schedule a
     // repaint or the tab stays black until some other event requests one.
     update();
@@ -1658,6 +1683,16 @@ void
 Viewport3D::paintGL()
 {
     ++_imp->paintSerial;
+    if (std::getenv("NATRON_VP_DEBUG")) {
+        GLint vp[4] = {0, 0, 0, 0};
+        GLint sb[4] = {0, 0, 0, 0};
+        glGetIntegerv(GL_VIEWPORT, vp);
+        glGetIntegerv(GL_SCISSOR_BOX, sb);
+        std::fprintf(stderr, "[VP3D] paintGL widget=%dx%d dpr=%.3f view=%dx%d fb=%dx%d glViewport=%d,%d %dx%d scissor=%d box=%d,%d %dx%d\n",
+                     width(), height(), devicePixelRatioF(), _imp->viewW, _imp->viewH,
+                     _imp->fbW, _imp->fbH, vp[0], vp[1], vp[2], vp[3],
+                     (int)glIsEnabled(GL_SCISSOR_TEST), sb[0], sb[1], sb[2], sb[3]);
+    }
     purgePreviewTextures(_imp->previewGlTextures, _imp->paintSerial, 600);
     _imp->meshCache.purgeIdle(_imp->paintSerial, 600);
     _imp->splatCache.purgeIdle(_imp->paintSerial, 600);
@@ -1755,7 +1790,11 @@ Viewport3D::paintGL()
                 gateX = (_imp->viewW - gateW) / 2;
                 gateY = 0;
             }
-            glViewport(gateX, gateY, gateW, gateH);
+            const double gateDpr = devicePixelRatioF();
+            glViewport((int)((double)gateX * gateDpr + 0.5),
+                       (int)((double)gateY * gateDpr + 0.5),
+                       (int)((double)gateW * gateDpr + 0.5),
+                       (int)((double)gateH * gateDpr + 0.5));
         }
     } else {
         // Orbit camera (free-fly)
@@ -2069,7 +2108,7 @@ Viewport3D::paintGL()
     // Restore full-pane viewport before ImGui overlay (gate only applies to
     // the 3D draw; gizmos & UI use the full pane in pixel coords).
     if (lookCam) {
-        glViewport(0, 0, _imp->viewW, _imp->viewH);
+        glViewport(0, 0, _imp->fbW, _imp->fbH);
 
         // Draw a thin outline around the camera gate, in pixel coords. The
         // outline marks the edge of the camera frustum — what actually gets
@@ -2121,6 +2160,12 @@ Viewport3D::paintGL()
         ImGui::SetCurrentContext(_imp->imguiCtx);
         ImGuiIO& io = ImGui::GetIO();
         io.DisplaySize = ImVec2((float)_imp->viewW, (float)_imp->viewH);
+        // ImGui works in the widget's logical coordinates, but the framebuffer
+        // and the GL viewport are at the device-pixel size. Without this the
+        // overlay is rendered with logical clip rects into a device-sized
+        // viewport (and its scissor box is wrong by the display-scale factor).
+        const float imDpr = (float)devicePixelRatioF();
+        io.DisplayFramebufferScale = ImVec2(imDpr, imDpr);
         io.DeltaTime = 1.0f / 30.0f;
         io.MousePos = ImVec2((float)_imp->lastMouseX, (float)_imp->lastMouseY);
 
