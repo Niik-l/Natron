@@ -1,7 +1,7 @@
 From 3ff34958a95540c44870bd9a7a41844609bd6121 Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 01:32:42 -0800
-Subject: [PATCH 13/29] mac-build: fix the wgpu-native header check
+Subject: [PATCH 13/30] mac-build: fix the wgpu-native header check
 
 The v27 macOS zip unpacks include/webgpu/{wgpu,webgpu}.h, not flat headers;
 Engine/CMakeLists already puts include/webgpu on the include path, so the build

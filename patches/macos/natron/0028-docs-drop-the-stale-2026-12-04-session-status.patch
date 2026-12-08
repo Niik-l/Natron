@@ -1,7 +1,7 @@
 From 0288fe665ae0e591382c412029415d543912c5a8 Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 16:19:30 -0800
-Subject: [PATCH 28/29] docs: drop the stale 2026-12-04 session status
+Subject: [PATCH 28/30] docs: drop the stale 2026-12-04 session status
 
 The file described an intermediate state (a branch called `macos-port`, six
 commits on top of RB-2.6) that no longer exists, and nothing links to it.  The

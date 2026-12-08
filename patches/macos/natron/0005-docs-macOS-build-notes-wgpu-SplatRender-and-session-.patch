@@ -1,7 +1,7 @@
 From 83d47e6daaf66c48832fb0c4f6651ca33747c28d Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Sat, 5 Dec 2026 06:37:01 -0800
-Subject: [PATCH 05/29] docs: macOS build notes (wgpu/SplatRender) and session
+Subject: [PATCH 05/30] docs: macOS build notes (wgpu/SplatRender) and session
  status
 
 ---

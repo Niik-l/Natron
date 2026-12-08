@@ -1,7 +1,7 @@
 From 5bedf6b1b1f5420c0e5d462de099d7149e30ea27 Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 00:54:25 -0800
-Subject: [PATCH 09/29] chore: ignore the macOS build tree and dist; session
+Subject: [PATCH 09/30] chore: ignore the macOS build tree and dist; session
  status (packager, DMG, patch hygiene)
 
 ---

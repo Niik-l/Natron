@@ -1,7 +1,7 @@
 From d3fd5a952bb40e2ffff11f4c9f4b4bbf6359a4d7 Mon Sep 17 00:00:00 2001
 From: WSM <wsm@localhost>
 Date: Mon, 7 Dec 2026 16:19:30 -0800
-Subject: [PATCH 29/29] macos: correct the viewport format comment for the
+Subject: [PATCH 29/30] macos: correct the viewport format comment for the
  macOS-only core gate
 
 0196c83 wrapped the per-widget 4.1 core request in `#ifdef __NATRON_OSX__` but
