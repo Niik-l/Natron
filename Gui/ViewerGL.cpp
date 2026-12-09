@@ -2772,7 +2772,16 @@ ViewerGL::setParametricParamsPickerColor(const OfxRGBAColourD& color, bool setCo
 bool
 ViewerGL::checkIfViewPortRoIValidOrRenderForInput(int texIndex)
 {
-
+    // A display texture only exists once this input has been rendered at least
+    // once (it is created lazily with the image format).  During playback -
+    // especially with a renderer that gets cancelled and restarted per frame,
+    // like Cycles - this runs while input B has no texture yet, and
+    // texture->getTextureRect() below dereferenced null (WER 0xc0000005,
+    // Natron.exe+0xbefd4 = the closestPo2 compare).  No texture means "not
+    // valid": the caller then requests a render.
+    if (!_imp->displayTextures[texIndex].texture) {
+        return false;
+    }
     unsigned int mipmapLevel = std::max(getInternalNode()->getMipmapLevelFromZoomFactor(), getInternalNode()->getMipmapLevel());
     int closestPo2 = 1 << mipmapLevel;
     if (closestPo2 != _imp->displayTextures[texIndex].texture->getTextureRect().closestPo2) {
