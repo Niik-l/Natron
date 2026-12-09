@@ -1397,7 +1397,7 @@ ReadGeo::initializeKnobs()
 }
 
 bool
-ReadGeo::knobChanged(KnobI* k, ValueChangedReasonEnum /*reason*/,
+ReadGeo::knobChanged(KnobI* k, ValueChangedReasonEnum reason,
                      ViewSpec /*view*/, double /*time*/, bool /*originatedFromMainThread*/)
 {
     // Re-entrancy guard: loadAlembicGeo modifies knobs which would trigger knobChanged again
@@ -1478,6 +1478,16 @@ ReadGeo::knobChanged(KnobI* k, ValueChangedReasonEnum /*reason*/,
     }
 
     if (_imp->filePath.lock().get() == k || _imp->reloadBtn.lock().get() == k) {
+        // The File knob is setAsInputImage, so KnobFile::evaluateValueChangeOnTimeChange()
+        // pushes an UNCHANGED value with the TimeChanged reason on every timeline
+        // tick while the settings panel is open. Re-running loadGeoFromFile for it
+        // cleared the per-frame caches and re-parsed the file on every scrub step
+        // (the scrub slowdown). A timeline tick is not a source change; a real
+        // path edit, Object change or Re-import still reloads.
+        if (_imp->filePath.lock().get() == k &&
+            reason == eValueChangedReasonTimeChanged) {
+            return true;
+        }
         loadGeoFromFile(_imp->filePath.lock()->getValue());
         return true;
     }
@@ -4067,7 +4077,11 @@ ReadGeo::buildSceneMesh(double time, const std::function<bool(double)>* progress
     // read the store. Caller holds _meshMutex.
     applyMorphOverrideAt((double)(evalKey + 1));
 
+    const std::chrono::steady_clock::time_point bst0 =
+        std::chrono::steady_clock::now();
     const std::shared_ptr<const GeoArchiveFrameEval> st = imp->rt.ensureFrameState(fps, evalKey);
+    const std::chrono::steady_clock::time_point bst1 =
+        std::chrono::steady_clock::now();
 
     const std::string chosenLabel =
         (chosenIdx >= 0 && chosenIdx < (int)imp->partLabels.size())
@@ -4076,6 +4090,18 @@ ReadGeo::buildSceneMesh(double time, const std::function<bool(double)>* progress
     MeshDataPtr mesh = geoBuildSceneMeshCore(imp->rt, st, imp->meshEntries, chosenLabel,
                                              chosenIdx, bake, fps, timeEff, evalKey, &usedMats,
                                              progress);
+    if (const char* tf = std::getenv("NATRON_GEOIO_TIMING")) {
+        const std::chrono::steady_clock::time_point bst2 =
+            std::chrono::steady_clock::now();
+        const double ev = std::chrono::duration<double, std::milli>(bst1 - bst0).count();
+        const double mg = std::chrono::duration<double, std::milli>(bst2 - bst1).count();
+        FILE* fp = std::fopen(tf, "a");
+        if (fp) {
+            std::fprintf(fp, "[BST] key=%d eval=%.1fms merge=%.1fms\n",
+                         evalKey, ev, mg);
+            std::fclose(fp);
+        }
+    }
     if (!mesh) {
         return MeshDataPtr();
     }
