@@ -1466,6 +1466,12 @@ CyclesRender::render(const RenderActionArgs& args)
                          wAbortInfo ? 1 : 0, dynamic_cast<AbortableThread*>(QThread::currentThread()) ? 1 : 0);
             std::fflush(stderr);
         }
+        // NATRON_NO_CYCLES_CANCEL=1 turns the watcher off, so the abort path can
+        // be A/B measured (it is the only behavioural difference of the cancel
+        // wiring: a cancelled render leaves through the eStatusFailed path).
+        if (std::getenv("NATRON_NO_CYCLES_CANCEL")) {
+            wAbortInfo.reset();
+        }
         if (wAbortInfo) {
             wWatcher = std::thread([&wDone, wAbortInfo, wTarget]() {
                 while (!wDone.load()) {
