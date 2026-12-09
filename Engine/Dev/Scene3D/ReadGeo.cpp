@@ -695,6 +695,10 @@ struct ReadGeoPrivate
     // filled under _meshMutex (loads are GUI-thread, getMeshData serialises).
     mutable GeoSequenceLruCache<MeshData> frameCache{72};
 
+    // Copy-on-read memo for the sequence path (same purpose as snapshotMesh).
+    MeshDataPtr seqSnapshotSource;
+    MeshDataPtr seqSnapshotMesh;
+
     // --- Morph Weights (glTF shape keys / FBX blend shapes) ---
     // Per-target user weights. The morphW<i> knobs are created dynamically at
     // load (one per distinct morph-set target) and removed when the file
@@ -728,6 +732,19 @@ struct ReadGeoPrivate
     // Built merged/single meshes, keyed by (frame key, Object selection,
     // Bake Transforms). Cleared on load and on freeze/bake knob changes.
     mutable std::map<std::tuple<int, int, bool>, MeshDataPtr> builtCache;
+
+    // G1 snapshot memo: the copy-on-read snapshot that getMeshData hands out,
+    // plus the build it was copied from. Reused while that build is the same,
+    // so the deep copy happens once per frame instead of once per call.
+    // The GL viewport calls getMeshData on every paint (SceneGraph::rebuild);
+    // a fresh MeshData each time meant a full 1M-vertex copy per painted frame
+    // AND a new pointer, which defeated the viewport's pointer-keyed VBO cache
+    // (full corner/edge rebuild + upload every frame = ~200 ms/frame, ~5 fps,
+    // while interacting). The snapshot is immutable: readers copy out of it
+    // (SceneGraph, ScanlineRender, GeoExtract, Viewport3D) and the producer
+    // never mutates a built mesh after inserting it in builtCache.
+    MeshDataPtr snapshotSource;   // build this snapshot was copied from
+    MeshDataPtr snapshotMesh;     // immutable copy handed to consumers
 
     // Cached Xform data for animated transforms
     bool hasAnimatedXform = false;
@@ -5385,7 +5402,15 @@ ReadGeo::getMeshDataAtSeqFrame(double time) const
 
     std::shared_ptr<MeshData> cached = _imp->frameCache.get(frame);
     if (cached) {
-        return MeshDataPtr(new MeshData(*cached));   // G1 copy-on-read
+        // G1 copy-on-read, memoised per cached frame: the viewport asks for
+        // the same frame on every paint, so copying each time was pure cost
+        // (and the fresh pointer defeated its VBO cache).
+        if (_imp->seqSnapshotMesh && _imp->seqSnapshotSource == cached) {
+            return _imp->seqSnapshotMesh;
+        }
+        _imp->seqSnapshotSource = cached;
+        _imp->seqSnapshotMesh = MeshDataPtr(new MeshData(*cached));
+        return _imp->seqSnapshotMesh;
     }
 
     std::string err;
@@ -5448,6 +5473,15 @@ ReadGeo::getMeshData(double time) const
     if (_imp && _imp->sceneLoaded) {
         MeshDataPtr built = buildSceneMesh(time);
         if (!built) return built;
+        // One snapshot per build (see snapshotMesh in ReadGeoPrivate): a fresh
+        // copy per call cost ~45 ms for a merged 1M-vertex scan and made the
+        // viewport rebuild every VBO on every painted frame. Consumers only
+        // read the snapshot, and a changed build (frame/part/bake, or a reload
+        // that cleared builtCache) yields a different pointer, so the memo
+        // falls away by itself.
+        if (_imp->snapshotMesh && _imp->snapshotSource == built) {
+            return _imp->snapshotMesh;
+        }
         // G1 copy-on-read (2026-10-17): hand out an immutable snapshot instead
         // of the cached build. Consumers (CyclesRender's worker-thread sync,
         // the GL viewport, downstream MeshProvider readers) previously shared
@@ -5455,9 +5489,11 @@ ReadGeo::getMeshData(double time) const
         // mutated it in place - heap tearing, wrong-render across concurrent
         // consumers, and access violations deep in the readers (observed as
         // the recurring template-load crash inside syncSceneWithCamera).
-        // Cost: one MeshData copy per call, taken under _meshMutex so the
+        // Cost: one MeshData copy per build, taken under _meshMutex so the
         // snapshot is always consistent.
-        return MeshDataPtr(new MeshData(*built));
+        _imp->snapshotSource = built;
+        _imp->snapshotMesh = MeshDataPtr(new MeshData(*built));
+        return _imp->snapshotMesh;
     }
 
     // Frozen evaluation for .abc: substitute the frozen frame for the
