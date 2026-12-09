@@ -734,6 +734,7 @@ Histogram::initializeGL()
 
     // per-context program/VAO/state for the fixed-function emulation
     Natron::GLCompat::reset();
+    _imp->textRenderer.clearCache();
 
 
 #ifdef NATRON_HISTOGRAM_USING_OPENGL

@@ -292,6 +292,7 @@ void
 TimeLineGui::initializeGL()
 {
     appPTR->initializeOpenGLFunctionsOnce();
+    _imp->textRenderer.clearCache();
 }
 
 void

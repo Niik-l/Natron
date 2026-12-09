@@ -1256,6 +1256,7 @@ ViewerGL::initializeGL()
     }
     // Core-profile fixed-function emulation (same layer as the 3D viewport).
     GLCompat::reset();
+    _imp->textRenderer.clearCache();
     _imp->initializeGL();
 
     // The engine can upload the image before the widget's core context is ready

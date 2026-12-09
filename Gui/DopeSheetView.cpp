@@ -3173,6 +3173,7 @@ DopeSheetView::initializeGL()
         return;
     }
 
+    _imp->textRenderer.clearCache();
     _imp->generateKeyframeTextures();
 }
 

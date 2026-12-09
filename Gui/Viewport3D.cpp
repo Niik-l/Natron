@@ -26,6 +26,7 @@
 
 #include <cmath>
 #include <cfloat>
+#include <chrono>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -308,20 +309,48 @@ static void FPU_MatrixF_x_MatrixF(const float* a, const float* b, float* r)
 // Section 2: Minimal ImGui OpenGL2 renderer — copied from existing Viewport3D.cpp
 // ============================================================================
 
-static GLuint g_DevImGuiFontTexture = 0;
+// ImGui's font atlas texture is a GL object, so it belongs to ONE OpenGL
+// context.  A single global id went stale whenever Qt recreated a viewport's
+// context (moving/docking the pane, screen change) and every later frame drew
+// the HUD text sampling a dead texture - black glyphs.  Key it by context and
+// recreate it when it is no longer a texture.
+static std::map<QOpenGLContext*, GLuint>&
+imguiFontTextures()
+{
+    static std::map<QOpenGLContext*, GLuint> textures;
+    return textures;
+}
+
+static GLuint
+ensureImGuiFontTexture()
+{
+    QOpenGLContext* cur = QOpenGLContext::currentContext();
+    GLuint& tex = imguiFontTextures()[cur];
+    if (tex != 0 && !glIsTexture(tex)) {
+        tex = 0; // context was recreated: the old object is gone
+    }
+    if (tex == 0) {
+        ImGuiIO& io = ImGui::GetIO();
+        unsigned char* pixels = NULL;
+        int width = 0, height = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+        if (!pixels || width <= 0 || height <= 0) {
+            return 0;
+        }
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        io.Fonts->TexID = (ImTextureID)(intptr_t)tex;
+    }
+    return tex;
+}
 
 static void ImGui_ImplOpenGL2_CreateFontsTexture()
 {
-    ImGuiIO& io = ImGui::GetIO();
-    unsigned char* pixels;
-    int width, height;
-    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
-    glGenTextures(1, &g_DevImGuiFontTexture);
-    glBindTexture(GL_TEXTURE_2D, g_DevImGuiFontTexture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    io.Fonts->TexID = (ImTextureID)(intptr_t)g_DevImGuiFontTexture;
+    imguiFontTextures()[QOpenGLContext::currentContext()] = 0;
+    ensureImGuiFontTexture();
 }
 
 static void ImGui_ImplOpenGL2_RenderDrawData(ImDrawData* drawData)
@@ -356,6 +385,9 @@ static void ImGui_ImplOpenGL2_RenderDrawData(ImDrawData* drawData)
 
     ImVec2 clipOff = drawData->DisplayPos;
     ImVec2 clipScale = drawData->FramebufferScale;
+    // The font atlas belongs to this context; a stale id from a recreated
+    // context is what made the HUD text black.
+    const GLuint fontTex = ensureImGuiFontTexture();
 
     for (int n = 0; n < drawData->CmdListsCount; n++) {
         const ImDrawList* cmdList = drawData->CmdLists[n];
@@ -372,7 +404,7 @@ static void ImGui_ImplOpenGL2_RenderDrawData(ImDrawData* drawData)
             ImVec2 clipMax((pcmd->ClipRect.z - clipOff.x) * clipScale.x, (pcmd->ClipRect.w - clipOff.y) * clipScale.y);
             if (clipMax.x <= clipMin.x || clipMax.y <= clipMin.y) continue;
             glScissor((int)clipMin.x, (int)((float)fbH - clipMax.y), (int)(clipMax.x - clipMin.x), (int)(clipMax.y - clipMin.y));
-            glBindTexture(GL_TEXTURE_2D, (GLuint)(intptr_t)pcmd->GetTexID());
+            glBindTexture(GL_TEXTURE_2D, fontTex ? fontTex : (GLuint)(intptr_t)pcmd->GetTexID());
             glDrawElements(GL_TRIANGLES, (GLsizei)pcmd->ElemCount,
                            sizeof(ImDrawIdx) == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
                            (const GLvoid*)(idxBuffer + pcmd->IdxOffset));
@@ -1162,15 +1194,12 @@ Viewport3D::initializeGL()
     } else {
         ImGui::SetCurrentContext(_imp->imguiCtx);
     }
-    // The font texture is a GL resource. QOpenGLWidget calls initializeGL again
-    // whenever its GL context is recreated (e.g. when the widget is reparented
-    // during a workspace/layout restore). The previous handle belongs to the now
-    // destroyed context, so delete it and rebuild against the current context —
-    // otherwise paintGL binds a stale texture and crashes (masked by NDEBUG).
-    if (g_DevImGuiFontTexture) {
-        glDeleteTextures(1, &g_DevImGuiFontTexture);
-        g_DevImGuiFontTexture = 0;
-    }
+    // The font texture is a GL resource, kept per context by
+    // ensureImGuiFontTexture(): a recreated context (QOpenGLWidget calls
+    // initializeGL again when it is reparented, e.g. during a workspace
+    // restore) gets a fresh atlas for itself without pulling the texture from
+    // under the other viewport panes.
+    ImGui_ImplOpenGL2_CreateFontsTexture();
     // Same for the cached preview textures: their names belong to the previous
     // context, so forget them (no delete) and let the next paint re-upload.
     purgePreviewTextures(_imp->previewGlTextures, _imp->paintSerial, -1);
@@ -1682,6 +1711,14 @@ applyDollyToCamera3D(Camera3DNode* cam, double time, const float pivot[3], int d
 void
 Viewport3D::paintGL()
 {
+    const bool vpTimer = (std::getenv("NATRON_VP_TIMING") != NULL);
+    std::chrono::steady_clock::time_point vpMark = std::chrono::steady_clock::now();
+    auto vpLap = [&vpMark](const char* what, int serial) -> void {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - vpMark).count();
+        std::fprintf(stderr, "[VPT] serial=%d %s=%.1f ms\n", serial, what, ms);
+        vpMark = std::chrono::steady_clock::now();
+    };
     ++_imp->paintSerial;
     if (std::getenv("NATRON_VP_DEBUG")) {
         GLint vp[4] = {0, 0, 0, 0};
@@ -1915,6 +1952,7 @@ Viewport3D::paintGL()
                 NodesList nodes;
                 project->getNodes_recursive(nodes, true);
                 _imp->sceneGraph.rebuild(nodes, time);
+                if (vpTimer) { vpLap("sync", _imp->paintSerial); }
                 if (std::getenv("NATRON_DEBUG_VP3D")) {
                     float vmn[3] = { 1e30f, 1e30f, 1e30f };
                     float vmx[3] = { -1e30f, -1e30f, -1e30f };
@@ -2104,6 +2142,8 @@ Viewport3D::paintGL()
         drawParticlesNode(sn);
         glPopMatrix();
     }
+
+    if (vpTimer) { vpLap("draw", _imp->paintSerial); }
 
     // Restore full-pane viewport before ImGui overlay (gate only applies to
     // the 3D draw; gizmos & UI use the full pane in pixel coords).
@@ -2408,6 +2448,7 @@ Viewport3D::paintGL()
         ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
         glEnable(GL_DEPTH_TEST);
     }
+    if (vpTimer) { vpLap("imgui-all", _imp->paintSerial); }
 }
 
 
@@ -3709,6 +3750,13 @@ Viewport3D::drawMeshNode(const SceneNode& sn) const
     }
     if (!mesh || mesh->numVertices == 0) return;
 
+    const bool vpDrawTiming = (std::getenv("NATRON_VP_TIMING") != NULL);
+    const std::chrono::steady_clock::time_point vpDrawStart = std::chrono::steady_clock::now();
+    auto vpDrawMs = [&vpDrawStart]() -> double {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - vpDrawStart).count();
+    };
+
     const ShadingMode mode = _imp->shadingMode;
     const int nv = (int)mesh->numVertices;
 
@@ -3890,6 +3938,7 @@ Viewport3D::drawMeshNode(const SceneNode& sn) const
     if (projLayers.empty() && projComp == 0 && _imp->meshShaderReady) {
         const Viewport3DMeshCache::Entry* E = _imp->meshCache.acquire(mesh, _imp->paintSerial);
         if (E) {
+            const double vpTA = vpDrawMs();
             if (mode != eWireframe) {
                 if (mode == eShadedWire) {
                     glEnable(GL_POLYGON_OFFSET_FILL);
@@ -3905,10 +3954,18 @@ Viewport3D::drawMeshNode(const SceneNode& sn) const
                 if (textured) glBindTexture(GL_TEXTURE_2D, 0);
                 if (mode == eShadedWire) glDisable(GL_POLYGON_OFFSET_FILL);
             }
+            const double vpTB = vpDrawMs();
             if (mode == eWireframe || mode == eShadedWire) {
                 glColor3f(0.7f, 0.7f, 0.7f);
                 glLineWidth(1.0f);
                 drawCachedMeshWire(*E);
+            }
+            if (vpDrawTiming) {
+                std::fprintf(stderr,
+                             "[VPDRAW] path=cached verts=%d corners=%d edges=%d mode=%d "
+                             "fill=%.1f wire=%.1f total=%.1f ms\n",
+                             (int)mesh->numVertices, (int)E->cornerCount, (int)E->edgeIndexCount,
+                             (int)mode, vpTB - vpTA, vpDrawMs() - vpTB, vpDrawMs());
             }
             return;
         }
