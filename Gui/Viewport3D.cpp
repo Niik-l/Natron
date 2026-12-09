@@ -6321,36 +6321,18 @@ Viewport3D::drawSplatsNode(const SceneNode& sn) const
     glEnableClientState(GL_COLOR_ARRAY);
     glVertexPointer(3, GL_FLOAT, Viewport3DSplatCache::kStride, (void*)0);
     glColorPointer(4, GL_UNSIGNED_BYTE, Viewport3DSplatCache::kStride, (void*)(size_t)Viewport3DSplatCache::kColorOffset);
-
-    if (_imp->particleShaderReady) {
-        glUseProgram(_imp->particleShaderProgram);
-        GLint vp[4] = {0, 0, 0, 0};
-        glGetIntegerv(GL_VIEWPORT, vp);
-        // Stored diameters are in the file's units: world size = diameter * the
-        // node's Uniform Scale * Point Scale. Projection [1][1] is 1/tan(fov/2).
-        const float pxPerUnit = _imp->cameraProjection[5] * 0.5f * (float)std::max(1, (int)vp[3])
-                                * splats->getSplatWorldScale(time) * splats->getPreviewPointScale(time);
-        glUniform1f(glGetUniformLocation(_imp->particleShaderProgram, "u_pxPerUnit"), pxPerUnit);
-        glUniform1f(glGetUniformLocation(_imp->particleShaderProgram, "u_maxPx"), 256.0f);
-        glEnable(GL_PROGRAM_POINT_SIZE);
-        glEnable(GL_POINT_SPRITE);
-        const GLint psizeLoc = glGetAttribLocation(_imp->particleShaderProgram, "psize");
-        if (psizeLoc >= 0) {
-            glEnableVertexAttribArray(psizeLoc);
-            glVertexAttribPointer(psizeLoc, 1, GL_FLOAT, GL_FALSE, Viewport3DSplatCache::kStride,
-                                  (void*)(size_t)Viewport3DSplatCache::kSizeOffset);
-        }
-        glDrawArrays(GL_POINTS, 0, E->count);
-        if (psizeLoc >= 0) glDisableVertexAttribArray(psizeLoc);
-        glDisable(GL_POINT_SPRITE);
-        glDisable(GL_PROGRAM_POINT_SIZE);
-        glUseProgram(0);
-    } else {
-        // No shader: fixed-size square points.
-        glPointSize(2.0f);
-        glDrawArrays(GL_POINTS, 0, E->count);
-        glPointSize(1.0f);
-    }
+    // Fixed-size discs through the compat program, not the per-point particle
+    // shader: that shader's colour (a vertex attribute at location 1) never
+    // reaches an application program through the compat layer - the legacy
+    // array only feeds the layer's own shader - so every preview point came
+    // out black on the dark background, i.e. invisible. A flat-red debug
+    // fragment shader rendered the whole cloud, which proved positions, u_mvp
+    // and the point size were fine. The preview only needs coloured coverage;
+    // SplatRender is what carries the per-splat size and softness.
+    const float previewSize = 1.25f * splats->getPreviewPointScale(time);
+    glPointSize(std::max(1.0f, std::min(12.0f, previewSize)));
+    glDrawArrays(GL_POINTS, 0, E->count);
+    glPointSize(1.0f);
 
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisableClientState(GL_COLOR_ARRAY);
