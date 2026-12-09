@@ -1092,6 +1092,8 @@ struct Viewport3DPrivate
     std::vector<int> prevRoots;
     bool havePrevGood = false;
     int emptyRestores = 0;
+    double prevSnapTime = -1e300;   // time of the last snapshot (skip re-copies)
+    double prevPaintTime = -1e300;  // time of the last paint (reset retry budget)
 
     // Particle shader (for per-particle size via gl_PointSize)
     GLuint particleShaderProgram;
@@ -1989,11 +1991,19 @@ Viewport3D::paintGL()
                 double time = app->getTimeLine()->currentFrame();
                 NodesList nodes;
                 project->getNodes_recursive(nodes, true);
+                const std::chrono::steady_clock::time_point tReb0 =
+                    std::chrono::steady_clock::now();
                 _imp->sceneGraph.rebuild(nodes, time);
 
                 // Transient empty rebuild after a discrete time change: re-draw
                 // the last good node list for this paint, then retry next loop.
                 {
+                    // A new time = a new retry budget; rapid scrubbing must not
+                    // exhaust the previous step's budget and blank.
+                    if (time != _imp->prevPaintTime) {
+                        _imp->emptyRestores = 0;
+                        _imp->prevPaintTime = time;
+                    }
                     bool rebuiltHasMesh = false;
                     const std::vector<SceneNode>& rn = _imp->sceneGraph.nodes();
                     for (std::size_t ri = 0; ri < rn.size(); ++ri) {
@@ -2003,7 +2013,7 @@ Viewport3D::paintGL()
                         }
                     }
                     if (!rebuiltHasMesh && _imp->havePrevGood &&
-                        _imp->emptyRestores < 12) {
+                        _imp->emptyRestores < 8) {
                         ++_imp->emptyRestores;
                         _imp->sceneGraph.restore(_imp->prevNodes, _imp->prevRoots);
                         restoredPrev = true;
@@ -2012,11 +2022,34 @@ Viewport3D::paintGL()
                                 "[VP3D] restore prev graph serial=%d retry=%d\n",
                                 _imp->paintSerial, _imp->emptyRestores);
                         }
-                        QTimer::singleShot(8, this, [this]() { update(); });
+                        // The frame payload lands within a couple of event-loop
+                        // turns; retrying every 8 ms forced ~12 full rebuilds +
+                        // repaints per scrub step (the scrub slowdown). 40 ms
+                        // reaches the same ready state in 1-2 tries.
+                        QTimer::singleShot(40, this, [this]() { update(); });
                     } else if (rebuiltHasMesh) {
                         _imp->emptyRestores = 0;
-                        _imp->sceneGraph.snapshot(_imp->prevNodes, _imp->prevRoots);
-                        _imp->havePrevGood = true;
+                        // Only copy the node list when the time actually moved;
+                        // a static/scene-only paint reuses the previous snapshot
+                        // (avoids a per-paint allocation churn on big archives).
+                        if (!_imp->havePrevGood || time != _imp->prevSnapTime) {
+                            _imp->sceneGraph.snapshot(_imp->prevNodes, _imp->prevRoots);
+                            _imp->havePrevGood = true;
+                            _imp->prevSnapTime = time;
+                        }
+                    }
+                    if (const char* tf = std::getenv("NATRON_GEOIO_TIMING")) {
+                        const double rebMs = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tReb0).count();
+                        FILE* fp = std::fopen(tf, "a");
+                        if (fp) {
+                            std::fprintf(fp,
+                                "[VP3D] time=%.1f rebuild=%.1fms nodes=%zu "
+                                "hasMesh=%d restored=%d\n",
+                                time, rebMs, _imp->sceneGraph.nodes().size(),
+                                (int)rebuiltHasMesh, (int)restoredPrev);
+                            std::fclose(fp);
+                        }
                     }
                 }
 
