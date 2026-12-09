@@ -1527,8 +1527,13 @@ ReadGeo::knobChanged(KnobI* k, ValueChangedReasonEnum /*reason*/,
             _imp->builtCache.clear();
             _imp->frameCache.clear();
             if (isMultiEmit()) {
-                KnobBoolPtr bk = _imp->bakeTransforms.lock();
-                _imp->rt.bakeMeshWorld = bk ? bk->getValue() : false;
+                // Multi-emit places every entry by its own world matrix
+                // (ArchiveProvider/SceneGraph), so baking world into the
+                // payload too would apply the transform twice — parts with a
+                // non-identity local transform (shoes, buttons, garments)
+                // fly off while the near-origin body looks fine. Keep payloads
+                // in file-local space; the node transform carries the world.
+                _imp->rt.bakeMeshWorld = false;
                 _imp->rt.clearFrameCache();
                 _imp->seqRt.clear();
             }
@@ -3873,6 +3878,20 @@ ReadGeo::loadSceneGeo(const std::string& path, const std::function<bool(double)>
     }
     _imp->sceneLoaded = true;
 
+    // Animated archive: if the project frame range is still the untouched
+    // default, fit it to the animation length so the play button actually
+    // plays the clip instead of looping a static tail.
+    if (_imp->rt.hasAnimation && getApp() && getApp()->getProject()) {
+        const double fps = archiveFps();
+        const double dur = _imp->rt.animTimeEnd - _imp->rt.animTimeBegin;
+        if (dur > 0.0 && fps > 0.0) {
+            const int nFrames = (int)std::lround(dur * fps) + 1;
+            if (nFrames > 1) {
+                getApp()->getProject()->unionFrameRangeWith(1, nFrames);
+            }
+        }
+    }
+
     // Material: the selected part's (single mode), else the first part that
     // carries one in the file. A FILE SWAP to a material-less file must NOT
     // inherit the previous file's material/texture (the knob mirror is the
@@ -4552,6 +4571,18 @@ ReadGeo::finishArchiveGeo(const std::string& path)
 
     _imp->loadedFilePath = path;
     _imp->sceneLoaded = true;
+
+    if (_imp->rt.hasAnimation && getApp() && getApp()->getProject()) {
+        const double fps = archiveFps();
+        const double dur = _imp->rt.animTimeEnd - _imp->rt.animTimeBegin;
+        if (dur > 0.0 && fps > 0.0) {
+            const int nFrames = (int)std::lround(dur * fps) + 1;
+            if (nFrames > 1) {
+                getApp()->getProject()->unionFrameRangeWith(1, nFrames);
+            }
+        }
+    }
+
     clearPersistentMessage(false);
 
     // Morph Weight knobs: sync to the file's distinct morph sets (over ALL
@@ -5234,6 +5265,21 @@ ReadGeo::getSceneNodeAt(int idx, double time,
     const double fps = archiveFps();
     const int frameOffset = _imp->frameOffset.lock() ? _imp->frameOffset.lock()->getValue() : 0;
 
+    // USD archive (animated / skinned): hand the SceneGraph the FULL world
+    // matrix that the renderers and the merged single-mesh path already use
+    // (worldMatrixAt, which composes the parent chain + root normalization).
+    // SceneGraph then attaches the entry at the archive root with parent -1, so
+    // it does not have to re-compose per-entry parent chains over time — that
+    // re-composition drifted parts with a large local offset (shoes/garments)
+    // and flickered in the 3D viewport. Renderers/merged are unchanged.
+    if (!frameRt && actRt->isUsd) {
+        float world[16];
+        actRt->worldMatrixAt(srcIdx, time, fps, frameOffset, world);
+        std::memcpy(outLocalMatrix, world, sizeof(world));
+        outParentLocalIndex = -1;
+        return true;
+    }
+
     // Morph-weight override: fill the override store BEFORE nodeLocalAt
     // triggers ensureFrameState so a lazily-built frame embeds the user's
     // weights. Skipped in sequence mode: the per-frame files' own weights win.
@@ -5353,6 +5399,7 @@ ReadGeo::getMeshDataAtImpl(int idx, double time) const
     // archive mesh must not be pulled through ensureFrameState every frame.
     const bool bakeOn = _imp->rt.bakeMeshWorld;
     const bool needsFrame = (md.skinIndex >= 0) || bakeOn ||
+                            !md.animTimes.empty() ||
                             (md.morphs && !md.morphs->targets.empty());
     if (!_imp->seq.isSequence && (!needsFrame || time < 0.0)) {
         return md.mesh;
