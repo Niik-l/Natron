@@ -27,6 +27,8 @@
 #include "EffectInstancePrivate.h"
 
 #include <map>
+#include <chrono>
+#include <cstdio>
 #include <sstream> // stringstream
 #include <algorithm> // min, max
 #include <fstream>
@@ -40,6 +42,26 @@
 #include <QCoreApplication>
 #include <QtConcurrentMap> // QtCore on Qt4, QtConcurrent on Qt5
 #include <QtConcurrentRun> // QtCore on Qt4, QtConcurrent on Qt5
+
+// NATRON_RENDER_TIMING=1: report action entries that took absurdly long.  The
+// abort watchdog ("A Render is not responding anymore") names the action a
+// render thread is stuck in, but the interesting part is WHERE inside the
+// action wrapper it sat: the node's own code is usually trivial there, the
+// time goes into the wrappers (recursion bookkeeping, the action reporter,
+// the per-thread TLS lookup).
+static bool
+natronActionTimingEnabled()
+{
+    static const bool on = (std::getenv("NATRON_RENDER_TIMING") != NULL);
+    return on;
+}
+
+static double
+natronActionMs(const std::chrono::steady_clock::time_point& t0)
+{
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0).count();
+}
 
 #include "Global/QtCompat.h"
 
@@ -4006,9 +4028,23 @@ EffectInstance::beginSequenceRender_public(double first,
                                            bool isOpenGLRender,
                                            const EffectInstance::OpenGLContextEffectDataPtr& glContextData)
 {
+    const bool actTiming = natronActionTimingEnabled();
+    std::chrono::steady_clock::time_point actT = std::chrono::steady_clock::now();
+    double actRec = 0, actRep = 0, actTls = 0;
     NON_RECURSIVE_ACTION();
+    if (actTiming) { actRec = natronActionMs(actT); actT = std::chrono::steady_clock::now(); }
     REPORT_CURRENT_THREAD_ACTION( kOfxImageEffectActionBeginSequenceRender, getNode() );
+    if (actTiming) { actRep = natronActionMs(actT); actT = std::chrono::steady_clock::now(); }
     EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
+    if (actTiming) {
+        actTls = natronActionMs(actT);
+        if (actRec + actRep + actTls > 50.0) {
+            std::fprintf(stderr, "[ACTTIM] beginSeq node=%s rec=%.1f rep=%.1f tls=%.1f (thread %p)\n",
+                         getNode() ? getNode()->getScriptName_mt_safe().c_str() : "?",
+                         actRec, actRep, actTls, (void*)QThread::currentThreadId());
+            std::fflush(stderr);
+        }
+    }
     assert(tls);
     ++tls->beginEndRenderCount;
 
@@ -4029,14 +4065,30 @@ EffectInstance::endSequenceRender_public(double first,
                                          bool isOpenGLRender,
                                          const EffectInstance::OpenGLContextEffectDataPtr& glContextData)
 {
+    const bool actTiming = natronActionTimingEnabled();
+    std::chrono::steady_clock::time_point actT = std::chrono::steady_clock::now();
+    double actRec = 0, actRep = 0, actTls = 0;
     NON_RECURSIVE_ACTION();
+    if (actTiming) { actRec = natronActionMs(actT); actT = std::chrono::steady_clock::now(); }
     REPORT_CURRENT_THREAD_ACTION( kOfxImageEffectActionEndSequenceRender, getNode() );
+    if (actTiming) { actRep = natronActionMs(actT); actT = std::chrono::steady_clock::now(); }
     EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
+    if (actTiming) { actTls = natronActionMs(actT); actT = std::chrono::steady_clock::now(); }
     assert(tls);
     --tls->beginEndRenderCount;
     assert(tls->beginEndRenderCount >= 0);
 
-    return endSequenceRender(first, last, step, interactive, scale, isSequentialRender, isRenderResponseToUserInteraction, draftMode, view, isOpenGLRender, glContextData);
+    const StatusEnum actRet = endSequenceRender(first, last, step, interactive, scale, isSequentialRender, isRenderResponseToUserInteraction, draftMode, view, isOpenGLRender, glContextData);
+    if (actTiming) {
+        const double actCall = natronActionMs(actT);
+        if (actRec + actRep + actTls + actCall > 50.0) {
+            std::fprintf(stderr, "[ACTTIM] endSeq node=%s rec=%.1f rep=%.1f tls=%.1f call=%.1f (thread %p)\n",
+                         getNode() ? getNode()->getScriptName_mt_safe().c_str() : "?",
+                         actRec, actRep, actTls, actCall, (void*)QThread::currentThreadId());
+            std::fflush(stderr);
+        }
+    }
+    return actRet;
 }
 
 EffectInstancePtr

@@ -253,6 +253,21 @@ AbortableRenderInfo::onAbortTimerTimeout()
     }
     ss << std::endl;
 
+    if (std::getenv("NATRON_RENDER_TIMING")) {
+        std::fprintf(stderr, "[RTIMER] abort watchdog: %d registered thread(s), dialog=%d\n",
+                     (int)threads.size(), hasAtLeastOneThreadInNodeAction ? 1 : 0);
+        for (ThreadSet::const_iterator it = threads.begin(); it != threads.end(); ++it) {
+            std::string actionName;
+            NodePtr node;
+            (*it)->getCurrentActionInfos(&actionName, &node);
+            std::fprintf(stderr, "[RTIMER]   thread=%s node=%s action=%s\n",
+                         (*it)->getThreadName().c_str(),
+                         node ? node->getFullyQualifiedName().c_str() : "-",
+                         actionName.c_str());
+        }
+        std::fflush(stderr);
+    }
+
     if (!hasAtLeastOneThreadInNodeAction) {
         return;
     } else {
