@@ -190,6 +190,18 @@ public:
     /** @brief Number of nodes in the scene. */
     int size() const { return (int)_nodes.size(); }
 
+    /** @brief Copy the node list + root indices out (fallback snapshot). */
+    void snapshot(std::vector<SceneNode>& nodes, std::vector<int>& roots) const {
+        nodes = _nodes;
+        roots = _rootIndices;
+    }
+
+    /** @brief Replace the node list + root indices (restore a snapshot). */
+    void restore(std::vector<SceneNode> nodes, std::vector<int> roots) {
+        _nodes = std::move(nodes);
+        _rootIndices = std::move(roots);
+    }
+
     // Matrix utilities (column-major, GL-ready)
     static void buildTRS(float tx, float ty, float tz,
                          float rx, float ry, float rz,

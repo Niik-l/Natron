@@ -1084,6 +1084,15 @@ struct Viewport3DPrivate
 
     bool paused;  // Pause Updates: skip auto + frame-change repaints (on-demand rendering)
 
+    // Frame-change guard: on a discrete frame step/jump the first SceneGraph
+    // rebuild momentarily comes back with no mesh entries (multi-emit) and the
+    // next paint has them. Keep the last good node list and re-draw it for that
+    // one paint (instead of showing an empty scene).
+    std::vector<SceneNode> prevNodes;
+    std::vector<int> prevRoots;
+    bool havePrevGood = false;
+    int emptyRestores = 0;
+
     // Particle shader (for per-particle size via gl_PointSize)
     GLuint particleShaderProgram;
     bool particleShaderReady;
@@ -1825,6 +1834,43 @@ Viewport3D::paintGL()
         }
     } else {
         // Orbit camera (free-fly)
+        // TEMP debug: NATRON_VP3D_AUTOFIT frames all mesh geometry once so a
+        // captured viewport shows the imported meshes (used for visual tests).
+        if (std::getenv("NATRON_VP3D_AUTOFIT")) {
+            static bool s_autofitDone = false;
+            if (!s_autofitDone) {
+                float mn[3] = { 1e30f, 1e30f, 1e30f };
+                float mx[3] = { -1e30f, -1e30f, -1e30f };
+                bool have = false;
+                const std::vector<SceneNode>& ns = _imp->sceneGraph.nodes();
+                for (std::size_t i = 0; i < ns.size(); ++i) {
+                    const SceneNode& n = ns[i];
+                    if (n.type != eSceneNodeMesh || !n.meshData || !n.visible) continue;
+                    const std::vector<float>& v = n.meshData->vertices;
+                    const float* W = n.worldMatrix;
+                    for (std::size_t k = 0; k + 2 < v.size(); k += 3) {
+                        const float x = v[k], y = v[k+1], z = v[k+2];
+                        const float wx = W[0]*x + W[4]*y + W[8]*z  + W[12];
+                        const float wy = W[1]*x + W[5]*y + W[9]*z  + W[13];
+                        const float wz = W[2]*x + W[6]*y + W[10]*z + W[14];
+                        mn[0] = std::min(mn[0], wx); mx[0] = std::max(mx[0], wx);
+                        mn[1] = std::min(mn[1], wy); mx[1] = std::max(mx[1], wy);
+                        mn[2] = std::min(mn[2], wz); mx[2] = std::max(mx[2], wz);
+                        have = true;
+                    }
+                }
+                if (have) {
+                    _imp->camTarget[0] = 0.5f * (mn[0] + mx[0]);
+                    _imp->camTarget[1] = 0.5f * (mn[1] + mx[1]);
+                    _imp->camTarget[2] = 0.5f * (mn[2] + mx[2]);
+                    const float ex = mx[0]-mn[0], ey = mx[1]-mn[1], ez = mx[2]-mn[2];
+                    float r = 0.5f * std::sqrt(ex*ex + ey*ey + ez*ez);
+                    if (r < 0.1f) r = 1.0f;
+                    _imp->camDistance = r * 2.5f;
+                    s_autofitDone = true;
+                }
+            }
+        }
         float eye[3];
         eye[0] = cosf(_imp->camYAngle) * cosf(_imp->camXAngle) * _imp->camDistance + _imp->camTarget[0];
         eye[1] = sinf(_imp->camXAngle) * _imp->camDistance + _imp->camTarget[1];
@@ -1932,6 +1978,8 @@ Viewport3D::paintGL()
     }
 
     // 5. Rebuild scene graph from project nodes
+    bool hasMeshNow = false;
+    bool restoredPrev = false;
     Gui* gui = getGui();
     if (gui) {
         GuiAppInstancePtr app = gui->getApp();
@@ -1943,6 +1991,35 @@ Viewport3D::paintGL()
                 project->getNodes_recursive(nodes, true);
                 _imp->sceneGraph.rebuild(nodes, time);
 
+                // Transient empty rebuild after a discrete time change: re-draw
+                // the last good node list for this paint, then retry next loop.
+                {
+                    bool rebuiltHasMesh = false;
+                    const std::vector<SceneNode>& rn = _imp->sceneGraph.nodes();
+                    for (std::size_t ri = 0; ri < rn.size(); ++ri) {
+                        if (rn[ri].type == eSceneNodeMesh && rn[ri].meshData) {
+                            rebuiltHasMesh = true;
+                            break;
+                        }
+                    }
+                    if (!rebuiltHasMesh && _imp->havePrevGood &&
+                        _imp->emptyRestores < 12) {
+                        ++_imp->emptyRestores;
+                        _imp->sceneGraph.restore(_imp->prevNodes, _imp->prevRoots);
+                        restoredPrev = true;
+                        if (std::getenv("NATRON_DEBUG_VP3D")) {
+                            std::fprintf(stderr,
+                                "[VP3D] restore prev graph serial=%d retry=%d\n",
+                                _imp->paintSerial, _imp->emptyRestores);
+                        }
+                        QTimer::singleShot(8, this, [this]() { update(); });
+                    } else if (rebuiltHasMesh) {
+                        _imp->emptyRestores = 0;
+                        _imp->sceneGraph.snapshot(_imp->prevNodes, _imp->prevRoots);
+                        _imp->havePrevGood = true;
+                    }
+                }
+
                 // Display budget (cheap: sums cached face counts, no scan).
                 std::size_t totalFaces = 0;
                 {
@@ -1950,6 +2027,7 @@ Viewport3D::paintGL()
                     for (std::size_t ni = 0; ni < snodes.size(); ++ni) {
                         if (snodes[ni].type == eSceneNodeMesh && snodes[ni].meshData) {
                             totalFaces += snodes[ni].meshData->numFaces;
+                            hasMeshNow = true;
                         }
                     }
                 }
