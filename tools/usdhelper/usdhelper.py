@@ -82,7 +82,7 @@ except Exception:  # optional; only used to accelerate large meshes
 
 MAGIC = b"USDARC1\n"
 ARCHIVE_VERSION = 1
-HELPER_VERSION = "0.2.0"
+HELPER_VERSION = "0.2.3"
 
 TYPE_FMT = {"f32": "f", "i32": "i", "u32": "I", "f64": "d"}
 TYPE_NAME = {"f": "f32", "i": "i32", "I": "u32", "d": "f64"}
@@ -461,7 +461,278 @@ def _build_mesh_np_fast(prim, tc, buffers: Buffers, mat_index: int, mesh,
     return md
 
 
-def build_mesh(prim, tc, buffers: Buffers, mat_index: int):
+def _mesh_subdiv_level(mesh, tc):
+    try:
+        scheme = mesh.GetSubdivisionSchemeAttr().Get(tc)
+    except Exception:
+        scheme = None
+    if scheme not in (UsdGeom.Tokens.catmullClark, UsdGeom.Tokens.loop):
+        return 0
+    try:
+        if os.environ.get("NATRON_USD_SUBDIV", "").strip().lower() in \
+                ("0", "off", "none", "false"):
+            return 0
+    except Exception:
+        pass
+    base = 1
+    try:
+        ev = os.environ.get("NATRON_USD_SUBDIV_LEVEL", "").strip()
+        if ev:
+            base = int(ev)
+    except Exception:
+        base = 1
+    level = base
+    try:
+        attr = mesh.GetPrim().GetAttribute("refineLevel")
+        if attr:
+            v = attr.Get(tc)
+            if v is not None and int(v) > 0:
+                level = int(v)
+    except Exception:
+        pass
+    return max(0, min(level, 3))
+
+
+def _subdiv_once(verts, cv, fsize, fofc, cstart, cuv, ccol, sharp_keys=None):
+    if np is None:
+        return None
+    N = int(verts.shape[0])
+    C = int(cv.shape[0])
+    F = int(fsize.shape[0])
+    if C == 0 or F == 0:
+        return None
+    fp = np.zeros((F, 3), np.float64)
+    np.add.at(fp, fofc, verts[cv])
+    fs = fsize.astype(np.float64).reshape(-1, 1)
+    fp = fp / fs
+
+    within = np.arange(C, dtype=np.int64) - cstart[fofc]
+    nxt = cstart[fofc] + ((within + 1) % fsize[fofc])
+    prev = cstart[fofc] + ((within - 1) % fsize[fofc])
+
+    a = cv
+    b = cv[nxt]
+    lo = np.minimum(a, b)
+    hi = np.maximum(a, b)
+    key = lo * N + hi
+    _uniq, first, inv = np.unique(key, return_index=True, return_inverse=True)
+    E = int(_uniq.shape[0])
+    ea = lo[first]
+    eb = hi[first]
+    ecount = np.bincount(inv, minlength=E).astype(np.float64)
+
+    fps = np.zeros((E, 3), np.float64)
+    np.add.at(fps, inv, fp[fofc])
+    va = verts[ea]
+    vb = verts[eb]
+    mid = (va + vb) * 0.5
+    ep = np.empty((E, 3), np.float64)
+    cnt2 = ecount == 2.0
+    cnt1 = ecount <= 1.0
+    other = ~(cnt2 | cnt1)
+    if np.any(cnt2):
+        ep[cnt2] = (fps[cnt2] + va[cnt2] + vb[cnt2]) * 0.25
+    if np.any(cnt1):
+        ep[cnt1] = mid[cnt1]
+    if np.any(other):
+        denom = (ecount[other] + 2.0).reshape(-1, 1)
+        ep[other] = (fps[other] + va[other] + vb[other]) / denom
+    sharp = None
+    if sharp_keys is not None and sharp_keys.size:
+        sharp = np.isin(_uniq, sharp_keys)
+        if np.any(sharp):
+            ep[sharp] = mid[sharp]
+    sum_fp = np.zeros((N, 3), np.float64)
+    cnt_fp = np.zeros(N, np.float64)
+    np.add.at(sum_fp, cv, fp[fofc])
+    np.add.at(cnt_fp, cv, 1.0)
+    sum_em = np.zeros((N, 3), np.float64)
+    cnt_em = np.zeros(N, np.float64)
+    np.add.at(sum_em, ea, mid)
+    np.add.at(cnt_em, ea, 1.0)
+    np.add.at(sum_em, eb, mid)
+    np.add.at(cnt_em, eb, 1.0)
+
+    bcount = np.zeros(N, np.float64)
+    bsum = np.zeros((N, 3), np.float64)
+    isb = ecount <= 1.0
+    if np.any(isb):
+        bea = ea[isb]
+        beb = eb[isb]
+        np.add.at(bcount, bea, 1.0)
+        np.add.at(bsum, bea, verts[beb])
+        np.add.at(bcount, beb, 1.0)
+        np.add.at(bsum, beb, verts[bea])
+
+    newV = verts.copy()
+    has = cnt_em > 0.0
+    interior = has & (bcount == 0.0)
+    if np.any(interior):
+        n = cnt_em[interior].reshape(-1, 1)
+        Q = sum_fp[interior] / np.maximum(cnt_fp[interior], 1.0).reshape(-1, 1)
+        R = sum_em[interior] / n
+        P = verts[interior]
+        newV[interior] = (Q + 2.0 * R + (n - 3.0) * P) / n
+    b2 = bcount == 2.0
+    if np.any(b2):
+        newV[b2] = 0.75 * verts[b2] + 0.125 * bsum[b2]
+    b1 = bcount == 1.0
+    if np.any(b1):
+        newV[b1] = 0.5 * verts[b1] + 0.5 * bsum[b1]
+    if sharp is not None and np.any(sharp):
+        sea = ea[sharp]
+        seb = eb[sharp]
+        scount = np.zeros(N, np.float64)
+        ssum = np.zeros((N, 3), np.float64)
+        np.add.at(scount, sea, 1.0)
+        np.add.at(ssum, sea, verts[seb])
+        np.add.at(scount, seb, 1.0)
+        np.add.at(ssum, seb, verts[sea])
+        crease = scount == 2.0
+        corner = scount >= 3.0
+        if np.any(crease):
+            newV[crease] = 0.75 * verts[crease] + 0.125 * ssum[crease]
+        if np.any(corner):
+            newV[corner] = verts[corner]
+
+    allv = np.vstack([newV, ep, fp])
+    q0 = cv
+    q1 = N + inv
+    q2 = (N + E) + fofc
+    q3 = N + inv[prev]
+    ncv = np.stack([q0, q1, q2, q3], axis=1).reshape(-1).astype(np.int32)
+    nfsize = np.full(C, 4, np.int32)
+    nfofc = np.repeat(np.arange(C, dtype=np.int64), 4)
+    ncstart = np.arange(C, dtype=np.int64) * 4
+
+    nuv = None
+    if cuv is not None:
+        fuv = np.zeros((F, 2), np.float64)
+        np.add.at(fuv, fofc, cuv)
+        fuv = fuv / fs
+        nuv = np.stack([cuv, (cuv + cuv[nxt]) * 0.5,
+                        fuv[fofc], (cuv[prev] + cuv) * 0.5],
+                       axis=1).reshape(-1, 2)
+    ncol = None
+    if ccol is not None:
+        fcl = np.zeros((F, 3), np.float64)
+        np.add.at(fcl, fofc, ccol)
+        fcl = fcl / fs
+        ncol = np.stack([ccol, (ccol + ccol[nxt]) * 0.5,
+                         fcl[fofc], (ccol[prev] + ccol) * 0.5],
+                        axis=1).reshape(-1, 3)
+    return allv, ncv, nfsize, nfofc, ncstart, nuv, ncol
+
+
+def _build_mesh_subdiv(prim, tc, buffers, mat_index, mesh, pts, counts, idx, level):
+    if np is None or level <= 0:
+        return None
+    counts_np = np.asarray(counts, dtype=np.int32)
+    idx_np = np.asarray(idx, dtype=np.int32)
+    if counts_np.size == 0 or idx_np.size == 0:
+        return None
+    if int(counts_np.min()) < 3:
+        return None
+    corner_total = int(counts_np.sum())
+    if corner_total != int(idx_np.size):
+        return None
+    verts = np.asarray(pts, dtype=np.float64)
+    if verts.ndim != 2 or verts.shape[1] != 3:
+        verts = verts.reshape(-1, 3)
+    N = int(verts.shape[0])
+    if N == 0 or int(idx_np.min()) < 0 or int(idx_np.max()) >= N:
+        return None
+    F = int(counts_np.size)
+    fofc = np.repeat(np.arange(F, dtype=np.int64),
+                     counts_np.astype(np.int64)).astype(np.int64)
+    cstart = np.zeros(F, dtype=np.int64)
+    if F > 1:
+        cstart[1:] = np.cumsum(counts_np, dtype=np.int64)[:-1]
+    cv = idx_np.astype(np.int64)
+
+    revperm = None
+    left_handed = False
+    try:
+        left_handed = mesh.GetOrientationAttr().Get(tc) == UsdGeom.Tokens.leftHanded
+    except Exception:
+        pass
+    if left_handed:
+        within = np.arange(corner_total, dtype=np.int64) - cstart[fofc]
+        revperm = cstart[fofc] + counts_np[fofc].astype(np.int64) - 1 - within
+        cv = cv[revperm]
+
+    uv_vals, uv_interp = primvar_flat(prim, "st", tc, 2)
+    cuv = None
+    if uv_vals is not None:
+        cuv = np.asarray(
+            expand_primvar_values(uv_vals, uv_interp, N, counts, idx,
+                                  corner_total, 2),
+            dtype=np.float64).reshape(-1, 2)
+        if revperm is not None:
+            cuv = cuv[revperm]
+    col_vals, col_interp = primvar_flat(prim, "displayColor", tc, 3)
+    ccol = None
+    if col_vals is not None:
+        ccol = np.asarray(
+            expand_primvar_values(col_vals, col_interp, N, counts, idx,
+                                  corner_total, 3),
+            dtype=np.float64).reshape(-1, 3)
+        if revperm is not None:
+            ccol = ccol[revperm]
+
+    sharp_keys = None
+    if os.environ.get("NATRON_USD_SUBDIV_CREASES", "1").strip().lower() not in \
+            ("0", "off", "none", "false"):
+        try:
+            ci = mesh.GetCreaseIndicesAttr().Get(tc)
+            cl = mesh.GetCreaseLengthsAttr().Get(tc)
+            csh = mesh.GetCreaseSharpnessesAttr().Get(tc)
+        except Exception:
+            ci = cl = csh = None
+        if ci and cl and csh:
+            keys = set()
+            pos = 0
+            for L, s in zip(cl, csh):
+                L = int(L)
+                if float(s) >= 1.0:
+                    for j in range(pos, pos + L - 1):
+                        a = int(ci[j])
+                        b = int(ci[j + 1])
+                        if a != b and 0 <= a < N and 0 <= b < N:
+                            keys.add(min(a, b) * N + max(a, b))
+                pos += L
+            if keys:
+                sharp_keys = np.fromiter(keys, dtype=np.int64, count=len(keys))
+
+    fsize = counts_np.astype(np.int64)
+    for lv in range(level):
+        res = _subdiv_once(verts, cv, fsize, fofc, cstart, cuv, ccol,
+                           sharp_keys if lv == 0 else None)
+        if res is None:
+            break
+        verts, cv, fsize, fofc, cstart, cuv, ccol = res
+
+    md = {
+        "material": int(mat_index),
+        "skin": -1,
+        "numVertices": int(verts.shape[0]),
+        "numFaces": int(fsize.size),
+        "vertices": buffers.add_np_f32(verts.reshape(-1)),
+        "faceIndices": buffers.add_np_i32(cv.astype(np.int32)),
+        "faceCounts": buffers.add_np_i32(fsize.astype(np.int32)),
+        "hasUVs": cuv is not None,
+        "texCoordComponents": 2 if cuv is not None else 0,
+        "hasVertexColors": ccol is not None,
+        "vertexColorsAreMaterial": False,
+    }
+    if cuv is not None:
+        md["uvs"] = buffers.add_np_f32(cuv.reshape(-1))
+    if ccol is not None:
+        md["vertexColors"] = buffers.add_np_f32(ccol.reshape(-1))
+    return md
+
+
+def build_mesh(prim, tc, buffers: Buffers, mat_index: int, allow_subdiv: bool = True):
     mesh = UsdGeom.Mesh(prim)
     try:
         pts = mesh.GetPointsAttr().Get(tc)
@@ -471,6 +742,13 @@ def build_mesh(prim, tc, buffers: Buffers, mat_index: int):
         return None
     if not pts or not counts or not idx:
         return None
+
+    level = _mesh_subdiv_level(mesh, tc) if allow_subdiv else 0
+    if level > 0:
+        sub = _build_mesh_subdiv(prim, tc, buffers, mat_index, mesh,
+                                 pts, counts, idx, level)
+        if sub is not None:
+            return sub
 
     if np is not None:
         fast = _build_mesh_np_fast(prim, tc, buffers, mat_index, mesh,
@@ -571,6 +849,28 @@ def build_mesh(prim, tc, buffers: Buffers, mat_index: int):
     return md
 
 
+def curve_radius_cap(poly):
+    """Clamp a tessellated tube radius to half the median point spacing.
+
+    CurveWidths are authored in the curve's local units. Exported hair/guide
+    curves frequently carry a large width (e.g. 2.0) while their points are
+    only centimetres apart, which turned the tube into a metre-scale blob. A
+    solid tube around a polyline self-intersects once the radius exceeds about
+    half the spacing between adjacent points, so cap it there."""
+    if len(poly) < 2:
+        return 0.0
+    segs = []
+    for i in range(len(poly) - 1):
+        dx = poly[i + 1][0] - poly[i][0]
+        dy = poly[i + 1][1] - poly[i][1]
+        dz = poly[i + 1][2] - poly[i][2]
+        segs.append(math.sqrt(dx * dx + dy * dy + dz * dz))
+    segs.sort()
+    n = len(segs)
+    med = segs[n // 2] if (n & 1) else 0.5 * (segs[n // 2 - 1] + segs[n // 2])
+    return 0.5 * med
+
+
 def tessellate_curves(prim, tc, buffers: Buffers, mat_index: int, widths_scale: float):
     """Approximate a curve prim as a 4-sided tube mesh (occlusion parity)."""
     curve = UsdGeom.Curves(prim)
@@ -612,6 +912,7 @@ def tessellate_curves(prim, tc, buffers: Buffers, mat_index: int, widths_scale: 
         point_base = cursor
         poly = P[cursor:cursor + cnt]
         cursor += cnt
+        r_cap = curve_radius_cap(poly)
         rings = []
         for pi, pt in enumerate(poly):
             if pi + 1 < len(poly):
@@ -627,6 +928,8 @@ def tessellate_curves(prim, tc, buffers: Buffers, mat_index: int, widths_scale: 
             a = (a[0] / al, a[1] / al, a[2] / al)
             b = (d[1] * a[2] - d[2] * a[1], d[2] * a[0] - d[0] * a[2], d[0] * a[1] - d[1] * a[0])
             r = radius_for(ci, point_base + pi)
+            if r_cap > 0.0:
+                r = min(r, r_cap)
             ring = []
             for s in range(sides):
                 ang = 2.0 * math.pi * s / sides
@@ -667,13 +970,103 @@ def tessellate_curves(prim, tc, buffers: Buffers, mat_index: int, widths_scale: 
 # --------------------------------------------------------------------------- #
 # materials
 # --------------------------------------------------------------------------- #
+_TEXTURE_INDEX = None
+_TEXTURE_ROOTS = []
+
+
+def configure_texture_search(input_path):
+    """Set up fallback texture roots for the current file.
+
+    Exported USD often references textures with a package-relative path
+    (`./textures/foo.png`) that only resolves if the whole package was extracted
+    beside the .usdc. When only the .usdc was copied, every texture goes
+    missing and Natron renders the magenta missing-texture color. Search the
+    file's directory, its ancestors' `textures/` folders, and any directories
+    in `NATRON_USD_TEXTURE_PATH` (os.pathsep / ';' separated)."""
+    global _TEXTURE_INDEX, _TEXTURE_ROOTS
+    _TEXTURE_INDEX = None
+    base = os.path.dirname(os.path.abspath(input_path))
+    roots = [base, os.path.dirname(base)]
+    env = os.environ.get("NATRON_USD_TEXTURE_PATH", "")
+    for part in env.replace(";", os.pathsep).split(os.pathsep):
+        part = part.strip().strip('"').strip("'")
+        if part:
+            roots.append(part)
+    _TEXTURE_ROOTS = roots
+
+
+def _iter_texture_dirs(root, max_depth):
+    if not root or not os.path.isdir(root):
+        return
+    stack = [(os.path.abspath(root), 0)]
+    seen = set()
+    while stack:
+        d, depth = stack.pop()
+        key = d.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        for name in entries:
+            sub = os.path.join(d, name)
+            if not os.path.isdir(sub):
+                continue
+            if name.lower() == "textures":
+                yield sub
+            elif depth < max_depth:
+                stack.append((sub, depth + 1))
+
+
+def _build_texture_index():
+    global _TEXTURE_INDEX
+    if _TEXTURE_INDEX is not None:
+        return _TEXTURE_INDEX
+    idx = {}
+    candidates = []
+    for r in _TEXTURE_ROOTS:
+        if not r:
+            continue
+        candidates.append(r)
+        candidates.append(os.path.join(r, "textures"))
+        candidates.extend(_iter_texture_dirs(r, 2))
+    for d in candidates:
+        try:
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    idx.setdefault(name.lower(), p)
+        except OSError:
+            pass
+    _TEXTURE_INDEX = idx
+    return idx
+
+
+def _lookup_texture(basename):
+    if not basename:
+        return None
+    return _build_texture_index().get(os.path.basename(basename).lower())
+
+
 def resolve_asset(path, base_dir):
     if not path:
         return ""
     p = str(path)
     if os.path.isabs(p):
-        return os.path.normpath(p).replace("\\", "/")
-    return os.path.normpath(os.path.join(base_dir, p)).replace("\\", "/")
+        n = os.path.normpath(p)
+        if os.path.exists(n):
+            return n.replace("\\", "/")
+        hit = _lookup_texture(os.path.basename(n))
+        return (hit or n).replace("\\", "/")
+    cand = os.path.normpath(os.path.join(base_dir, p))
+    if os.path.exists(cand):
+        return cand.replace("\\", "/")
+    hit = _lookup_texture(os.path.basename(p))
+    if hit:
+        return hit.replace("\\", "/")
+    return cand.replace("\\", "/")
 
 
 def connected_shader(inp):
@@ -863,12 +1256,39 @@ class Emitter:
         self.materials = []
         self.mat_by_path = {}
         self.instancers = []
+        self._curve_sigs = set()
+        self._xc = None
+        self._keep_guides = os.environ.get("NATRON_USD_KEEP_GUIDES", "") not in (
+            "", "0", "false", "FALSE", "no", "NO")
         self.scene_objects = []
         self.cameras = []
         self.lights = []
         self.up_axis = "Y"
         self.meters_per_unit = 1.0
         self._geo_cache = {}
+        self.subdiv_enabled = True
+        try:
+            limit = int(os.environ.get("NATRON_USD_SUBDIV_MAX_CAGE", "2000000"))
+        except Exception:
+            limit = 2000000
+        if limit > 0:
+            total = 0
+            cc = UsdGeom.Tokens.catmullClark
+            for p in stage.Traverse():
+                if not p.IsA(UsdGeom.Mesh):
+                    continue
+                m = UsdGeom.Mesh(p)
+                try:
+                    if m.GetSubdivisionSchemeAttr().Get(tc) != cc:
+                        continue
+                    fc = m.GetFaceVertexCountsAttr().Get(tc)
+                except Exception:
+                    continue
+                if fc:
+                    total += len(fc)
+                if total > limit:
+                    break
+            self.subdiv_enabled = total <= limit
 
     # --- geometry presence ------------------------------------------------
     def subtree_has_geo(self, prim):
@@ -1041,7 +1461,7 @@ class Emitter:
     def emit_mesh(self, prim, bake_matrix=None):
         mat_index = material_for(prim, self.tc, self.base_dir,
                                  self.mat_by_path, self.materials)
-        md = build_mesh(prim, self.tc, self.buffers, mat_index)
+        md = build_mesh(prim, self.tc, self.buffers, mat_index, self.subdiv_enabled)
         if md is None:
             return -1
         if bake_matrix is not None and any(abs(bake_matrix[i] - identity()[i]) > 1e-12
@@ -1262,9 +1682,62 @@ class Emitter:
             self.collect_scene_objects(c)
 
     # --- traversal ---------------------------------------------------------
+    def _curve_duplicate(self, prim):
+        """Return True when an identical world-space curve was already emitted.
+
+        Some exporters (Sketchfab conversions in particular) emit each curve
+        twice: ``/root/X/<Curve>`` and an identical ``/root/X/X_0/<Curve>``
+        copy at the same place. Tessellating both just doubles the tube
+        geometry and z-fights, so collapse exact co-located duplicates."""
+        if self._xc is None:
+            self._xc = UsdGeom.XformCache()
+        try:
+            c = UsdGeom.Curves(prim)
+            pts = c.GetPointsAttr().Get(self.tc)
+            counts = c.GetCurveVertexCountsAttr().Get(self.tc)
+        except Exception:
+            return False
+        if not pts:
+            return False
+        try:
+            wm = self._xc.GetLocalToWorldTransform(prim)
+        except Exception:
+            return False
+        try:
+            wp = [wm.Transform((float(p[0]), float(p[1]), float(p[2]))) for p in pts]
+        except Exception:
+            return False
+        sig = (str(prim.GetTypeName()), len(wp),
+               tuple(int(x) for x in (counts or [])),
+               tuple((round(v[0], 3), round(v[1], 3), round(v[2], 3)) for v in wp))
+        h = hash(sig)
+        if h in self._curve_sigs:
+            return True
+        self._curve_sigs.add(h)
+        return False
+
+    def _skip_guide_subtree(self, prim):
+        """Skip render-invisible helper geometry.
+
+        Many assets carry Blender/Houdini rig-widget proxies (`WGT_*`) and
+        fog/atmosphere domain boxes (`ENV_Fog*`). Exported as ordinary meshes
+        they render as a scatter of overlapping shapes (widgets) or a giant
+        opaque slab (fog domain). They are authoring aids, not visible surfaces,
+        so drop them unless `NATRON_USD_KEEP_GUIDES` is set."""
+        if self._keep_guides:
+            return False
+        name = prim.GetName().lower()
+        if name.startswith("wgt"):
+            return True
+        if "fog" in name:
+            return True
+        return False
+
     def walk(self, prim, parent):
         path = str(prim.GetPath())
         if path in getattr(self, "_prototype_roots", set()):
+            return
+        if self._skip_guide_subtree(prim):
             return
         if not self.subtree_has_geo(prim):
             return
@@ -1282,6 +1755,8 @@ class Emitter:
                 self.walk(c, node_idx)
             return
         if prim.IsA(UsdGeom.BasisCurves) or prim.IsA(UsdGeom.NurbsCurves):
+            if self._curve_duplicate(prim):
+                return
             mat_index = material_for(prim, self.tc, self.base_dir,
                                      self.mat_by_path, self.materials)
             md = tessellate_curves(prim, self.tc, self.buffers, mat_index, 1.0)
@@ -1333,6 +1808,7 @@ def emit_archive(inp, out, time_code=None, widths_scale=1.0):
         pass
 
     base_dir = os.path.dirname(os.path.abspath(inp))
+    configure_texture_search(inp)
     tps = 24.0
     try:
         if stage.GetTimeCodesPerSecond():

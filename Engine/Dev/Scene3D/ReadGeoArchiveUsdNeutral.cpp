@@ -538,7 +538,7 @@ usdOpenUsdHelperEnabled()
     std::string py, script, native;
     resolveHelperPaths(py, script);
     resolveNativeHelper(native);
-    return !native.empty() || (!py.empty() && !script.empty());
+    return !native.empty();
 }
 
 GeoArchiveResult
@@ -939,9 +939,9 @@ listUsdSceneObjectsViaHelper(const std::string& sourcePath,
     std::string py, script, native;
     resolveHelperPaths(py, script);
     resolveNativeHelper(native);
-    if (native.empty() && (py.empty() || script.empty())) {
-        err = "OpenUSD helper not found (set NATRON_USD_HELPER_PY/"
-              "NATRON_USD_HELPER_SCRIPT or stage bin/usdhelper)";
+    if (native.empty()) {
+        err = "native OpenUSD helper not found (stage bin/usdhelper or set "
+              "NATRON_USD_HELPER_NATIVE)";
         return false;
     }
 
@@ -956,9 +956,6 @@ listUsdSceneObjectsViaHelper(const std::string& sourcePath,
         if (!native.empty()) {
             rc = runNativeHelper(native, sourcePath, outPath, logPath);
             if (rc != 0) std::remove(outPath.c_str());
-        }
-        if (rc != 0 && !py.empty() && !script.empty()) {
-            rc = runHelper(py, script, sourcePath, outPath, logPath);
         }
         if (rc != 0) {
             err = "OpenUSD helper failed (exit " + std::to_string(rc) + ")";
@@ -1028,9 +1025,9 @@ loadUsdArchiveViaOpenUsdHelper(const std::string& sourcePath, std::string& err,
     std::string py, script, native;
     resolveHelperPaths(py, script);
     resolveNativeHelper(native);
-    if (native.empty() && (py.empty() || script.empty())) {
-        err = "OpenUSD helper not found (set NATRON_USD_HELPER_PY/"
-              "NATRON_USD_HELPER_SCRIPT or stage bin/usdhelper)";
+    if (native.empty()) {
+        err = "native OpenUSD helper not found (stage bin/usdhelper or set "
+              "NATRON_USD_HELPER_NATIVE)";
         return result;
     }
 
@@ -1046,29 +1043,13 @@ loadUsdArchiveViaOpenUsdHelper(const std::string& sourcePath, std::string& err,
     bool wroteArchive = false;
 
     auto runOnce = [&](void) -> int {
-        int rc = -1;
-        if (!native.empty()) {
-            rc = runNativeHelper(native, sourcePath, outPath, logPath, progress);
-            wroteArchive = true;
-            if (rc == 0) {
-                cleanupArchiveCache(outPath);
-                return 0;
-            }
-            std::remove(outPath.c_str());
-            if (rc == -2) return rc;
+        int rc = runNativeHelper(native, sourcePath, outPath, logPath, progress);
+        wroteArchive = true;
+        if (rc == 0) {
+            cleanupArchiveCache(outPath);
+            return 0;
         }
-        if (!py.empty() && !script.empty()) {
-            rc = runHelper(py, script, sourcePath, outPath, logPath, progress);
-            wroteArchive = true;
-            if (rc != 0) {
-                // Partial/truncated output must not be mistaken for a cache hit.
-                std::remove(outPath.c_str());
-            } else {
-                // Bound the %TEMP% archive cache (~4 GB); large scenes are ~880 MB
-                // each and old helper versions used to accumulate.
-                cleanupArchiveCache(outPath);
-            }
-        }
+        std::remove(outPath.c_str());
         return rc;
     };
 

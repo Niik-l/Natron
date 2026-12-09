@@ -103,7 +103,7 @@ if [ -f "$USDH_PYZIP" ] && [ -f "$USDH_WHEEL" ]; then
   log "OpenUSD helper (python 3.14 embeddable + usd-core 26.11)"
   rm -rf "$I/bin/usdhelper"
   mkdir -p "$I/bin/usdhelper/python/Lib/site-packages"
-  cp "$USDH_SRC/usdhelper.py" "$I/bin/usdhelper/"
+  # Native helper only: usdhelper.py is intentionally NOT staged.
   ( cd "$I/bin/usdhelper/python" && unzip -oq "$USDH_PYZIP" )
   ( cd "$I/bin/usdhelper/python/Lib/site-packages" && unzip -oq "$USDH_WHEEL" )
   # NumPy accelerates the helper's large-mesh primvar expansion (optional; the
@@ -130,7 +130,7 @@ if [ -f "$USDH_PYZIP" ] && [ -f "$USDH_WHEEL" ]; then
       cp "$USDH_SRC/native/build/msvcp140.dll" "$I/bin/usdhelper/"
     ok "native OpenUSD helper staged (usdhelper_native.exe)"
   fi
-  usdver="$("$I/bin/usdhelper/python/python.exe" -c "from pxr import Usd; print('.'.join(map(str,Usd.GetVersion())))" 2>/dev/null || true)"
+  usdver="$("$I/bin/usdhelper/usdhelper_native.exe" --version 2>/dev/null || true)"
   if [ -n "$usdver" ]; then
     ok "OpenUSD helper staged (usd $usdver)"
   else

@@ -95,34 +95,78 @@ nodes, all left-handed):
 - USD loads show a cancellable progress panel that pumps the GUI while the
   helper runs and while the archive parses.
 
-## Native helper (2026-12-07)
+## Native helper — sole path (2026-12-08)
 
-A small MSVC helper (`native/usdhelper_native.cpp`) links the `usd_ms.dll`
-already shipped by the usd-core wheel. It handles static mesh scenes (hierarchy,
-transforms, materials, UVs, vertex colors, cameras, lights) and writes the same
-neutral archive. It exits with code 3 for PointInstancer, curves, skinning, or
-animated xform/mesh data, and `ReadGeo` falls back to the Python helper.
+The C++ helper (`native/usdhelper_native.cpp`) links the `usd_ms.dll` shipped by
+the usd-core wheel and is now the **only** import path; the Python helper script
+(`usdhelper.py`) and the CPython-based fallback have been removed from staging
+and from `ReadGeo`. Like Blender, `usd_ms.dll` still imports `python314.dll`
+(a DLL dependency, not a running interpreter), so `bin/usdhelper/` ships
+`usdhelper_native.exe`, `usd_ms.dll`, `python314.dll`, `tbb*`, `msvcp140` and the
+`pxr/pluginfo` resources — but no `python.exe`/script is used.
+
+Native coverage (v0.4.0): hierarchy, transforms, materials, UVs/vertex colors,
+cameras, lights, **Catmull-Clark subdivision**, **curves** (4-sided tube,
+radius cap, duplicate dedupe), **PointInstancer** (prototype bake + instance
+transforms), **xform + mesh-point animation**, **per-frame subdivided animation**,
+and **UsdSkel** (baked per frame via pxr `ComputeSkinnedPoints`, so skinned
+assets deform correctly). PointInstancer/curve/animation no longer trigger a
+fallback.
 
 - Build: `powershell -File Natron/tools/usdhelper/native/build-msvc.ps1`
-  (set `OPENUSD_SRC` to an existing OpenUSD source tree and/or `TBB_INCLUDE`
-  to skip the one-time downloads). Output: `native/build/usdhelper_native.exe`.
-- `06-install` stages the exe plus the DLLs it needs under `bin/usdhelper/`;
-  `NATRON_USD_HELPER_NATIVE` overrides the path.
-- MooreLane parity: the native archive's buffer blob is byte-identical to the
-  Python helper's, and nodes/meshes/materials/cameras/lights match. Native
-  conversion is roughly 1.4–2.5 s cold (disk-bound on the 922 MB archive).
-- Verified 2026-12-07: `usd_read_test` 18/18 (native static legs, Python fallback
-  for the animated fixture); `4004MooreLane_Assembly.usda` (10.42M verts / 707
-  meshes) and `Kitchen_set.usd` archives are SHA-256 identical native vs Python,
-  and Natron loads the MooreLane archive through the native helper; classroom,
-  city and humanfemale exit 3 and fall back to Python; `usd_camlight_test`
-  DONE_OK.
-- Note: when invoked standalone (outside Natron/the Python wrapper) the exe
-  needs `PXR_PLUGINPATH_NAME` pointed at `python/Lib/site-packages/pxr/pluginfo`
-  (or run it from the staged `bin/usdhelper` dir with that env set). Natron and
-  `usdhelper.py` set it automatically.
-- If the native helper is absent or returns a non-zero code, behavior is the
-  previous Python-only path.
+  (set `OPENUSD_SRC`/`TBB_INCLUDE` to reuse downloads). Output:
+  `native/build/usdhelper_native.exe`. `06-install` stages it under
+  `bin/usdhelper/`; `NATRON_USD_HELPER_NATIVE` overrides the path.
+- Parity vs the old Python helper (byte-identical vertices/topology, diff 0
+  except float epsilon): cubes (smooth/creased/`none`), a level-2 mesh with
+  `faceVarying` UVs + `vertex` colors (98v/96f), `mr_elephant` (348 meshes /
+  5.35M verts, via curves), and `PointInstancedMedCity` (8 proto meshes, 40k
+  instances). Animation and skinning were validated structurally (anim ranges,
+  per-frame arrays) and against pxr `ComputeSkinnedPoints` (skinned meshes,
+  maxdiff 0).
+- Note: `usd_ms.dll` resolves its plugin search path at DLL-load time, so
+  `PXR_PLUGINPATH_NAME` must point at `python/Lib/site-packages/pxr/pluginfo`
+  **before** the process starts. `ReadGeo`'s `runNativeHelper` sets it in the
+  parent env; standalone runs must set it (and `ARCH_AVOID_JIT=1` to get a crash
+  report instead of an OpenUSD `ArchDebuggerAttach` trap if plugins are missing).
+- Skinned curves are tessellated but not skinned (only Mesh UsdSkel is baked).
+
+## Subdivision surfaces (2026-12-08)
+
+Meshes with `subdivisionScheme` = `catmullClark` (or `loop`) are refined
+Catmull-Clark levels before export. `refineLevel` is not an authored USD
+attribute, so the level is a loader choice: `NATRON_USD_SUBDIV_LEVEL` (default
+1, capped at 3); `NATRON_USD_SUBDIV=0` disables refinement. Fully sharp creases
+(`creaseSharpnesses >= 1`) use the sharp-edge (midpoint) and crease/corner
+vertex rules; sub-1 semi-sharp creases are approximated as smooth, and
+`NATRON_USD_SUBDIV_CREASES=0` ignores creases entirely. Per-corner UVs and
+`displayColor` are refined bilinearly; left-handed winding is preserved.
+
+Native implementation (`subdivOnce`). Meshes that are **both** animated and
+subdivision-surface are refined **per frame** (the cage is sampled at each time,
+then subdivided), so their `anim.points` carry refined vertex counts. The
+earlier Python helper skipped point animation on subdivided meshes; native does
+the correct per-frame refinement.
+
+**Skinned subdivision surfaces use the correct deformer order: subdivide →
+skin.** The unskinned cage is refined (positions + a dense per-joint weight
+channel, same Catmull-Clark topology), each refined vertex keeps its top-4
+subdivided influences, and LBS is applied to the refined vertices. Skinning the
+cage then subdividing (the old order) makes each part's limit surface drift
+relative to its neighbours and z-fight; that is why body/garment/shoe surfaces
+previously separated and flickered under animation.
+
+Refinement is skipped scene-wide when the summed catmullClark cage exceeds
+`NATRON_USD_SUBDIV_MAX_CAGE` faces (default 2,000,000) so very dense scenes do
+not explode in memory (e.g. the 8.9M-face `pavillon_barcelone` stays a cage,
+while barbershop/elephant/classroom/Kitchen_set refine normally).
+
+Note: the wheel's `usd_ms.dll` resolves its plugin search path at DLL-load time,
+so `PXR_PLUGINPATH_NAME` must point at `python/Lib/site-packages/pxr/pluginfo`
+**before** the helper process starts — both the C++ importer (`runNativeHelper`)
+and the Python helper's `_try_native` set it in the parent env. Running the exe
+standalone without that env var fails with "Failed to find the plugInfo.json …
+for ArDefaultResolver" (OpenUSD traps into `ArchDebuggerAttach`).
 
 ## v1 limits
 
@@ -133,6 +177,24 @@ topology animation, `UsdSkel` skinning (rest pose), morph targets, animated
 instancer transforms, deeper `UsdShade`. Native instancer data is parsed into
 `GeoArchiveResult::instancers` and rendered with Cycles/Scanline/Viewport native
 instancing.
+
+Curves are approximated as 4-sided tubes. The authored `CurveWidths` are
+clamped to half the median point spacing so exported hair/guide curves (wide
+`width` on densely sampled points) no longer blow up into metre-scale blobs;
+exact co-located duplicate curve prims (`/root/X/<Curve>` and an identical
+`/root/X/X_0/<Curve>`, common in Sketchfab conversions) are collapsed so they
+no longer double the tube geometry and z-fight.
+
+Texture resolution: a package-relative `./textures/foo.png` that does not sit
+beside the `.usdc` falls back to a basename search over the file's directory,
+its ancestors' `textures/` folders, and `NATRON_USD_TEXTURE_PATH`
+(`;`/`os.pathsep` separated). This avoids the magenta missing-texture color when
+only the `.usdc` was copied out of a texture package.
+
+Helper geometry: rig-widget proxies whose prim name starts with `WGT_` and
+fog/atmosphere domain boxes named `*fog*` are skipped (they are authoring aids
+that otherwise render as a scatter of overlapping shapes or a giant opaque
+slab). Set `NATRON_USD_KEEP_GUIDES=1` to keep them.
 
 ## Material fixes (2026-12-06)
 

@@ -70,10 +70,8 @@ else ok "qtpy OK"; fi
 
 # --- OpenUSD helper (bundled CPython 3.14 + usd-core) ---
 USDH="$I/bin/usdhelper"
-if [ -f "$USDH/python/python.exe" ] && [ -f "$USDH/usdhelper.py" ]; then
-  usdver="$("$USDH/python/python.exe" "$USDH/usdhelper.py" --version 2>&1 || true)"
-  grep -q "usdhelper" <<<"$usdver" || die "OpenUSD helper --version failed: $usdver"
-  ok "OpenUSD helper OK ($usdver)"
+if [ -f "$USDH/usdhelper_native.exe" ]; then
+  PXRPATH="$USDH/python/Lib/site-packages/pxr/pluginfo"
   if [ -f "$USDH/usdhelper_native.exe" ]; then
     nver="$(cd "$USDH" && ./usdhelper_native.exe --version 2>&1 || true)"
     grep -q "usdhelper_native" <<<"$nver" || die "native OpenUSD helper --version failed: $nver"
@@ -82,9 +80,10 @@ if [ -f "$USDH/python/python.exe" ] && [ -f "$USDH/usdhelper.py" ]; then
   fixture="$NATRON_ROOT/Natron/tools/geoio-tests/assets/usd_cube.usda"
   if [ -f "$fixture" ]; then
     tmpd="$(mktemp -d)"
-    if "$USDH/python/python.exe" "$USDH/usdhelper.py" --input "$fixture" --out "$tmpd/x.usdarc" >/dev/null 2>&1 \
+    if ( cd "$USDH" && ARCH_AVOID_JIT=1 PXR_PLUGINPATH_NAME="$PXRPATH" \
+         ./usdhelper_native.exe --input "$fixture" --out "$tmpd/x.usdarc" ) >/dev/null 2>&1 \
        && [ -s "$tmpd/x.usdarc" ]; then
-      ok "OpenUSD helper round-trip OK"
+      ok "native OpenUSD helper round-trip OK"
     else
       rm -rf "$tmpd"; die "OpenUSD helper round-trip failed"
     fi
