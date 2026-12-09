@@ -698,6 +698,7 @@ struct ReadGeoPrivate
     // Copy-on-read memo for the sequence path (same purpose as snapshotMesh).
     MeshDataPtr seqSnapshotSource;
     MeshDataPtr seqSnapshotMesh;
+    unsigned long long seqSnapshotVersion = 0;
 
     // --- Morph Weights (glTF shape keys / FBX blend shapes) ---
     // Per-target user weights. The morphW<i> knobs are created dynamically at
@@ -745,6 +746,7 @@ struct ReadGeoPrivate
     // never mutates a built mesh after inserting it in builtCache.
     MeshDataPtr snapshotSource;   // build this snapshot was copied from
     MeshDataPtr snapshotMesh;     // immutable copy handed to consumers
+    unsigned long long snapshotVersion = 0;   // source version at copy time
 
     // Cached Xform data for animated transforms
     bool hasAnimatedXform = false;
@@ -5405,10 +5407,12 @@ ReadGeo::getMeshDataAtSeqFrame(double time) const
         // G1 copy-on-read, memoised per cached frame: the viewport asks for
         // the same frame on every paint, so copying each time was pure cost
         // (and the fresh pointer defeated its VBO cache).
-        if (_imp->seqSnapshotMesh && _imp->seqSnapshotSource == cached) {
+        if (_imp->seqSnapshotMesh && _imp->seqSnapshotSource == cached &&
+            _imp->seqSnapshotVersion == cached->version) {
             return _imp->seqSnapshotMesh;
         }
         _imp->seqSnapshotSource = cached;
+        _imp->seqSnapshotVersion = cached->version;
         _imp->seqSnapshotMesh = MeshDataPtr(new MeshData(*cached));
         return _imp->seqSnapshotMesh;
     }
@@ -5479,7 +5483,11 @@ ReadGeo::getMeshData(double time) const
         // read the snapshot, and a changed build (frame/part/bake, or a reload
         // that cleared builtCache) yields a different pointer, so the memo
         // falls away by itself.
-        if (_imp->snapshotMesh && _imp->snapshotSource == built) {
+        // Both halves matter: a producer that rewrites a cached build IN PLACE
+        // bumps its version (bumpMeshVersion) instead of allocating a new
+        // MeshData, so the pointer alone would keep serving the pre-edit copy.
+        if (_imp->snapshotMesh && _imp->snapshotSource == built &&
+            _imp->snapshotVersion == built->version) {
             return _imp->snapshotMesh;
         }
         // G1 copy-on-read (2026-10-17): hand out an immutable snapshot instead
@@ -5492,6 +5500,7 @@ ReadGeo::getMeshData(double time) const
         // Cost: one MeshData copy per build, taken under _meshMutex so the
         // snapshot is always consistent.
         _imp->snapshotSource = built;
+        _imp->snapshotVersion = built->version;
         _imp->snapshotMesh = MeshDataPtr(new MeshData(*built));
         return _imp->snapshotMesh;
     }
