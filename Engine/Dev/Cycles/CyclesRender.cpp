@@ -24,9 +24,12 @@
 #include <QtCore/QCoreApplication>
 #include "CyclesRender.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <thread>
 #include <set>
 #include <vector>
 
@@ -52,6 +55,8 @@
 #include "../../ImagePlaneDesc.h"
 #include "../../KnobTypes.h"
 #include "../../Node.h"
+#include "../../ThreadPool.h"
+#include "../../AbortableRenderInfo.h"
 #include "../../NodeMetadata.h"
 #include "../../Format.h"
 #include "../../Project.h"
@@ -1437,6 +1442,52 @@ CyclesRender::render(const RenderActionArgs& args)
 
         // --- Render with Cycles via the shared helper ---
         _imp->activeRenderer = std::make_unique<CyclesRenderer>();
+
+        // A Cycles render cannot be interrupted by itself, but its session can
+        // be cancelled from another thread (Session::cancel - the same call the
+        // Blender cancel button makes).  Natron aborts a viewer render the
+        // moment the user scrubs to another frame; without this the render ran
+        // to completion anyway, the aborted requests piled up (each new render
+        // competing with the ones that never stopped) and AbortableRenderInfo's
+        // 5 s watchdog popped "A Render is not responding anymore" over and
+        // over - answering No leaves the work running, so it came straight
+        // back.  Poll this render's abort flag and cancel the session.
+        bool wRespToUser = false;
+        AbortableRenderInfoPtr wAbortInfo;
+        EffectInstancePtr wTreeRoot;
+        if (AbortableThread* at = dynamic_cast<AbortableThread*>(QThread::currentThread())) {
+            at->getAbortInfo(&wRespToUser, &wAbortInfo, &wTreeRoot);
+        }
+        CyclesRenderer* const wTarget = _imp->activeRenderer.get();
+        std::atomic<bool> wDone(false);
+        std::thread wWatcher;
+        if (std::getenv("NATRON_RENDER_TIMING")) {
+            std::fprintf(stderr, "[CYCABORT] watcher=%d abortable=%d\n",
+                         wAbortInfo ? 1 : 0, dynamic_cast<AbortableThread*>(QThread::currentThread()) ? 1 : 0);
+            std::fflush(stderr);
+        }
+        // NATRON_NO_CYCLES_CANCEL=1 turns the watcher off, so the abort path can
+        // be A/B measured (it is the only behavioural difference of the cancel
+        // wiring: a cancelled render leaves through the eStatusFailed path).
+        if (std::getenv("NATRON_NO_CYCLES_CANCEL")) {
+            wAbortInfo.reset();
+        }
+        if (wAbortInfo) {
+            wWatcher = std::thread([&wDone, wAbortInfo, wTarget]() {
+                while (!wDone.load()) {
+                    if (wAbortInfo->isAborted()) {
+                        if (std::getenv("NATRON_RENDER_TIMING")) {
+                            std::fprintf(stderr, "[CYCABORT] cancelling an aborted render\n");
+                            std::fflush(stderr);
+                        }
+                        wTarget->cancelRender();
+                        return;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            });
+        }
+
         std::string execErr;
         bool ok = executeCyclesPasses(*_imp->activeRenderer, prepared, req,
                                        _imp->cachedPassBuffers, execErr);
@@ -1482,6 +1533,11 @@ CyclesRender::render(const RenderActionArgs& args)
                 }
                 fprintf(stderr, "[CyclesDeep] hidden layer %d: %zu samples\n", layer, added);
             }
+        }
+
+        wDone.store(true);
+        if (wWatcher.joinable()) {
+            wWatcher.join();
         }
 
         _imp->cachedHash = sceneHash;

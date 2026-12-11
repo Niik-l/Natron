@@ -1,0 +1,42 @@
+From 1b44b39df199fb5a2c069ba23536547c382cb7ce Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 01:22:27 -0800
+Subject: [PATCH 12/47] bundler: --ofx instead of hardcoded ~/openfx-* paths
+
+Lets tools/mac-build/06-bundle.sh pass the actual build dirs (NATRON_ROOT may
+not be /Users/wsm); the default keeps the old behaviour.
+---
+ tools/macos-bundle.py | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/tools/macos-bundle.py b/tools/macos-bundle.py
+index 0b9691060..4196e62dd 100755
+--- a/tools/macos-bundle.py
++++ b/tools/macos-bundle.py
+@@ -81,7 +81,13 @@ def main():
+     ap.add_argument("--env", default=os.path.expanduser("~/miniforge3/envs/natron"))
+     ap.add_argument("--full-ocio", action="store_true",
+                     help="ship every OCIO config (aces_1.0.1 alone is ~830 MB)")
++    ap.add_argument("--ofx", action="append", metavar="DIR",
++                    help="directory holding *.ofx.bundle (repeatable; default: "
++                         "~/openfx-io/build/Plugins and ~/openfx-misc/build)")
+     args = ap.parse_args()
++    if not args.ofx:
++        args.ofx = [os.path.expanduser("~/openfx-io/build/Plugins"),
++                    os.path.expanduser("~/openfx-misc/build")]
+ 
+     E = args.env
+     root = os.path.dirname(os.path.abspath(args.build))
+@@ -129,8 +135,7 @@ def main():
+               os.path.join(plugins, "PyPlugs"))
+     ofx = os.path.join(plugins, "OFX")
+     os.makedirs(ofx, exist_ok=True)
+-    for src in (os.path.join(os.path.expanduser("~"), "openfx-io", "build", "Plugins"),
+-                os.path.join(os.path.expanduser("~"), "openfx-misc", "build")):
++    for src in args.ofx:
+         if not os.path.isdir(src):
+             continue
+         for name in os.listdir(src):
+-- 
+2.48.1.windows.1
+

@@ -1,0 +1,154 @@
+From 86382806fc4cd8ea4dbb452f362e1fc55228b090 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 01:37:18 -0800
+Subject: [PATCH 14/47] mac-build: initialise the Natron submodules in
+ 01-sources
+
+libs/OpenFX, libs/SequenceParsing and libs/google-breakpad are submodules; a
+plain clone leaves them empty and CMake fails on
+libs/OpenFX/HostSupport/src/ofxhBinary.cpp. Caught by the clean-tree run.
+---
+ tools/mac-build/01-sources.sh |   9 +++
+ tools/mac-build/README.md     | 112 ++++++++++++++++------------------
+ 2 files changed, 60 insertions(+), 61 deletions(-)
+
+diff --git a/tools/mac-build/01-sources.sh b/tools/mac-build/01-sources.sh
+index c08cb01e5..8463aa555 100755
+--- a/tools/mac-build/01-sources.sh
++++ b/tools/mac-build/01-sources.sh
+@@ -9,6 +9,15 @@ clone_at "$CYCLES_REPO"      "$CYCLES_REF"      "$CYCLES_DIR"
+ clone_at "$OPENFX_MISC_REPO" "$OPENFX_MISC_REF" "$OPENFX_MISC_DIR"
+ clone_at "$OPENFX_IO_REPO"   "$OPENFX_IO_REF"   "$OPENFX_IO_DIR"
+ 
++# This repo vendors OpenFX HostSupport, SequenceParsing and breakpad as
++# submodules.  A plain clone leaves them empty and CMake then fails on
++# libs/OpenFX/HostSupport/src/ofxhBinary.cpp and
++# libs/SequenceParsing/SequenceParsing.cpp.
++if [ -f "$NATRON_DIR/.gitmodules" ]; then
++  log "submodules: $(basename "$NATRON_DIR")"
++  git -C "$NATRON_DIR" submodule update --init --recursive --depth 1
++fi
++
+ # openfx-* need their Support / CImg submodules before cmake.
+ for d in "$OPENFX_MISC_DIR" "$OPENFX_IO_DIR"; do
+   log "submodules: $(basename "$d")"
+diff --git a/tools/mac-build/README.md b/tools/mac-build/README.md
+index 35b53ea63..8463aa555 100644
+--- a/tools/mac-build/README.md
++++ b/tools/mac-build/README.md
+@@ -1,61 +1,51 @@
+-# mac-build — build Natron on macOS
+-
+-Phase scripts for the macOS port, in the same shape as `tools/win-build/`.
+-Every phase is idempotent; `build-all.sh` runs them in order and logs each one
+-to `logs/`.
+-
+-```sh
+-tools/mac-build/build-all.sh
+-# -> dist/Natron.app + dist/Natron.dmg
+-```
+-
+-## Requirements
+-
+-- macOS 14 or newer with the Xcode command line tools (`xcode-select --install`)
+-- **Miniforge3**, not Homebrew: Intel macOS is a Tier-3 Homebrew platform
+-  (source-only builds, and parts of this stack want full Xcode.app)
+-- ~20 GB free disk (the Cycles build tree alone is ~4 GB)
+-- Network access for the pinned sources
+-
+-## Phases
+-
+-| Phase | What it does |
+-|---|---|
+-| `00-deps` | conda env from `environment-macos.yml`, C++ Alembic 1.8.8, flat Imath headers |
+-| `01-sources` | Cycles / openfx-io / openfx-misc at pinned refs, wgpu-native v27 |
+-| `02-openpgl` | OpenPGL v0.7.0 into `../openpgl-install`, dylibs symlinked into the env |
+-| `03-cycles` | Cycles static libs (CPU, deep output, OpenSubdiv, path guiding) |
+-| `04-natron` | configure + build `build-mac/App/Natron.app` |
+-| `05-plugins` | openfx-io + openfx-misc, as `.ofx.bundle` |
+-| `06-bundle` | OCIO configs, `tools/macos-bundle.py`, `tools/macos-dmg.sh` |
+-
+-## Layout
+-
+-The scripts expect the Natron checkout and its sibling builds to share a parent
+-directory (`../cycles`, `../openfx-io`, `../openfx-misc`, `../wgpu`,
+-`../openpgl-install`).  That is how the verified tree was laid out.  Override
+-with `NATRON_ROOT=/some/other/dir`.
+-
+-## Configuration
+-
+-`config.sh` is the only file to edit: job count, feature switches
+-(`WITH_CYCLES`, `WITH_FASTVOLUME`, `WITH_OPENPGL`), deployment target and the
+-pinned refs.
+-
+-## Things that are easy to get wrong
+-
+-- **`WITH_CYCLES_DEVICE_METAL=OFF` is not optional.** The fork's deep port adds
+-  `uint64_t deep_sample_counts_ptr` to the kernel struct and the Metal backend
+-  fails on `MTLDataType_uint64_t`.  It would not help anyway: `CyclesRenderer`
+-  selects devices with `DEVICE_MASK_CUDA` only, so there is no Metal path to
+-  reach.  macOS Cycles is CPU.
+-- **14.0 deployment target everywhere.** A bundle that mixes 26.0 dylibs looks
+-  fine on the build machine and dies on anything older.  Verify with
+-  `otool -l` over `Contents/Frameworks`.
+-- **openfx-misc is a fork branch.** Its macOS link fixes
+-  (`-Wl,-exported_symbols_list`, dropping `-bundle` for CImg) are not upstream.
+-- **Rebuilding with Cycles after a non-Cycles configure** needs the AUTOMOC
+-  cache cleared or the new `Engine/Dev/Cycles/*.cpp` fail on missing
+-  `moc_CyclesRender*.cpp` — `04-natron.sh` does this automatically.
+-- **Timing:** Cycles is the long phase (~40–60 min on 4 cores), Natron ~20 min,
+-  OpenPGL ~5 min.
++#!/usr/bin/env bash
++# Phase 01 — fetch the pinned sources: Cycles, the two OFX bundles, wgpu-native.
++set -euo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/config.sh"; source "$HERE/lib.sh"
++require_macos
++mkdir -p "$NATRON_ROOT"
++
++clone_at "$CYCLES_REPO"      "$CYCLES_REF"      "$CYCLES_DIR"
++clone_at "$OPENFX_MISC_REPO" "$OPENFX_MISC_REF" "$OPENFX_MISC_DIR"
++clone_at "$OPENFX_IO_REPO"   "$OPENFX_IO_REF"   "$OPENFX_IO_DIR"
++
++# This repo vendors OpenFX HostSupport, SequenceParsing and breakpad as
++# submodules.  A plain clone leaves them empty and CMake then fails on
++# libs/OpenFX/HostSupport/src/ofxhBinary.cpp and
++# libs/SequenceParsing/SequenceParsing.cpp.
++if [ -f "$NATRON_DIR/.gitmodules" ]; then
++  log "submodules: $(basename "$NATRON_DIR")"
++  git -C "$NATRON_DIR" submodule update --init --recursive --depth 1
++fi
++
++# openfx-* need their Support / CImg submodules before cmake.
++for d in "$OPENFX_MISC_DIR" "$OPENFX_IO_DIR"; do
++  log "submodules: $(basename "$d")"
++  git -C "$d" submodule update --init --recursive --depth 1
++done
++
++# wgpu-native v27 — SplatRender, FastVolumeRender and the LensDefocus GPU
++# scatter link the release dylib.  The zip unpacks to
++# include/webgpu/{wgpu,webgpu}.h + lib/libwgpu_native.dylib; Engine/CMakeLists
++# adds $NATRON_WGPU_DIR/include/webgpu to the include path, which is what the
++# sources' #include "wgpu.h" resolves against.
++if [ ! -f "$WGPU_DIR/lib/libwgpu_native.dylib" ]; then
++  case "$(uname -m)" in
++    x86_64)  ASSET="wgpu-macos-x86_64-release.zip" ;;
++    arm64)   ASSET="wgpu-macos-aarch64-release.zip" ;;
++    *)       die "unsupported arch $(uname -m)" ;;
++  esac
++  log "wgpu-native $WGPU_VERSION ($ASSET)"
++  mkdir -p "$WGPU_DIR"
++  curl -fL "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/$ASSET" \
++    -o "$WGPU_DIR/$ASSET"
++  unzip -oq "$WGPU_DIR/$ASSET" -d "$WGPU_DIR"
++else
++  ok "wgpu-native already unpacked"
++fi
++[ -f "$WGPU_DIR/lib/libwgpu_native.dylib" ] || die "wgpu-native dylib missing after unzip"
++if [ ! -f "$WGPU_DIR/include/webgpu/wgpu.h" ] && [ ! -f "$WGPU_DIR/wgpu.h" ]; then
++  die "wgpu-native headers missing after unzip (expected include/webgpu/wgpu.h)"
++fi
++
++ok "Phase 01 (sources) complete"
+-- 
+2.48.1.windows.1
+

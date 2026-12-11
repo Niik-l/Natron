@@ -1380,6 +1380,15 @@ ViewerInstance::renderViewer_internal(ViewIdx view,
     if (isAbortable) {
         isAbortable->setAbortInfo( !isSequentialRender, inArgs.params->abortInfo, getNode()->getEffectInstance() );
     }
+    // ...and stop being a render thread of this request as soon as the frame
+    // ends (normal completion, cache hit or abort).  The viewer path never
+    // called cleanupTLSForThread() - unlike the node/writer paths - so an idle
+    // scheduler thread stayed registered with the request it had just
+    // finished, and that request's abort timer reported it as stalled.
+    struct ViewerAbortInfoGuard {
+        AbortableThread* thread;
+        ~ViewerAbortInfoGuard() { if (thread) { thread->clearAbortInfo(); } }
+    } abortInfoGuard = { isAbortable };
 
 
     assert( !inArgs.params->nbCachedTile || inArgs.params->nbCachedTile < (int)inArgs.params->tiles.size() );

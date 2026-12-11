@@ -41,12 +41,15 @@
 #include <iostream>
 
 #include <QCoreApplication>
+#include <QSurfaceFormat>
 
 #ifdef DEBUG
 #include "Global/FloatingPointExceptions.h"
 #endif
 
 #include "Engine/CLArgs.h"
+
+#include "Global/MacBundlePaths.h"
 
 #ifdef NATRON_DEV_CRASH_LOG
 #include "DevCrashHandler.h"
@@ -71,10 +74,31 @@ int main(int argc, char *argv[])
     Natron::Dev::installCrashHandler();
 #endif
 
+#ifdef __APPLE__
+    Natron::setupMacBundleEnvironment();
+#endif
+
 #ifdef DEBUG
     boost_adaptbx::floating_point::exception_trapping trap(boost_adaptbx::floating_point::exception_trapping::division_by_zero |
                                                            boost_adaptbx::floating_point::exception_trapping::invalid |
                                                            boost_adaptbx::floating_point::exception_trapping::overflow);
+#endif
+
+#ifdef __NATRON_OSX__
+    // macOS only: it is the one platform whose maximum profile is 4.1 core, and
+    // every QOpenGLWidget in the window must use the same format or Qt falls
+    // back to unshared contexts and cannot composite the widgets' FBO textures
+    // (the 3D viewport renders but the screen stays black).  Windows/Linux keep
+    // Qt's default compatibility profile and their existing GL code paths.
+    {
+        QSurfaceFormat fmt;
+        fmt.setRenderableType(QSurfaceFormat::OpenGL);
+        fmt.setVersion(4, 1);
+        fmt.setProfile(QSurfaceFormat::CoreProfile);
+        fmt.setDepthBufferSize(24);
+        fmt.setStencilBufferSize(8);
+        QSurfaceFormat::setDefaultFormat(fmt);
+    }
 #endif
 
 #ifdef Q_OS_WIN

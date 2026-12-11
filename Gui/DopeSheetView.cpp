@@ -78,6 +78,8 @@
 
 #define NATRON_DOPESHEET_MIN_RANGE_FIT 10
 
+#include "Gui/GLCompat.h"
+
 NATRON_NAMESPACE_ENTER
 
 
@@ -3171,6 +3173,7 @@ DopeSheetView::initializeGL()
         return;
     }
 
+    _imp->textRenderer.clearCache();
     _imp->generateKeyframeTextures();
 }
 

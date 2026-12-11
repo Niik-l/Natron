@@ -65,6 +65,8 @@
 #define AXIS_MAX 100000.
 #define AXIS_MIN -100000.
 
+#include "Gui/GLCompat.h"
+
 NATRON_NAMESPACE_ENTER
 
 

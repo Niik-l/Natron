@@ -28,6 +28,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/DevCrashHandler.cpp")
     list(APPEND Natron_SOURCES DevCrashHandler.cpp)
 endif()
 add_executable(Natron ${Natron_SOURCES})
+
+if(APPLE)
+    # Export the GLCompat C entry points for OFX plug-ins loaded into this
+    # process (they resolve them with dlsym and seed their compat layer).
+    target_link_options(Natron PRIVATE "-Wl,-export_dynamic")
+endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/DevCrashHandler.cpp")
     target_compile_definitions(Natron PRIVATE NATRON_DEV_CRASH_LOG)
     if(WIN32)
@@ -52,7 +58,22 @@ add_custom_command(TARGET Natron POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/Plugins/PyPlugs"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${BUILTIN_PYPLUG_FILES} "${CMAKE_BINARY_DIR}/Plugins/PyPlugs/"
     COMMENT "Copying built-in PyPlugs to ${CMAKE_BINARY_DIR}/Plugins/PyPlugs/")
+if(NATRON_FASTVOLUME AND APPLE)
+    add_custom_command(TARGET Natron POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${NATRON_WGPU_DIR}/lib/libwgpu_native.dylib"
+            "$<TARGET_FILE_DIR:Natron>"
+        COMMENT "Copying libwgpu_native.dylib next to Natron")
+endif()
 if(APPLE)
+    # The .app icon: CFBundleIconFile points at Icon.icns but the file has to be
+    # copied into Contents/Resources, otherwise Finder shows the generic app icon.
+    add_custom_command(TARGET Natron POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:Natron>/Resources"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/Gui/Resources/Images/natronIcon.icns"
+            "$<TARGET_BUNDLE_CONTENT_DIR:Natron>/Resources/Icon.icns"
+        COMMENT "Copying the application icon into the bundle")
     set_target_properties(Natron PROPERTIES
         MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_BUNDLE_NAME "${PROJECT_NAME}"
@@ -85,7 +106,7 @@ if(NATRON_CYCLES)
     endif()
     find_library(EMBREE_LIB embree4 HINTS /c/msys64/mingw64/lib)
     find_library(OIDN_LIB OpenImageDenoise HINTS /c/msys64/mingw64/lib)
-    find_library(TBB_LIB tbb12 HINTS /c/msys64/mingw64/lib)
+    find_library(TBB_LIB NAMES tbb12 tbb HINTS /c/msys64/mingw64/lib)
     find_library(OSD_GPU_LIB osdGPU HINTS /c/msys64/mingw64/lib)
     find_library(OSD_CPU_LIB osdCPU HINTS /c/msys64/mingw64/lib)
     find_library(PUGIXML_LIB pugixml HINTS /c/msys64/mingw64/lib)
@@ -103,6 +124,17 @@ if(NATRON_CYCLES)
     find_library(JPEG_LIB jpeg HINTS /c/msys64/mingw64/lib)
     find_library(TIFF_LIB tiff HINTS /c/msys64/mingw64/lib)
     find_library(OPENVDB_LIB openvdb HINTS /c/msys64/mingw64/lib)
+    # macOS/conda: OpenSubdiv and OpenPGL are not packaged/needed for the
+    # CPU-only Cycles build; drop their -NOTFOUND link entries.
+    if(NOT OSD_GPU_LIB)
+        set(OSD_GPU_LIB "")
+    endif()
+    if(NOT OSD_CPU_LIB)
+        set(OSD_CPU_LIB "")
+    endif()
+    if(NOT OPENPGL_LIB)
+        set(OPENPGL_LIB "")
+    endif()
 
     # NatronEngine references Cycles. Add Cycles libs to NatronEngine's
     # INTERFACE so they appear after NatronEngine on the link line.

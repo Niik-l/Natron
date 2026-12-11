@@ -112,6 +112,15 @@ AbortableThread::getCurrentActionInfos(std::string* actionName,
 }
 
 void
+AbortableThread::clearCurrentActionInfos()
+{
+    QMutexLocker k(&_imp->abortInfoMutex);
+
+    _imp->currentActionName.clear();
+    _imp->currentActionNode.reset();
+}
+
+void
 AbortableThread::killThread()
 {
     _imp->thread->terminate();
@@ -128,12 +137,25 @@ AbortableThread::setAbortInfo(bool isRenderResponseToUserInteraction,
                               const AbortableRenderInfoPtr& abortInfo,
                               const EffectInstancePtr& treeRoot)
 {
+    AbortableRenderInfoPtr previous;
     {
         QMutexLocker k(&_imp->abortInfoMutex);
+        previous = _imp->abortInfo.lock();
         _imp->isRenderResponseToUserInteraction = isRenderResponseToUserInteraction;
         _imp->abortInfo = abortInfo;
         _imp->treeRoot = treeRoot;
         _imp->abortInfoValid = true;
+    }
+    // A thread renders one request at a time, so stop being listed as a render
+    // thread of the previous one.  Nothing did this before: the previous
+    // AbortableRenderInfo kept the thread in threadsForThisRender for ever, so
+    // once that request was superseded (and aborted) its 5 s timer fired and
+    // reported a thread that had long finished - parked in the scheduler loop,
+    // last action still "endSequenceRender" - as "not responding".  That is the
+    // "A Render is not responding anymore" dialog that came back on every
+    // scrubbed frame, even though nothing was stalled.
+    if (previous && previous != abortInfo) {
+        previous->unregisterThreadForRender(this);
     }
     if (abortInfo) {
         abortInfo->registerThreadForRender(this);

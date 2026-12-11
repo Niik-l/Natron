@@ -20,6 +20,32 @@
 #ifndef NATRON_GLOBAL_GLINCLUDES_H
 #define NATRON_GLOBAL_GLINCLUDES_H
 
+#if defined(__APPLE__) && defined(__MACH__)
+#  ifndef GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED
+#    define GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED
+#  endif
+#  include <OpenGL/gl3.h>
+/* Apple's gl3.h predefines GL_VERSION_* ; glad.h guards its per-version
+   declaration blocks with #ifndef GL_VERSION_* , so it would skip the legacy
+   compatibility entry points (glPushAttrib, glMatrixMode, ...). Undef them so
+   glad declares the full compatibility-profile surface it was generated for. */
+#  undef GL_VERSION_1_0
+#  undef GL_VERSION_1_1
+#  undef GL_VERSION_1_2
+#  undef GL_VERSION_1_3
+#  undef GL_VERSION_1_4
+#  undef GL_VERSION_1_5
+#  undef GL_VERSION_2_0
+#  undef GL_VERSION_2_1
+#  undef GL_VERSION_3_0
+#  undef GL_VERSION_3_1
+#  undef GL_VERSION_3_2
+#  undef GL_VERSION_3_3
+#  undef GL_VERSION_4_0
+#  undef GL_VERSION_4_1
+#  undef GL_VERSION_4_2
+#  undef GL_VERSION_4_3
+#endif
 #include <glad/glad.h> // libs.pri sets the right include path. glads.h may set GLAD_DEBUG
 
 // Disable including GL/glext.h after glad.h
@@ -36,6 +62,8 @@
 #define QT_NO_OPENGL_ES_2
 
 #include "Global/Macros.h"
+
+#include "Global/GLCompatHooks.h"
 
 #include <cassert>
 
@@ -267,12 +295,21 @@ public:
         }
 #endif
         glPushAttrib(mask);
+        if (glCompatAttribPush) {
+            glCompatAttribPush(mask);
+        }
 #ifdef DEBUG
         glCheckError();
 #endif
     }
 
-    ~GLProtectAttrib() { glPopAttrib(); }
+    ~GLProtectAttrib()
+    {
+        if (glCompatAttribPop) {
+            glCompatAttribPop();
+        }
+        glPopAttrib();
+    }
 
 private:
 #ifdef DEBUG
@@ -317,9 +354,19 @@ public:
 #endif
         glMatrixMode(_mode);
         glPushMatrix();
+        if (glCompatMatrixPush) {
+            glCompatMatrixPush(_mode);
+        }
     }
 
-    ~GLProtectMatrix() { glMatrixMode(_mode); glPopMatrix(); }
+    ~GLProtectMatrix()
+    {
+        glMatrixMode(_mode);
+        glPopMatrix();
+        if (glCompatMatrixPop) {
+            glCompatMatrixPop(_mode);
+        }
+    }
 
 private:
     GLenum _mode;

@@ -100,7 +100,9 @@ KnobFactory::loadBultinKnobs()
     _loadedKnobs.insert( knobFactoryEntry<KnobTracksTable>() );
     _loadedKnobs.insert( knobFactoryEntry<KnobShuffle>() );
     _loadedKnobs.insert( knobFactoryEntry<KnobGradient>() );
+#ifdef NATRON_CYCLES
     _loadedKnobs.insert( knobFactoryEntry<KnobPassTable>() );
+#endif
     _loadedKnobs.insert( knobFactoryEntry<KnobCryptoNames>() );
 }
 

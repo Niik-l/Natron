@@ -66,6 +66,8 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
 
 #include <QOpenGLContext>
 
+#include "Gui/GLCompat.h"
+
 NATRON_NAMESPACE_ENTER
 
 /*****************************CURVE WIDGET***********************************************/
@@ -164,6 +166,7 @@ CurveWidget::initializeGL()
     // always running in the main thread
     assert( qApp && qApp->thread() == QThread::currentThread() );
     appPTR->initializeOpenGLFunctionsOnce();
+    _imp->textRenderer.clearCache();
 }
 
 void

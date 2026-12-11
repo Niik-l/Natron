@@ -50,6 +50,13 @@ public:
                     const QFont &font,
                     int flags = 0) const; //!< see http://doc.qt.io/qt-4.8/qpainter.html#drawText-10
 
+    /*! Drop every cached glyph atlas. Texture names belong to the GL context
+        that created them, so a widget whose context was recreated (reparented
+        pane, layout restore, screen change) would otherwise keep drawing its
+        text with dead names - sampling an incomplete texture renders the
+        glyphs black. Call this from initializeGL. */
+    void clearCache();
+
 private:
     struct Implementation;
     std::unique_ptr<Implementation> _imp;

@@ -93,6 +93,15 @@ public:
      **/
     void killThread();
 
+    /**
+     * @brief Forget the action this thread was executing.
+     * REPORT_CURRENT_THREAD_ACTION does this on scope exit: an idle thread that
+     * kept the *last* action it ran made AbortableRenderInfo's abort watchdog
+     * report it as "stalled in <old action>", which is the
+     * "A Render is not responding anymore" dialog users saw while scrubbing.
+     **/
+    void clearCurrentActionInfos();
+
     QThread* getThread() const;
 
     virtual bool isThreadPoolThread() const { return false; }
@@ -102,14 +111,36 @@ private:
     std::unique_ptr<AbortableThreadPrivate> _imp;
 };
 
+/** Scope of one node action: records the action for the abort watchdog while
+ *  it runs and clears it on exit, so only threads that are really inside an
+ *  action can be reported as stalled. */
+class AbortableThreadActionScope
+{
+public:
+    AbortableThreadActionScope(const char* actionName, const NodePtr& node)
+        : _thread(dynamic_cast<AbortableThread*>(QThread::currentThread()))
+    {
+        if (_thread) {
+            _thread->setCurrentActionInfos(actionName, node);
+        }
+    }
+
+    ~AbortableThreadActionScope()
+    {
+        if (_thread) {
+            _thread->clearCurrentActionInfos();
+        }
+    }
+
+    AbortableThreadActionScope(const AbortableThreadActionScope&) = delete;
+    AbortableThreadActionScope& operator=(const AbortableThreadActionScope&) = delete;
+
+private:
+    AbortableThread* _thread;
+};
+
 #define REPORT_CURRENT_THREAD_ACTION(actionName, node) \
-    { \
-        QThread* thread = QThread::currentThread(); \
-        AbortableThread* isAbortable = dynamic_cast<AbortableThread*>(thread); \
-        if (isAbortable) {  \
-            isAbortable->setCurrentActionInfos(actionName, node); \
-        } \
-    } \
+    AbortableThreadActionScope _natronCurrentActionScope(actionName, node)
 
 // We patched Qt to be able to derive QThreadPool to control the threads that are spawned to improve performances
 // of the EffectInstance::aborted() function. This is done by enabling QThreadPoolThread* to derive AbortableThread.

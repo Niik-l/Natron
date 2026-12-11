@@ -1,0 +1,66 @@
+From cb66ec0902803d02ce3cd859e89ed4e96ef8ee23 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 09:15:53 -0800
+Subject: [PATCH 23/47] fix: do not terminate the directory scanner thread
+
+The earlier hang workaround called QThread::terminate() when a folder scan did
+not stop within 5 s.  Terminating a thread inside Qt (or while it holds its
+mutex) leaves the model and the thread's private state inconsistent, which is
+what made changing folders in a reader's file dialog flicker and then crash.
+
+Restore the original waits.  A pathological directory can still make the dialog
+slow to close; making the scan itself cancellable is the real fix and belongs in
+its own change.
+---
+ Engine/FileSystemModel.cpp | 24 ++----------------------
+ 1 file changed, 2 insertions(+), 22 deletions(-)
+
+diff --git a/Engine/FileSystemModel.cpp b/Engine/FileSystemModel.cpp
+index 18c0688a9..05620670d 100644
+--- a/Engine/FileSystemModel.cpp
++++ b/Engine/FileSystemModel.cpp
+@@ -1567,18 +1567,8 @@ FileGathererThread::abortGathering()
+ 
+     QMutexLocker k(&_imp->abortRequestsMutex);
+     ++_imp->abortRequests;
+-    // The gatherer only checks for an abort between directory entries; a huge or
+-    // slow directory (a file dialog pointed at "/" or a network mount) can spend
+-    // tens of seconds inside QDir::entryInfoList() before it looks. Waiting
+-    // forever here froze the whole GUI when the file dialog was closed (macOS
+-    // hang report: SequenceFileDialog dtor -> FileSystemModel dtor ->
+-    // quitGatherer -> QWaitCondition::wait). Bound the wait instead.
+-    QDeadlineTimer deadline(5000);
+     while (_imp->abortRequests > 0) {
+-        if ( !_imp->abortRequestsCond.wait(k.mutex(), deadline) ) {
+-            _imp->abortRequests = 0;
+-            break;
+-        }
++        _imp->abortRequestsCond.wait(k.mutex());
+     }
+ }
+ 
+@@ -1601,20 +1591,10 @@ FileGathererThread::quitGatherer()
+     }
+     {
+         QMutexLocker k(&_imp->mustQuitMutex);
+-        QDeadlineTimer deadline(5000);
+         while (_imp->mustQuit) {
+-            if ( !_imp->mustQuitCond.wait(k.mutex(), deadline) ) {
+-                // Still stuck in a scan: do not hang the destructor (and the
+-                // GUI) forever. Stop the thread and carry on.
+-                _imp->mustQuit = false;
+-                break;
+-            }
++            _imp->mustQuitCond.wait(k.mutex());
+         }
+     }
+-    if ( isRunning() ) {
+-        terminate();
+-        wait(2000);
+-    }
+ }
+ 
+ struct WorkingSetter
+-- 
+2.48.1.windows.1
+

@@ -48,6 +48,8 @@
 
 #include <QOpenGLContext>
 
+#include "Gui/GLCompat.h"
+
 NATRON_NAMESPACE_ENTER
 
 CurveGui::CurveGui(CurveWidget *curveWidget,

@@ -189,8 +189,10 @@ KnobSerialization::createKnob(const std::string & typeName,
         ret = std::make_shared<KnobTracksTable>((KnobHolder*)NULL, std::string(), dimension, false);
     } else if ( typeName == KnobShuffle::typeNameStatic() ) {
         ret = std::make_shared<KnobShuffle>((KnobHolder*)NULL, std::string(), dimension, false);
+#ifdef NATRON_CYCLES
     } else if ( typeName == KnobPassTable::typeNameStatic() ) {
         ret = std::make_shared<KnobPassTable>((KnobHolder*)NULL, std::string(), dimension, false);
+#endif
     } else if ( typeName == KnobCryptoNames::typeNameStatic() ) {
         ret = std::make_shared<KnobCryptoNames>((KnobHolder*)NULL, std::string(), dimension, false);
     }

@@ -238,7 +238,8 @@ SequenceFileDialog::SequenceFileDialog( QWidget* parent, // necessary to transmi
     _lookInCombobox = new FileDialogComboBox(this, _buttonsWidget);
     _lookInCombobox->setMinimumWidth(200);
     _buttonsLayout->addWidget(_lookInCombobox);
-    QObject::connect( _lookInCombobox, SIGNAL(activated(QString)), this, SLOT(onLookingComboboxChanged(QString)) );
+    // Qt 6 removed QComboBox::activated(const QString&); textActivated is its replacement.
+    QObject::connect( _lookInCombobox, SIGNAL(textActivated(QString)), this, SLOT(onLookingComboboxChanged(QString)) );
     _lookInCombobox->setInsertPolicy(QComboBox::NoInsert);
     _lookInCombobox->setDuplicatesEnabled(false);
 
@@ -547,8 +548,17 @@ SequenceFileDialog::SequenceFileDialog( QWidget* parent, // necessary to transmi
     }
 
     if (!hasRestoredDir) {
-        // All calls to setDirectory failed, default to something that can always succeed: the root
-        setDirectory( QDir::rootPath() );
+        // Root ("/") is watched by QFileSystemModel on macOS and its constant
+        // churn made the tree flicker and selection unreliable; prefer the
+        // user's home, which is stable and where project files usually live.
+        if ( !setDirectory( QDir::homePath() ) ) {
+            setDirectory( QDir::rootPath() );
+        }
+    }
+
+    // A restored state may still point at the root - move it somewhere stable.
+    if ( this->currentDirectory().absolutePath() == QString::fromUtf8("/") ) {
+        setDirectory( QDir::homePath() );
     }
 
     if (!isSequenceDialog) {

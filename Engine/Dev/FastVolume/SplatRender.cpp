@@ -931,11 +931,16 @@ SplatRender::render(const RenderActionArgs& args)
                                                    - model[4] * (model[1] * model[10] - model[9] * model[2])
                                                    + model[8] * (model[1] * model[6] - model[5] * model[2]) ) );
             const float radius = sc * std::sqrt(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
-            tx = wc[0]; ty = wc[1]; tz = wc[2] + 1.5 * radius;
             cs.nearClip = std::max(1e-4f, radius * 1e-3f);
             // keep the picture's own shape: there is no camera gate to respect
             const double aspect = (double)std::max( 1, args.roi.height() ) / (double)std::max( 1, args.roi.width() );
             vAp = hAp * aspect;
+            // Frame the whole bounding sphere: the old 1.5*radius put the eye
+            // inside the cloud (the sphere subtends ~2.7 frames at 50mm), so
+            // the node's documented "framed from the front" showed giant blobs.
+            const double tanHalf = std::min( hAp / (2.0 * cs.focal), vAp / (2.0 * cs.focal) );
+            tx = wc[0]; ty = wc[1];
+            tz = wc[2] + (float)( radius * ( 1.0 + 1.0 / std::max( 1e-6, tanHalf ) ) );
         }
         buildView(tx, ty, tz, rx, ry, rz, cs.view);
         float proj[16];

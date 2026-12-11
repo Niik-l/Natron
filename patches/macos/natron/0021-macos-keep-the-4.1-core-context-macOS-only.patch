@@ -1,0 +1,100 @@
+From 8531ac7fdd4727746243d3d1e467587ceca61f29 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 07:01:55 -0800
+Subject: [PATCH 21/47] macos: keep the 4.1 core context macOS-only
+
+The port requested a 4.1 core default format on every platform.  That is only
+needed on macOS, where 4.1 core is the highest profile available: Windows/Linux
+keep Qt's compatibility default, which is what their OFX plug-ins and older
+setups expect (a core context makes the fixed-function calls plug-ins make
+themselves no-ops).  The core-profile drawing code is unaffected: GLCompat is
+compiled in everywhere and works on a compatibility context too.
+---
+ App/NatronApp_main.cpp | 11 +++++++----
+ Gui/GLCompat.h         |  9 +++++----
+ Gui/Shaders.cpp        |  1 +
+ Gui/Viewport3D.cpp     |  2 ++
+ 4 files changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/App/NatronApp_main.cpp b/App/NatronApp_main.cpp
+index cb45cc601..325be6ff7 100644
+--- a/App/NatronApp_main.cpp
++++ b/App/NatronApp_main.cpp
+@@ -84,10 +84,12 @@ int main(int argc, char *argv[])
+                                                            boost_adaptbx::floating_point::exception_trapping::overflow);
+ #endif
+ 
+-    // macOS: every QOpenGLWidget in the window must use the same format, or Qt
+-    // falls back to unshared contexts and cannot composite the widgets' FBO
+-    // textures (the 3D viewport renders but the screen stays black). Request a
+-    // core 4.1 default before QApplication is created.
++#ifdef __NATRON_OSX__
++    // macOS only: it is the one platform whose maximum profile is 4.1 core, and
++    // every QOpenGLWidget in the window must use the same format or Qt falls
++    // back to unshared contexts and cannot composite the widgets' FBO textures
++    // (the 3D viewport renders but the screen stays black).  Windows/Linux keep
++    // Qt's default compatibility profile and their existing GL code paths.
+     {
+         QSurfaceFormat fmt;
+         fmt.setRenderableType(QSurfaceFormat::OpenGL);
+@@ -97,6 +99,7 @@ int main(int argc, char *argv[])
+         fmt.setStencilBufferSize(8);
+         QSurfaceFormat::setDefaultFormat(fmt);
+     }
++#endif
+ 
+ #ifdef Q_OS_WIN
+     // Setup Windows console output
+diff --git a/Gui/GLCompat.h b/Gui/GLCompat.h
+index 03defc8ee..ec81a9358 100644
+--- a/Gui/GLCompat.h
++++ b/Gui/GLCompat.h
+@@ -125,10 +125,11 @@ void vertexAttribPointer(GLuint index, GLint size, GLenum type,
+ 
+ // --- Map the legacy fixed-function names onto the compat layer -------------
+ //
+-// Enabled on every platform: the app now requests a 4.1 core default format
+-// everywhere (Windows/Linux already require OpenGL 4.3), so the fixed-function
+-// entry points are invalid on all three.  Opt out per TU with
+-// NATRON_GUI_GLCOMPAT_NO_MACROS when a file needs the real core entry points.
++// The compat layer is used on every platform: on macOS because a 4.1 core
++// context has no fixed-function pipeline, and on Windows/Linux because the GUI
++// drawing code is shared with the macOS port (their compatibility context also
++// compiles the shaders, and their OFX plug-ins keep using the real GL entry
++// points they call directly).
+ #ifndef NATRON_GUI_GLCOMPAT_NO_MACROS
+ #define glBegin        ::Natron::GLCompat::begin
+ #define glEnd          ::Natron::GLCompat::end
+diff --git a/Gui/Shaders.cpp b/Gui/Shaders.cpp
+index 1d6df4c4d..55aa6f313 100644
+--- a/Gui/Shaders.cpp
++++ b/Gui/Shaders.cpp
+@@ -199,4 +199,5 @@ const char *histogramMaximum_frag =
+     "    fragColor = vec4(max(max(a.r, b.r), max(c.r, d.r)), 0.0, 0.0, 1.0);\n"
+     "}\n";
+ 
++
+ NATRON_NAMESPACE_EXIT
+diff --git a/Gui/Viewport3D.cpp b/Gui/Viewport3D.cpp
+index 27af187dc..64bdb71cd 100644
+--- a/Gui/Viewport3D.cpp
++++ b/Gui/Viewport3D.cpp
+@@ -1032,6 +1032,7 @@ Viewport3D::Viewport3D(Gui* gui,
+     // needs shaders (GLSL 330/410) and the fixed-function API is emulated by
+     // GLCompat on top of a core context.  Request 4.1 core for this widget
+     // only: the 2D viewers stay on Qt's default (legacy) context.
++#ifdef __NATRON_OSX__
+     {
+         QSurfaceFormat fmt = format();
+         fmt.setRenderableType(QSurfaceFormat::OpenGL);
+@@ -1042,6 +1043,7 @@ Viewport3D::Viewport3D(Gui* gui,
+         fmt.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
+         setFormat(fmt);
+     }
++#endif
+ 
+     setMouseTracking(true);
+     setFocusPolicy(Qt::ClickFocus);
+-- 
+2.48.1.windows.1
+

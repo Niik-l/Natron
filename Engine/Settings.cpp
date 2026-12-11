@@ -422,11 +422,26 @@ Settings::populateOpenGLRenderers(const std::list<OpenGLRendererInfo>& renderers
 bool
 Settings::isOpenGLRenderingEnabled() const
 {
+#ifndef __NATRON_OSX__
     if (_enableOpenGL->getIsSecret()) {
         return false;
     }
+#else
+    // macOS headless (NatronRenderer) never enumerates the GL renderers, so the
+    // knob is flagged secret even though an offscreen CGL context can be created.
+    // Honour the value (default "enabled") instead of forcing GPU rendering off.
+#endif
     EnableOpenGLEnum enableOpenGL = (EnableOpenGLEnum)_enableOpenGL->getValue();
+#if defined(__NATRON_OSX__)
+    // On macOS the GPU 2D viewer never keeps the CPU copy of the last rendered
+    // frame, which the Histogram pane and the colour picker read. So GPU
+    // rendering is used only when the user asks for it explicitly ("Enabled");
+    // the default "Disabled If Background" behaves like Disabled here. Windows
+    // ends up in the same state because the knob is secret there.
+    return enableOpenGL == eEnableOpenGLEnabled;
+#else
     return enableOpenGL == eEnableOpenGLEnabled || (enableOpenGL == eEnableOpenGLDisabledIfBackground && !appPTR->isBackground());
+#endif
 }
 
 int

@@ -1,0 +1,54 @@
+From cf7d7c74f5b07f05e9d6e5611a6a779b70645525 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Sat, 5 Dec 2026 08:10:14 -0800
+Subject: [PATCH 08/47] macos: copy Icon.icns into the bundle (Finder showed a
+ generic icon)
+
+CFBundleIconFile has always pointed at Icon.icns, but nothing put the file in
+Contents/Resources: MACOSX_BUNDLE_ICON_FILE only sets the plist key, and the
+running app's Dock icon came from the compiled Qt resource
+(:/Resources/Images/natronIcon256_linux.png), which is why the icon looked right
+while Natron was open and generic in the Finder. POST_BUILD copy from
+Gui/Resources/Images/natronIcon.icns, and the bundler does the same.
+---
+ App/CMakeLists.txt    | 8 ++++++++
+ tools/macos-bundle.py | 4 ++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/App/CMakeLists.txt b/App/CMakeLists.txt
+index 3e3241665..120b6c8e5 100644
+--- a/App/CMakeLists.txt
++++ b/App/CMakeLists.txt
+@@ -60,6 +60,14 @@ if(NATRON_FASTVOLUME AND APPLE)
+         COMMENT "Copying libwgpu_native.dylib next to Natron")
+ endif()
+ if(APPLE)
++    # The .app icon: CFBundleIconFile points at Icon.icns but the file has to be
++    # copied into Contents/Resources, otherwise Finder shows the generic app icon.
++    add_custom_command(TARGET Natron POST_BUILD
++        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:Natron>/Resources"
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different
++            "${CMAKE_SOURCE_DIR}/Gui/Resources/Images/natronIcon.icns"
++            "$<TARGET_BUNDLE_CONTENT_DIR:Natron>/Resources/Icon.icns"
++        COMMENT "Copying the application icon into the bundle")
+     set_target_properties(Natron PROPERTIES
+         MACOSX_BUNDLE TRUE
+         MACOSX_BUNDLE_BUNDLE_NAME "${PROJECT_NAME}"
+diff --git a/tools/macos-bundle.py b/tools/macos-bundle.py
+index 2b8e5da0a..0b9691060 100755
+--- a/tools/macos-bundle.py
++++ b/tools/macos-bundle.py
+@@ -113,6 +113,10 @@ def main():
+         for cfg in configs:
+             copy_tree(os.path.join(ocio_src, cfg), os.path.join(ocio_dst, cfg))
+     copy_tree(os.path.join(E, "etc", "fonts"), os.path.join(res, "etc", "fonts"))
++    # CFBundleIconFile is Icon.icns; without the file Finder shows a generic icon
++    icon = os.path.join(root, "Gui", "Resources", "Images", "natronIcon.icns")
++    if os.path.exists(icon):
++        shutil.copy2(icon, os.path.join(res, "Icon.icns"))
+     # fontconfig still needs the env's font files on some setups
+     fonts_conf = os.path.join(res, "etc", "fonts", "fonts.conf")
+     if os.path.exists(fonts_conf):
+-- 
+2.48.1.windows.1
+

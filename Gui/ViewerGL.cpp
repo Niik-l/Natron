@@ -29,12 +29,15 @@
 #include <cassert>
 #include <algorithm> // min, max
 #include <limits>
-#include <cstring> // for std::memcpy, std::memset, std::strcmp, std::strchr
+#include <cstring>
+#include <cstdlib> // for std::memcpy, std::memset, std::strcmp, std::strchr
 #include <stdexcept>
 
 #include "Global/GLIncludes.h" //!<must be included before QGlWidget because of gl.h and glew.h
+#include "Gui/GLCompat.h"
 
 #include <QMenu>
+#include <QTimer>
 #include <QToolButton>
 #include <QApplication> // qApp
 #include <QScreen>
@@ -343,6 +346,10 @@ ViewerGL::paintGL()
         internalViewer->getActiveInputs(activeInputs[0], activeInputs[1]);
         bool drawTexture[2];
         drawTexture[0] = _imp->displayTextures[0].isVisible;
+        if (std::getenv("NATRON_DEBUG_GLCOMPAT")) {
+            std::fprintf(stderr, "[VGL] paint visible0=%d visible1=%d\n", (int)drawTexture[0], (int)_imp->displayTextures[1].isVisible);
+            std::fflush(stderr);
+        }
         drawTexture[1] = _imp->displayTextures[1].isVisible && compOperator != eViewerCompositingOperatorNone;
         if ( (activeInputs[0] == activeInputs[1]) &&
              (compOperator != eViewerCompositingOperatorWipeMinus) &&
@@ -1247,7 +1254,21 @@ ViewerGL::initializeGL()
     if ( !appPTR->isOpenGLLoaded() ) {
         throw std::runtime_error("OpenGL was not loaded");
     }
+    // Core-profile fixed-function emulation (same layer as the 3D viewport).
+    GLCompat::reset();
+    _imp->textRenderer.clearCache();
     _imp->initializeGL();
+
+    // The engine can upload the image before the widget's core context is ready
+    // (its textures are then stale and isVisible stays false -> black viewer).
+    // Ask for one render once the event loop returns and the context is current.
+    if (getInternalNode()) {
+        QTimer::singleShot(0, this, [this]() {
+            if (getInternalNode()) {
+                getInternalNode()->renderCurrentFrame(true);
+            }
+        });
+    }
 }
 
 GLuint
@@ -1514,6 +1535,10 @@ ViewerGL::endTransferBufferFromRAMToGPU(int textureIndex,
                                         const Point& viewportCenter,
                                         bool isPartialRect)
 {
+    if (std::getenv("NATRON_DEBUG_GLCOMPAT")) {
+        std::fprintf(stderr, "[VGL] endTransfer idx=%d partial=%d\n", textureIndex, (int)isPartialRect);
+        std::fflush(stderr);
+    }
     if (recenterViewer) {
         QMutexLocker k(&_imp->zoomCtxMutex);
         double curCenterX = ( _imp->zoomCtx.left() + _imp->zoomCtx.right() ) / 2.;
@@ -2747,7 +2772,16 @@ ViewerGL::setParametricParamsPickerColor(const OfxRGBAColourD& color, bool setCo
 bool
 ViewerGL::checkIfViewPortRoIValidOrRenderForInput(int texIndex)
 {
-
+    // A display texture only exists once this input has been rendered at least
+    // once (it is created lazily with the image format).  During playback -
+    // especially with a renderer that gets cancelled and restarted per frame,
+    // like Cycles - this runs while input B has no texture yet, and
+    // texture->getTextureRect() below dereferenced null (WER 0xc0000005,
+    // Natron.exe+0xbefd4 = the closestPo2 compare).  No texture means "not
+    // valid": the caller then requests a render.
+    if (!_imp->displayTextures[texIndex].texture) {
+        return false;
+    }
     unsigned int mipmapLevel = std::max(getInternalNode()->getMipmapLevelFromZoomFactor(), getInternalNode()->getMipmapLevel());
     int closestPo2 = 1 << mipmapLevel;
     if (closestPo2 != _imp->displayTextures[texIndex].texture->getTextureRect().closestPo2) {

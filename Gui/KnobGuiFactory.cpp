@@ -113,7 +113,9 @@ KnobGuiFactory::loadBultinKnobs()
     _loadedKnobs.insert( knobGuiFactoryEntry<KnobLayers, KnobGuiLayers>() );
     _loadedKnobs.insert( knobGuiFactoryEntry<KnobShuffle, KnobGuiShuffle>() );
     _loadedKnobs.insert( knobGuiFactoryEntry<KnobGradient, KnobGuiGradient>() );
+#ifdef NATRON_CYCLES
     _loadedKnobs.insert( knobGuiFactoryEntry<KnobPassTable, KnobGuiPassTable>() );
+#endif
     _loadedKnobs.insert( knobGuiFactoryEntry<KnobCryptoNames, KnobGuiCryptoNames>() );
     _loadedKnobs.insert( knobGuiFactoryEntry<KnobTracksTable, KnobGuiTracksTable>() );
 }

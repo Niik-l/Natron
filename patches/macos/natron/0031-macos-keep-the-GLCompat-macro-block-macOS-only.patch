@@ -1,0 +1,47 @@
+From cd77521442e6d50705a13629ca69f0ac8cbd752b Mon Sep 17 00:00:00 2001
+From: alejandroua <oleksandr.shcherbyna@gmail.com>
+Date: Tue, 8 Dec 2026 16:01:54 +0200
+Subject: [PATCH 31/47] macos: keep the GLCompat macro block macOS-only
+
+The compat layer substitutes the fixed-function entry points only because macOS has
+no compatibility profile above 2.1.  Since 0196c83 the macros were enabled on every
+platform, so on Windows the whole GUI - the 3D viewport included - ran through the
+emulation instead of the native path it uses on RB-2.6.
+
+That is not free: with a 3266-part / 1,022,099-vertex model the Windows viewport
+draws with black patches, while the same build with the macros off renders it
+correctly (verified on Windows against the project that exposed it).
+
+Nothing is lost by gating them: on a compatibility context the ported shaders work
+unchanged (the legacy arrays alias onto the generic attribs the shaders read) and the
+native entry points exist, which is exactly what RB-2.6 does.  macOS keeps the layer,
+and the 2D viewer / timeline / curve editor / dope sheet keep using it there - the
+path that was verified.
+---
+ Gui/GLCompat.h | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/Gui/GLCompat.h b/Gui/GLCompat.h
+index 892891bee..c98338792 100644
+--- a/Gui/GLCompat.h
++++ b/Gui/GLCompat.h
+@@ -135,7 +135,15 @@ void vertexAttribPointer(GLuint index, GLint size, GLenum type,
+ // drawing code is shared with the macOS port (their compatibility context also
+ // compiles the shaders, and their OFX plug-ins keep using the real GL entry
+ // points they call directly).
+-#ifndef NATRON_GUI_GLCOMPAT_NO_MACROS
++/* The compat layer replaces the fixed-function entry points only where the
++   context has none: macOS, whose maximum profile is 4.1 core.  Windows and Linux
++   keep Qt's compatibility context, where the real entry points exist and the
++   ported `#version 410 core` shaders are fed by the legacy client arrays the
++   legacy API maps onto generic attribs (glVertexPointer -> attrib 0, ...).
++   Enabling the macros there replaced a working native path with an emulation:
++   the 3D viewport came out with black patches on a 3266-part / 1M-vertex model.
++   Verified on Windows: macros off renders the viewport correctly. */
++#if !defined(NATRON_GUI_GLCOMPAT_NO_MACROS) && defined(__NATRON_OSX__)
+ #define glBegin        ::Natron::GLCompat::begin
+ #define glEnd          ::Natron::GLCompat::end
+ #define glVertex2f     ::Natron::GLCompat::vertex2f
+-- 
+2.48.1.windows.1
+

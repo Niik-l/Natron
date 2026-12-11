@@ -320,3 +320,8 @@ tools/mcp/
 tools/geoio-tests/
 tools/mask-tests/
 tools/trace-tests/
+
+# macOS build tree and packaging output
+/build-mac/
+/dist/
+/tools/mac-build/logs/

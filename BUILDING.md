@@ -222,6 +222,17 @@ You should see output ending with:
 > headers this node was developed against (other v27 releases differ). Keep the headers and
 > the library from the same release.
 
+> **macOS:** use `wgpu-macos-<arch>-release.zip` from the same v27.0.4.0 release.
+> `Engine/CMakeLists.txt` links `libwgpu_native.dylib` (its install name is
+> `@rpath/libwgpu_native.dylib`), adds an `@loader_path` rpath, and the App /
+> Renderer CMakeLists copy the dylib next to `Natron` and `NatronRenderer` after
+> linking, so nothing has to be deployed by hand. Point `-DNATRON_WGPU_DIR` at the
+> extracted zip (it contains `include/webgpu/{webgpu,wgpu}.h` and
+> `lib/libwgpu_native.dylib`). Verified 2026-12-05 on x86_64 macOS 26.7 with
+> `ReadSplats -> SplatRender -> Write` (Metal backend, 932k splats, 1080p in ~3 s).
+> `opensubdiv`/OpenPGL are unrelated; OpenVDB comes from Cycles when
+> `NATRON_CYCLES=ON`, otherwise the block links the system `openvdb`.
+>
 > **Linux:** `Engine/CMakeLists.txt` links the release's **static** `libwgpu_native.a`
 > instead of the DLL (the release's `libwgpu_native.so` has no SONAME, so linking it would
 > bake the build path into Natron). wgpu is then compiled into Natron — nothing extra to

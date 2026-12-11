@@ -136,9 +136,11 @@ Viewport3DSplatCache::acquire(const SplatDataPtr& data, float opacityThreshold, 
         ++_uploads;
         // One line per upload (not per paint): shows in a console launch that
         // repaints reuse the buffer, and what a scene costs in graphics memory.
-        std::fprintf(stderr, "[Viewport3D] splat preview uploaded: %llu points, %.1f MB (upload %llu)\n",
-                     (unsigned long long)n, (double)e.bytes / (1024.0 * 1024.0), _uploads);
-        std::fflush(stderr);
+        if (std::getenv("NATRON_SPLAT_DEBUG")) {
+            std::fprintf(stderr, "[Viewport3D] splat preview uploaded: %llu points, %.1f MB (upload %llu)\n",
+                         (unsigned long long)n, (double)e.bytes / (1024.0 * 1024.0), _uploads);
+            std::fflush(stderr);
+        }
     }
     // An empty result is cached too (count 0), so a scene with nothing above the
     // threshold is not rebuilt on every paint.

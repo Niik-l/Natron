@@ -156,6 +156,7 @@ private:
     virtual void initializeGL() OVERRIDE FINAL;
     virtual void paintGL() OVERRIDE FINAL;
     virtual void resizeGL(int w, int h) OVERRIDE FINAL;
+    virtual void showEvent(QShowEvent* e) OVERRIDE FINAL;
     virtual void mousePressEvent(QMouseEvent* e) OVERRIDE FINAL;
     virtual void mouseMoveEvent(QMouseEvent* e) OVERRIDE FINAL;
     virtual void mouseReleaseEvent(QMouseEvent* e) OVERRIDE FINAL;

@@ -1,0 +1,115 @@
+From c209533042b3b787bab83834eb7787fc4a3ce096 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Sat, 5 Dec 2026 06:37:13 -0800
+Subject: [PATCH 1/2] debug: NATRON_DEEP_DEBUG / NATRON_GUIDING_DEBUG stderr
+ reports
+
+Env-gated; no effect in normal runs. Used to trace the deep-output buffers and
+the path-guiding switch while porting Natron to macOS.
+---
+ src/integrator/path_trace.cpp      | 22 ++++++++++++++++++++++
+ src/session/deep_output_driver.cpp | 22 ++++++++++++++++++++++
+ 2 files changed, 44 insertions(+)
+
+diff --git a/src/integrator/path_trace.cpp b/src/integrator/path_trace.cpp
+index 249cb55..283a1f3 100644
+--- a/src/integrator/path_trace.cpp
++++ b/src/integrator/path_trace.cpp
+@@ -2,6 +2,9 @@
+  *
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <cstdio>
++#include <cstdlib>
++
+ #include "integrator/path_trace.h"
+ 
+ #include "device/cpu/device.h"
+@@ -206,6 +209,16 @@ void PathTrace::render_pipeline(RenderWork render_work)
+   /* Prepare all per-thread guiding structures before we start with the next rendering
+    * iteration/progression. */
+   const bool use_guiding = device_scene_->data.integrator.use_guiding;
++  if (std::getenv("NATRON_GUIDING_DEBUG")) {
++    std::fprintf(stderr, "[GUIDE] use_guiding=%d (guiding lib %s)\n", (int)use_guiding,
++#ifdef WITH_PATH_GUIDING
++                 "compiled in"
++#else
++                 "NOT compiled"
++#endif
++    );
++    std::fflush(stderr);
++  }
+   if (use_guiding) {
+     guiding_prepare_structures();
+   }
+@@ -838,6 +851,15 @@ void PathTrace::rebalance(const RenderWork &render_work)
+ 
+ void PathTrace::sync_deep_output_buffers()
+ {
++  if (std::getenv("NATRON_DEEP_DEBUG")) {
++    std::fprintf(stderr,
++                 "[DEEPC] sync driver=%p enabled=%d use_deep=%d works=%zu\n",
++                 (void *)deep_output_driver_.get(),
++                 (deep_output_driver_ && deep_output_driver_->is_enabled()) ? 1 : 0,
++                 (int)device_scene_->data.film.use_deep_output,
++                 (size_t)path_trace_works_.size());
++    std::fflush(stderr);
++  }
+   if (!deep_output_driver_ || !deep_output_driver_->is_enabled()) {
+     return;
+   }
+diff --git a/src/session/deep_output_driver.cpp b/src/session/deep_output_driver.cpp
+index bee2fc2..f76a665 100644
+--- a/src/session/deep_output_driver.cpp
++++ b/src/session/deep_output_driver.cpp
+@@ -2,6 +2,9 @@
+  *
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <cstdio>
++#include <cstdlib>
++
+ #include "session/deep_output_driver.h"
+ 
+ #include "device/device.h"
+@@ -371,11 +374,20 @@ void DeepOutputDriver::sync_device_buffers(const vector<SliceParams> &slices)
+   const int max_samples = max(max_samples_per_pixel_, 1);
+   vector<DeviceEstimate> estimates;
+   if (!build_device_estimates(slices, max_samples, estimates)) {
++    if (std::getenv("NATRON_DEEP_DEBUG")) {
++      std::fprintf(stderr, "[DEEPD] build_device_estimates FAILED\n");
++    }
+     return;
+   }
+   if (!check_device_memory(estimates)) {
++    if (std::getenv("NATRON_DEEP_DEBUG")) {
++      std::fprintf(stderr, "[DEEPD] check_device_memory FAILED\n");
++    }
+     return;
+   }
++  if (std::getenv("NATRON_DEEP_DEBUG")) {
++    std::fprintf(stderr, "[DEEPD] init buffers slices=%zu max=%d\n", slices.size(), max_samples);
++  }
+ 
+   vector<DeepBufferSnapshot> snapshots = snapshot_device_buffers();
+   init_device_buffers(slices, max_samples);
+@@ -403,6 +415,16 @@ void DeepOutputDriver::update_device_kernel_data(const KernelData &base_data)
+     data.film.deep_samples_ptr = slice.buffers->get_sample_data_device_ptr();
+     data.film.deep_sample_counts_ptr = slice.buffers->get_sample_counts_device_ptr();
+ 
++    if (std::getenv("NATRON_DEEP_DEBUG")) {
++      std::fprintf(stderr,
++                   "[DEEPD] slice %dx%d samples_ptr=%llx counts_ptr=%llx max=%d\n",
++                   slice.width, slice.height,
++                   (unsigned long long)data.film.deep_samples_ptr,
++                   (unsigned long long)data.film.deep_sample_counts_ptr,
++                   max_samples_per_pixel_);
++      std::fflush(stderr);
++    }
++
+     slice.device->const_copy_to("data", &data, sizeof(data));
+   }
+ }
+-- 
+2.50.1 (Apple Git-155)
+

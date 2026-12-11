@@ -41,6 +41,8 @@ CLANG_DIAG_ON(uninitialized)
 #include <QPainter>
 #include <QOpenGLWidget>
 
+#include "Gui/GLCompat.h"
+
 NATRON_NAMESPACE_ENTER
 
 #define TEXTURE_SIZE 256
@@ -254,6 +256,24 @@ TextRenderer::TextRenderer()
 
 TextRenderer::~TextRenderer()
 {
+}
+
+void
+TextRenderer::clearCache()
+{
+    // The per-font atlases (and the glyph rectangles packed into them) are
+    // per-context GL objects. Destroying the records without deleting the
+    // textures is deliberate: the names belong to a context that is gone (or
+    // is being replaced), so glDeleteTextures there would either fail or hit a
+    // name that now belongs to somebody else.
+    FontRenderers::iterator it = _imp->renderers.begin();
+    for (; it != _imp->renderers.end(); ++it) {
+        it->second->clearBitmapCache();
+        it->second->_usedTextures.clear();
+        it->second->_xOffset = 0;
+        it->second->_yOffset = 0;
+    }
+    _imp->renderers.clear();
 }
 
 void

@@ -1,0 +1,647 @@
+From 2efce1f35c42098b49619be96e30b265cacd9cda Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 01:22:26 -0800
+Subject: [PATCH 10/47] mac-build: phase scripts + conda environment for a
+ reproducible macOS build
+
+tools/mac-build mirrors tools/win-build: 00-deps (conda env, C++ Alembic
+1.8.8, flat Imath headers), 01-sources (pinned Cycles/openfx refs + wgpu-native
+v27), 02-openpgl, 03-cycles, 04-natron, 05-plugins, 06-bundle, plus
+environment-macos.yml and config.sh. Everything builds at a 14.0 deployment
+target; build-all.sh is idempotent and logs each phase.
+---
+ tools/mac-build/00-deps.sh            | 53 +++++++++++++++++++++++
+ tools/mac-build/01-sources.sh         | 38 +++++++++++++++++
+ tools/mac-build/02-openpgl.sh         | 37 ++++++++++++++++
+ tools/mac-build/03-cycles.sh          | 52 +++++++++++++++++++++++
+ tools/mac-build/04-natron.sh          | 42 ++++++++++++++++++
+ tools/mac-build/05-plugins.sh         | 35 +++++++++++++++
+ tools/mac-build/06-bundle.sh          | 38 +++++++++++++++++
+ tools/mac-build/README.md             | 61 +++++++++++++++++++++++++++
+ tools/mac-build/build-all.sh          | 23 ++++++++++
+ tools/mac-build/config.sh             | 52 +++++++++++++++++++++++
+ tools/mac-build/environment-macos.yml | 54 ++++++++++++++++++++++++
+ tools/mac-build/lib.sh                | 49 +++++++++++++++++++++
+ 12 files changed, 534 insertions(+)
+ create mode 100755 tools/mac-build/00-deps.sh
+ create mode 100755 tools/mac-build/01-sources.sh
+ create mode 100755 tools/mac-build/02-openpgl.sh
+ create mode 100755 tools/mac-build/03-cycles.sh
+ create mode 100755 tools/mac-build/04-natron.sh
+ create mode 100755 tools/mac-build/05-plugins.sh
+ create mode 100755 tools/mac-build/06-bundle.sh
+ create mode 100644 tools/mac-build/README.md
+ create mode 100755 tools/mac-build/build-all.sh
+ create mode 100755 tools/mac-build/config.sh
+ create mode 100644 tools/mac-build/environment-macos.yml
+ create mode 100755 tools/mac-build/lib.sh
+
+diff --git a/tools/mac-build/00-deps.sh b/tools/mac-build/00-deps.sh
+new file mode 100755
+index 000000000..780f68362
+--- /dev/null
++++ b/tools/mac-build/00-deps.sh
+@@ -0,0 +1,53 @@
++#!/usr/bin/env bash
++# Phase 00 — the conda environment, plus the two things conda does not give us:
++# C++ Alembic (conda's "alembic" is the Python migration tool) and the flat
++# Imath header layout that Alembic's includes expect.
++set -euo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/config.sh"; source "$HERE/lib.sh"
++require_macos
++
++[ -d "$MINIFORGE" ] || die "Miniforge3 not found at $MINIFORGE — install it (conda-forge) or set MINIFORGE=/path/to/miniforge3"
++export PATH="$MINIFORGE/bin:$PATH"
++
++if [ ! -x "$CONDA_ENV/bin/python" ]; then
++  log "creating conda env '$CONDA_ENV_NAME' from environment-macos.yml"
++  conda env create -f "$HERE/environment-macos.yml" || die "conda env create failed"
++else
++  ok "conda env '$CONDA_ENV_NAME' already exists"
++fi
++use_env
++log "python: $("$CONDA_ENV/bin/python" -V 2>&1)"
++"$CONDA_ENV/bin/python" -c "import PySide6, sys; print('PySide6', PySide6.__version__)" || die "PySide6 missing from the env"
++
++# --- C++ Alembic -------------------------------------------------------
++# The fork's Alembic-off code paths are extensively broken (ReadGeo,
++# ReadAlembicArchive), so build the library into the env.  1.8.8 is the
++# version the Windows build pins.
++if [ ! -f "$CONDA_ENV/lib/libAlembic.dylib" ]; then
++  log "building Alembic $ALEMBIC_VERSION"
++  SRC="$NATRON_ROOT/alembic-$ALEMBIC_VERSION"
++  if [ ! -d "$SRC" ]; then
++    curl -fL "https://github.com/alembic/alembic/archive/refs/tags/$ALEMBIC_VERSION.tar.gz" \
++      | tar xz -C "$NATRON_ROOT"
++  fi
++  cmake -S "$SRC" -B "$SRC/build" -G Ninja \
++    -DCMAKE_BUILD_TYPE=Release \
++    -DCMAKE_PREFIX_PATH="$CONDA_ENV" \
++    -DCMAKE_INSTALL_PREFIX="$CONDA_ENV" \
++    -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
++    -DALEMBIC_SHARED_LIBS=ON -DUSE_HDF5=OFF -DALEMBIC_PYALEMBIC_ENABLE=OFF
++  cmake --build "$SRC/build" -j"$(jobs_n)"
++  cmake --install "$SRC/build"
++else
++  ok "Alembic already installed in the env"
++fi
++[ -f "$CONDA_ENV/lib/libAlembic.dylib" ] || die "Alembic build did not produce libAlembic.dylib"
++
++# --- flat Imath headers -------------------------------------------------
++# Alembic 1.8 includes <half.h>, <ImathMatrix.h>; conda ships Imath/*.h only.
++log "linking the Imath headers into $CONDA_ENV/include"
++for h in "$CONDA_ENV"/include/Imath/*.h; do
++  ln -sf "Imath/$(basename "$h")" "$CONDA_ENV/include/$(basename "$h")"
++done
++
++ok "Phase 00 (deps) complete"
+diff --git a/tools/mac-build/01-sources.sh b/tools/mac-build/01-sources.sh
+new file mode 100755
+index 000000000..6b1f6adfb
+--- /dev/null
++++ b/tools/mac-build/01-sources.sh
+@@ -0,0 +1,38 @@
++#!/usr/bin/env bash
++# Phase 01 — fetch the pinned sources: Cycles, the two OFX bundles, wgpu-native.
++set -euo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/config.sh"; source "$HERE/lib.sh"
++require_macos
++mkdir -p "$NATRON_ROOT"
++
++clone_at "$CYCLES_REPO"      "$CYCLES_REF"      "$CYCLES_DIR"
++clone_at "$OPENFX_MISC_REPO" "$OPENFX_MISC_REF" "$OPENFX_MISC_DIR"
++clone_at "$OPENFX_IO_REPO"   "$OPENFX_IO_REF"   "$OPENFX_IO_DIR"
++
++# openfx-* need their Support / CImg submodules before cmake.
++for d in "$OPENFX_MISC_DIR" "$OPENFX_IO_DIR"; do
++  log "submodules: $(basename "$d")"
++  git -C "$d" submodule update --init --recursive --depth 1
++done
++
++# wgpu-native v27 — SplatRender, FastVolumeRender and the LensDefocus GPU
++# scatter link the release dylib.  The zip unpacks with webgpu.h/wgpu.h at the
++# top and lib/libwgpu_native.dylib, which is what Engine/CMakeLists expects.
++if [ ! -f "$WGPU_DIR/lib/libwgpu_native.dylib" ]; then
++  case "$(uname -m)" in
++    x86_64)  ASSET="wgpu-macos-x86_64-release.zip" ;;
++    arm64)   ASSET="wgpu-macos-aarch64-release.zip" ;;
++    *)       die "unsupported arch $(uname -m)" ;;
++  esac
++  log "wgpu-native $WGPU_VERSION ($ASSET)"
++  mkdir -p "$WGPU_DIR"
++  curl -fL "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/$ASSET" \
++    -o "$WGPU_DIR/$ASSET"
++  unzip -oq "$WGPU_DIR/$ASSET" -d "$WGPU_DIR"
++else
++  ok "wgpu-native already unpacked"
++fi
++[ -f "$WGPU_DIR/lib/libwgpu_native.dylib" ] || die "wgpu-native dylib missing after unzip"
++[ -f "$WGPU_DIR/webgpu.h" ] || die "wgpu-native headers missing after unzip"
++
++ok "Phase 01 (sources) complete"
+diff --git a/tools/mac-build/02-openpgl.sh b/tools/mac-build/02-openpgl.sh
+new file mode 100755
+index 000000000..863d9b143
+--- /dev/null
++++ b/tools/mac-build/02-openpgl.sh
+@@ -0,0 +1,37 @@
++#!/usr/bin/env bash
++# Phase 02 — OpenPGL (Cycles path guiding).  Skipped with WITH_OPENPGL=0.
++set -euo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/config.sh"; source "$HERE/lib.sh"
++
++if [ "${WITH_OPENPGL:-1}" != "1" ]; then ok "WITH_OPENPGL=0 — skipping OpenPGL"; exit 0; fi
++require_macos; use_env
++
++if [ ! -f "$OPENPGL_PREFIX/lib/libopenpgl.dylib" ]; then
++  log "building OpenPGL $OPENPGL_VERSION"
++  SRC="$NATRON_ROOT/openpgl"
++  if [ -d "$SRC/.git" ]; then
++    git -C "$SRC" fetch --depth 1 origin "$OPENPGL_VERSION"
++    git -C "$SRC" checkout -q FETCH_HEAD
++  else
++    git clone --depth 1 -b "$OPENPGL_VERSION" https://github.com/RenderKit/openpgl.git "$SRC"
++  fi
++  cmake -S "$SRC" -B "$SRC/build" -G Ninja \
++    -DCMAKE_BUILD_TYPE=Release \
++    -DCMAKE_INSTALL_PREFIX="$OPENPGL_PREFIX" \
++    -DCMAKE_PREFIX_PATH="$CONDA_ENV" \
++    -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
++    -DOPENPGL_BUILD_PYTHON=OFF \
++    -DOPENPGL_TBB_ROOT="$CONDA_ENV" \
++    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
++  cmake --build "$SRC/build" -j"$(jobs_n)"
++  cmake --install "$SRC/build"
++else
++  ok "OpenPGL already installed in $OPENPGL_PREFIX"
++fi
++
++# The dylib's install name is @rpath/libopenpgl.0.dylib.  Symlinking it into the
++# env's lib/ puts it on the rpath Natron already has, and lets
++# find_library(OPENPGL_LIB openpgl) succeed in App/CMakeLists.txt.
++ln -sf "$OPENPGL_PREFIX"/lib/libopenpgl*.dylib "$CONDA_ENV/lib/"
++
++ok "Phase 02 (OpenPGL) complete"
+diff --git a/tools/mac-build/03-cycles.sh b/tools/mac-build/03-cycles.sh
+new file mode 100755
+index 000000000..f90c95fa7
+--- /dev/null
++++ b/tools/mac-build/03-cycles.sh
+@@ -0,0 +1,52 @@
++#!/usr/bin/env bash
++# Phase 03 — Cycles standalone static libraries (skipped with WITH_CYCLES=0).
++# Natron links these from App/CMakeLists.txt; the result is CPU-only on macOS.
++set -euo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/config.sh"; source "$HERE/lib.sh"
++
++if [ "${WITH_CYCLES:-1}" != "1" ]; then ok "WITH_CYCLES=0 — skipping Cycles"; exit 0; fi
++require_macos; use_env
++[ -d "$CYCLES_DIR/.git" ] || die "no $CYCLES_DIR — run ./01-sources.sh first"
++mkdir -p "$CYCLES_BUILD_DIR"; cd "$CYCLES_BUILD_DIR"
++
++PY_LIB="$(ls "$CONDA_ENV"/lib/libpython3*.dylib 2>/dev/null | head -1)"
++[ -n "$PY_LIB" ] || die "no libpython in $CONDA_ENV/lib"
++PY_VER="$(basename "$PY_LIB" | sed -e 's/^libpython//' -e 's/\.dylib$//')"
++TBB_LIB="$(ls "$CONDA_ENV"/lib/libtbb.[0-9]*.dylib 2>/dev/null | head -1)"
++[ -n "$TBB_LIB" ] || die "no libtbb in $CONDA_ENV/lib"
++
++GUIDING=OFF; GUIDING_ARGS=()
++if [ "${WITH_OPENPGL:-1}" = "1" ]; then
++  GUIDING=ON
++  GUIDING_ARGS=(-Dopenpgl_DIR="$(ls -d "$OPENPGL_PREFIX"/lib/cmake/openpgl-* | head -1)")
++fi
++
++log "configuring Cycles (python $PY_VER, guiding $GUIDING)"
++cmake "$CYCLES_DIR" -G Ninja \
++  -DCMAKE_BUILD_TYPE=Release \
++  -DCMAKE_PREFIX_PATH="$CONDA_ENV" \
++  -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
++  -DPYTHON_VERSION="$PY_VER" -DPYTHON_ROOT_DIR="$CONDA_ENV" \
++  -DPYTHON_LIBRARY="$PY_LIB" -DPYTHON_LIBPATH="$CONDA_ENV/lib" \
++  -DPYTHON_INCLUDE_DIR="$CONDA_ENV/include/python$PY_VER" \
++  -DPYTHON_INCLUDE_CONFIG_DIR="$CONDA_ENV/include/python$PY_VER" \
++  -DNANOVDB_ROOT_DIR="$CONDA_ENV" -DNANOVDB_INCLUDE_DIR="$CONDA_ENV/include" \
++  -DTBB_ROOT_DIR="$CONDA_ENV" -DTBB_INCLUDE_DIR="$CONDA_ENV/include" -DTBB_LIBRARY="$TBB_LIB" \
++  -DWITH_CYCLES_STANDALONE=ON -DWITH_CYCLES_STANDALONE_GUI=OFF \
++  -DWITH_CYCLES_USD=OFF -DWITH_CYCLES_HYDRA_RENDER_DELEGATE=OFF \
++  -DWITH_CYCLES_OSL=OFF \
++  -DWITH_CYCLES_DEVICE_CUDA=OFF -DWITH_CYCLES_DEVICE_OPTIX=OFF \
++  -DWITH_CYCLES_DEVICE_HIP=OFF -DWITH_CYCLES_DEVICE_ONEAPI=OFF \
++  -DWITH_CYCLES_DEVICE_METAL=OFF \
++  -DWITH_CYCLES_EMBREE=ON -DWITH_CYCLES_OPENIMAGEDENOISE=ON \
++  -DWITH_CYCLES_OPENCOLORIO=ON -DWITH_CYCLES_OPENSUBDIV=ON \
++  -DWITH_CYCLES_OPENVDB=ON -DWITH_CYCLES_ALEMBIC=OFF \
++  -DWITH_CYCLES_PATH_GUIDING="$GUIDING" "${GUIDING_ARGS[@]}" \
++  -DWITH_CYCLES_LOGGING=OFF -DWITH_LIBS_PRECOMPILED=OFF
++
++log "building Cycles (-j$(jobs_n)) — this is the long phase"
++cmake --build . -j"$(jobs_n)"
++
++[ -f lib/libcycles_subd.a ] || die "Cycles build incomplete (lib/libcycles_subd.a missing)"
++ok "Cycles @ $(git -C "$CYCLES_DIR" rev-parse --short HEAD)"
++ok "Phase 03 (Cycles) complete"
+diff --git a/tools/mac-build/04-natron.sh b/tools/mac-build/04-natron.sh
+new file mode 100755
+index 000000000..17d873c0e
+--- /dev/null
++++ b/tools/mac-build/04-natron.sh
+@@ -0,0 +1,42 @@
++#!/usr/bin/env bash
++# Phase 04 — configure + build Natron.app and NatronRenderer.
++set -euo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/config.sh"; source "$HERE/lib.sh"
++require_macos; use_env
++
++mkdir -p "$BUILD_DIR"; cd "$BUILD_DIR"
++
++# Turning Cycles on in a build dir that was configured without it leaves a stale
++# AUTOMOC cache: the newly globbed Engine/Dev/Cycles/*.cpp then fail on missing
++# moc_CyclesRender*.cpp.  Clear it instead of debugging that.
++if [ "${WITH_CYCLES:-1}" = "1" ] && [ -f CMakeCache.txt ] && ! grep -q 'NATRON_CYCLES:BOOL=ON' CMakeCache.txt; then
++  warn "Cycles was off in this build dir — clearing the AUTOMOC cache"
++  rm -rf Engine/NatronEngine_autogen Engine/CMakeFiles/NatronEngine_autogen.dir
++fi
++
++EXTRA=(-DNATRON_CYCLES="$WITH_CYCLES")
++if [ "${WITH_CYCLES:-1}" = "1" ]; then
++  EXTRA+=(-DNATRON_CYCLES_DIR="$CYCLES_DIR" -DNATRON_CYCLES_BUILD_DIR="$CYCLES_BUILD_DIR")
++fi
++if [ "${WITH_FASTVOLUME:-1}" = "1" ]; then
++  EXTRA+=(-DNATRON_FASTVOLUME=ON -DNATRON_WGPU_DIR="$WGPU_DIR")
++fi
++
++log "configuring Natron"
++cmake "$NATRON_DIR" -G Ninja \
++  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
++  -DCMAKE_PREFIX_PATH="$CONDA_ENV" \
++  -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
++  -DCMAKE_C_COMPILER="$(xcrun --find clang)" \
++  -DCMAKE_CXX_COMPILER="$(xcrun --find clang++)" \
++  -DNATRON_QT6=ON -DNATRON_BUILD_TESTS=OFF -DNATRON_SYSTEM_LIBS=OFF \
++  -DPython3_EXECUTABLE="$CONDA_ENV/bin/python" -DPython_EXECUTABLE="$CONDA_ENV/bin/python" \
++  -DPython3_ROOT_DIR="$CONDA_ENV" -DPython_ROOT_DIR="$CONDA_ENV" \
++  "${EXTRA[@]}"
++
++log "building Natron (-j$(natron_jobs_n))"
++cmake --build . -j"$(natron_jobs_n)"
++
++[ -x "$BUILD_DIR/App/Natron.app/Contents/MacOS/Natron" ] || die "Natron binary missing"
++[ -x "$BUILD_DIR/Renderer/NatronRenderer" ] || die "NatronRenderer binary missing"
++ok "Phase 04 (Natron) complete"
+diff --git a/tools/mac-build/05-plugins.sh b/tools/mac-build/05-plugins.sh
+new file mode 100755
+index 000000000..6268e1c00
+--- /dev/null
++++ b/tools/mac-build/05-plugins.sh
+@@ -0,0 +1,35 @@
++#!/usr/bin/env bash
++# Phase 05 — OFX plugins: openfx-io (Read/Write/OIIO) and openfx-misc
++# (Grade, Merge, Blur, ...).  On macOS the OFX scanner only looks inside
++# .ofx.bundle/Contents/MacOS, which both projects' CMake already produces.
++set -euo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/config.sh"; source "$HERE/lib.sh"
++require_macos; use_env
++
++CMAKE_COMMON=(-G Ninja -DCMAKE_BUILD_TYPE=Release
++  -DCMAKE_PREFIX_PATH="$CONDA_ENV"
++  -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
++  -DBUILD_TESTING=OFF
++  -DCMAKE_POLICY_VERSION_MINIMUM=3.5)
++
++log "openfx-misc: fetch CImg.h"
++(cd "$OPENFX_MISC_DIR/CImg" && make CImg.h)
++
++# OpenMP off: CImg includes omp.h, which is present in the env but not on the
++# include path, and the plugin does not need it.
++log "openfx-misc: configure + build"
++cmake -S "$OPENFX_MISC_DIR" -B "$OPENFX_MISC_DIR/build" "${CMAKE_COMMON[@]}" \
++  -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=TRUE
++cmake --build "$OPENFX_MISC_DIR/build" -j"$(jobs_n)"
++for b in Misc CImg; do
++  [ -d "$OPENFX_MISC_DIR/build/$b.ofx.bundle" ] || die "openfx-misc incomplete ($b.ofx.bundle missing)"
++done
++ok "openfx-misc built (Misc.ofx, CImg.ofx)"
++
++log "openfx-io: configure + build"
++cmake -S "$OPENFX_IO_DIR" -B "$OPENFX_IO_DIR/build" "${CMAKE_COMMON[@]}"
++cmake --build "$OPENFX_IO_DIR/build" -j"$(jobs_n)"
++[ -d "$OPENFX_IO_DIR/build/Plugins/IO.ofx.bundle" ] || die "openfx-io incomplete (IO.ofx.bundle missing)"
++ok "openfx-io built (IO.ofx)"
++
++ok "Phase 05 (plugins) complete"
+diff --git a/tools/mac-build/06-bundle.sh b/tools/mac-build/06-bundle.sh
+new file mode 100755
+index 000000000..726d67d47
+--- /dev/null
++++ b/tools/mac-build/06-bundle.sh
+@@ -0,0 +1,38 @@
++#!/usr/bin/env bash
++# Phase 06 — assemble the self-contained Natron.app and the tester DMG.
++set -euo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; source "$HERE/config.sh"; source "$HERE/lib.sh"
++require_macos; use_env
++
++[ -d "$BUILD_DIR/App/Natron.app" ] || die "no $BUILD_DIR/App/Natron.app — run ./04-natron.sh first"
++
++# OCIO configs are mandatory at runtime (the OFX IO plugin aborts without one).
++# The bundler copies build-mac/Resources/OpenColorIO-Configs/<cfg>; "natron" is
++# the only config shipped by default (--full-ocio adds aces_1.0.1, ~830 MB).
++OCIO_ROOT="$BUILD_DIR/Resources/OpenColorIO-Configs"
++if [ ! -d "$OCIO_ROOT/natron" ]; then
++  log "fetching the OCIO configs ($OCIO_CONFIGS_TAG)"
++  mkdir -p "$BUILD_DIR/Resources"
++  curl -fL "https://github.com/NatronGitHub/OpenColorIO-Configs/archive/$OCIO_CONFIGS_TAG.tar.gz" \
++    | tar xz -C "$BUILD_DIR/Resources"
++  mv "$BUILD_DIR/Resources/OpenColorIO-Configs-$OCIO_CONFIGS_TAG" "$OCIO_ROOT"
++fi
++
++log "bundling (this copies ~150 dylibs and ad-hoc signs everything)"
++python3 "$NATRON_DIR/tools/macos-bundle.py" \
++  --build "$BUILD_DIR" --out "$DIST_DIR" --env "$CONDA_ENV" \
++  --ofx "$OPENFX_IO_DIR/build/Plugins" \
++  --ofx "$OPENFX_MISC_DIR/build"
++
++[ -x "$DIST_DIR/Natron.app/Contents/MacOS/Natron" ] || die "bundled app is incomplete"
++# The bundle must not depend on the conda env or on $HOME.
++if otool -L "$DIST_DIR/Natron.app/Contents/MacOS/Natron" | grep -q "$CONDA_ENV"; then
++  die "the executable still links against the conda env — bundler dylib collection failed"
++fi
++
++log "building the DMG"
++sh "$NATRON_DIR/tools/macos-dmg.sh" "$DIST_DIR/Natron.app" "$DIST_DIR/Natron.dmg"
++
++ok "Phase 06 (bundle) complete"
++echo "  app: $DIST_DIR/Natron.app"
++echo "  dmg: $DIST_DIR/Natron.dmg"
+diff --git a/tools/mac-build/README.md b/tools/mac-build/README.md
+new file mode 100644
+index 000000000..35b53ea63
+--- /dev/null
++++ b/tools/mac-build/README.md
+@@ -0,0 +1,61 @@
++# mac-build — build Natron on macOS
++
++Phase scripts for the macOS port, in the same shape as `tools/win-build/`.
++Every phase is idempotent; `build-all.sh` runs them in order and logs each one
++to `logs/`.
++
++```sh
++tools/mac-build/build-all.sh
++# -> dist/Natron.app + dist/Natron.dmg
++```
++
++## Requirements
++
++- macOS 14 or newer with the Xcode command line tools (`xcode-select --install`)
++- **Miniforge3**, not Homebrew: Intel macOS is a Tier-3 Homebrew platform
++  (source-only builds, and parts of this stack want full Xcode.app)
++- ~20 GB free disk (the Cycles build tree alone is ~4 GB)
++- Network access for the pinned sources
++
++## Phases
++
++| Phase | What it does |
++|---|---|
++| `00-deps` | conda env from `environment-macos.yml`, C++ Alembic 1.8.8, flat Imath headers |
++| `01-sources` | Cycles / openfx-io / openfx-misc at pinned refs, wgpu-native v27 |
++| `02-openpgl` | OpenPGL v0.7.0 into `../openpgl-install`, dylibs symlinked into the env |
++| `03-cycles` | Cycles static libs (CPU, deep output, OpenSubdiv, path guiding) |
++| `04-natron` | configure + build `build-mac/App/Natron.app` |
++| `05-plugins` | openfx-io + openfx-misc, as `.ofx.bundle` |
++| `06-bundle` | OCIO configs, `tools/macos-bundle.py`, `tools/macos-dmg.sh` |
++
++## Layout
++
++The scripts expect the Natron checkout and its sibling builds to share a parent
++directory (`../cycles`, `../openfx-io`, `../openfx-misc`, `../wgpu`,
++`../openpgl-install`).  That is how the verified tree was laid out.  Override
++with `NATRON_ROOT=/some/other/dir`.
++
++## Configuration
++
++`config.sh` is the only file to edit: job count, feature switches
++(`WITH_CYCLES`, `WITH_FASTVOLUME`, `WITH_OPENPGL`), deployment target and the
++pinned refs.
++
++## Things that are easy to get wrong
++
++- **`WITH_CYCLES_DEVICE_METAL=OFF` is not optional.** The fork's deep port adds
++  `uint64_t deep_sample_counts_ptr` to the kernel struct and the Metal backend
++  fails on `MTLDataType_uint64_t`.  It would not help anyway: `CyclesRenderer`
++  selects devices with `DEVICE_MASK_CUDA` only, so there is no Metal path to
++  reach.  macOS Cycles is CPU.
++- **14.0 deployment target everywhere.** A bundle that mixes 26.0 dylibs looks
++  fine on the build machine and dies on anything older.  Verify with
++  `otool -l` over `Contents/Frameworks`.
++- **openfx-misc is a fork branch.** Its macOS link fixes
++  (`-Wl,-exported_symbols_list`, dropping `-bundle` for CImg) are not upstream.
++- **Rebuilding with Cycles after a non-Cycles configure** needs the AUTOMOC
++  cache cleared or the new `Engine/Dev/Cycles/*.cpp` fail on missing
++  `moc_CyclesRender*.cpp` — `04-natron.sh` does this automatically.
++- **Timing:** Cycles is the long phase (~40–60 min on 4 cores), Natron ~20 min,
++  OpenPGL ~5 min.
+diff --git a/tools/mac-build/build-all.sh b/tools/mac-build/build-all.sh
+new file mode 100755
+index 000000000..848abc964
+--- /dev/null
++++ b/tools/mac-build/build-all.sh
+@@ -0,0 +1,23 @@
++#!/usr/bin/env bash
++# Run every phase in order.  Edit config.sh first.
++#   ./build-all.sh            # everything, into dist/Natron.app + dist/Natron.dmg
++#   JOBS=4 ./build-all.sh     # fewer compile jobs
++set -euo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++source "$HERE/config.sh"
++
++PHASES=(00-deps 01-sources 02-openpgl 03-cycles 04-natron 05-plugins 06-bundle)
++mkdir -p "$HERE/logs"
++START=$(date +%s)
++for ph in "${PHASES[@]}"; do
++  printf '\n\033[1;35m==================== %s ====================\033[0m\n' "$ph"
++  if ! bash "$HERE/$ph.sh" 2>&1 | tee "$HERE/logs/$ph.log"; then
++    printf '\n\033[1;31mFAILED at %s — see %s/logs/%s.log. Phases are idempotent: fix and re-run ./%s.sh or ./build-all.sh.\033[0m\n' \
++      "$ph" "$HERE" "$ph" "$ph"
++    exit 1
++  fi
++done
++printf '\n\033[1;32mALL PHASES COMPLETE in %ss\033[0m\n' "$(( $(date +%s) - START ))"
++echo "Bundle:  $DIST_DIR/Natron.app"
++echo "Disk image: $DIST_DIR/Natron.dmg"
++echo "Launch:  open $DIST_DIR/Natron.app    (self-contained; no env vars, no /Library/OFX)"
+diff --git a/tools/mac-build/config.sh b/tools/mac-build/config.sh
+new file mode 100755
+index 000000000..5607fc7f6
+--- /dev/null
++++ b/tools/mac-build/config.sh
+@@ -0,0 +1,52 @@
++# =====================================================================
++# mac-build — configuration.  EDIT THIS FILE, then run ./build-all.sh
++# (macOS 14+, Xcode command line tools, Miniforge3 for your CPU)
++# =====================================================================
++
++_CFG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++# The Natron checkout this script lives in, and the directory holding its
++# sibling builds (cycles/, openfx-io/, openfx-misc/, openpgl/, wgpu/, ...).
++# Override NATRON_ROOT if your dependencies live somewhere else.
++NATRON_DIR="${NATRON_DIR:-$(cd "$_CFG_DIR/../.." && pwd)}"
++NATRON_ROOT="${NATRON_ROOT:-$(cd "$NATRON_DIR/.." && pwd)}"
++
++BUILD_DIR="${BUILD_DIR:-$NATRON_DIR/build-mac}"
++DIST_DIR="${DIST_DIR:-$NATRON_DIR/dist}"
++
++MINIFORGE="${MINIFORGE:-$HOME/miniforge3}"
++CONDA_ENV_NAME="${CONDA_ENV_NAME:-natron}"
++CONDA_ENV="$MINIFORGE/envs/$CONDA_ENV_NAME"
++
++# One floor for every component, so a single bundle runs on macOS 14/15/26.
++# Do not raise it per-component: the bundler and the release notes assume 14.0.
++DEPLOYMENT_TARGET="${DEPLOYMENT_TARGET:-14.0}"
++
++# What goes into the app.  None of it needs a GPU toolchain: Natron's
++# CyclesRenderer selects devices with DEVICE_MASK_CUDA only, so the macOS
++# build is CPU Cycles regardless.
++WITH_CYCLES=1         # CyclesRender: CPU path tracing + deep + OpenSubdiv + guiding
++WITH_FASTVOLUME=1     # SplatRender, FastVolumeRender, LensDefocus GPU (wgpu/Metal)
++WITH_OPENPGL=1        # Cycles path guiding (phase 02 builds the library)
++
++CYCLES_DIR="$NATRON_ROOT/cycles"
++CYCLES_BUILD_DIR="$CYCLES_DIR/build"
++OPENPGL_PREFIX="$NATRON_ROOT/openpgl-install"
++WGPU_DIR="$NATRON_ROOT/wgpu"
++OPENFX_IO_DIR="$NATRON_ROOT/openfx-io"
++OPENFX_MISC_DIR="$NATRON_ROOT/openfx-misc"
++
++JOBS="${JOBS:-auto}"             # "auto" = sysctl -n hw.ncpu
++NATRON_JOBS="${NATRON_JOBS:-}"   # empty = JOBS, capped at 8 (moc/autogen race)
++
++# ---- Source refs -----------------------------------------------------
++# The macOS work lives on branches, not tags — see patches/macos/README.md.
++CYCLES_REPO="https://github.com/alejandroua/cycles.git"
++CYCLES_REF="macos-debug"          # 5e561ff: NanoVDB 32.x fix + NATRON_*_DEBUG reports
++OPENFX_MISC_REPO="https://github.com/alejandroua/openfx-misc.git"
++OPENFX_MISC_REF="macos"           # 2f0629fc: -Wl,-exported_symbols_list, no -bundle
++OPENFX_IO_REPO="https://github.com/NatronGitHub/openfx-io.git"
++OPENFX_IO_REF="407918b0ae12e1644c9b789f80a5a2aae2d322a6"
++OPENPGL_VERSION="v0.7.0"
++WGPU_VERSION="v27.0.4.0"
++ALEMBIC_VERSION="1.8.8"
++OCIO_CONFIGS_TAG="Natron-v2.4"
+diff --git a/tools/mac-build/environment-macos.yml b/tools/mac-build/environment-macos.yml
+new file mode 100644
+index 000000000..4c63a566b
+--- /dev/null
++++ b/tools/mac-build/environment-macos.yml
+@@ -0,0 +1,54 @@
++# macOS build environment for the Natron 3D fork (Niik-l/Natron, branch mac-port).
++#
++#   conda env create -f tools/mac-build/environment-macos.yml
++#
++# Works for osx-64 and osx-arm64 (every package ships both).  This is the
++# requested-package list, not a full lock: conda resolves the versions.  The
++# tree that was verified shipped Qt 6.12.1, PySide6 6.12.1, Python 3.12.14,
++# OpenImageIO 3.2, OpenColorIO 2.6, OpenEXR 3.5, OpenVDB 14, TBB 2023.2,
++# Embree 4.4, OpenImageDenoise 2.5, OpenSubdiv 3.7.
++name: natron
++channels:
++  - conda-forge
++dependencies:
++  - python=3.12
++  - cmake
++  - ninja
++  - pkg-config
++  # Qt 6 + Python binding (shiboken/PySide6 are linked statically into the app,
++  # but libshiboken imports PySide6.QtCore at startup, so it must be importable)
++  - qt6-main
++  - pyside6
++  - qtpy
++  # image / colour / video
++  - openimageio
++  - opencolorio
++  - openexr
++  - imath
++  - libpng
++  - libtiff
++  - libjpeg-turbo
++  - libraw
++  - ffmpeg
++  - libdeflate
++  - zlib
++  # core build dependencies
++  - libboost
++  - libboost-devel          # ships the CMake configs; plain libboost has none
++  - fmt
++  - expat
++  - cairo
++  - freetype
++  - glew
++  # Cycles / FastVolumeRender / SplatRender
++  - openvdb
++  - embree
++  - openimagedenoise
++  - nanovdb-dev
++  - tbb-devel
++  - libopensubdiv           # Cycles OpenSubdiv (3.7)
++  - pugixml
++# Deliberately absent:
++#  * "alembic" on conda-forge is the Python SQLAlchemy migration tool, not the
++#    C++ library — 00-deps.sh builds C++ Alembic 1.8.8 from source.
++#  * openpgl is not packaged for conda — 02-openpgl.sh builds v0.7.0 from source.
+diff --git a/tools/mac-build/lib.sh b/tools/mac-build/lib.sh
+new file mode 100755
+index 000000000..5496bd609
+--- /dev/null
++++ b/tools/mac-build/lib.sh
+@@ -0,0 +1,49 @@
++# Shared helpers, sourced by every phase script.  Not run directly.
++
++log()  { printf '\n\033[1;36m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*"; }
++ok()   { printf '\033[1;32m  OK  %s\033[0m\n' "$*"; }
++warn() { printf '\033[1;33m  !!  %s\033[0m\n' "$*" >&2; }
++die()  { printf '\033[1;31m  XX  %s\033[0m\n' "$*" >&2; exit 1; }
++
++jobs_n() {
++  if [ "${JOBS:-auto}" = "auto" ]; then sysctl -n hw.ncpu; else printf '%s' "$JOBS"; fi
++}
++natron_jobs_n() {
++  local j; j="$(jobs_n)"
++  if [ -n "${NATRON_JOBS:-}" ]; then printf '%s' "$NATRON_JOBS"
++  elif [ "$j" -gt 8 ]; then printf '8'     # cap moc/autogen race exposure
++  else printf '%s' "$j"; fi
++}
++
++require_macos() {
++  [ "$(uname -s)" = "Darwin" ] || die "mac-build runs on macOS only"
++  xcrun --find clang >/dev/null 2>&1 || die "Xcode command line tools missing — run: xcode-select --install"
++}
++
++# The conda env supplies every library; keep it first on PATH and tell CMake.
++use_env() {
++  export PATH="$CONDA_ENV/bin:$PATH"
++  export PKG_CONFIG_PATH="$CONDA_ENV/lib/pkgconfig"
++  export CMAKE_PREFIX_PATH="$CONDA_ENV"
++  export MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
++  export CC="$(xcrun --find clang)"
++  export CXX="$(xcrun --find clang++)"
++  export QT_API=pyside6              # helps qtpy pick the Qt6 binding
++}
++
++# clone_at <url> <ref> <dir> — shallow clone/update of a branch, tag or full sha.
++# Idempotent: a re-run re-fetches the same ref and detaches at it.
++clone_at() {
++  local url="$1" ref="$2" dir="$3"
++  if [ -d "$dir/.git" ]; then
++    log "updating $(basename "$dir") ($ref)"
++    git -C "$dir" fetch --depth 1 origin "$ref" || die "cannot fetch $ref from $url"
++  else
++    log "cloning $(basename "$dir") ($ref)"
++    git init -q "$dir"
++    git -C "$dir" remote add origin "$url"
++    git -C "$dir" fetch --depth 1 origin "$ref" || die "cannot fetch $ref from $url"
++  fi
++  git -C "$dir" checkout -q --detach FETCH_HEAD
++  ok "$(basename "$dir") @ $(git -C "$dir" rev-parse --short HEAD)"
++}
+-- 
+2.48.1.windows.1
+
