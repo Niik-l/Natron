@@ -1,0 +1,361 @@
+From 1f432601729db6205413686a8d7c88b5a80925e5 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Sat, 5 Dec 2026 06:37:01 -0800
+Subject: [PATCH 05/47] docs: macOS build notes (wgpu/SplatRender) and session
+ status
+
+---
+ BUILDING.md          |  11 ++
+ STATUS_2026-12-04.md | 318 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 329 insertions(+)
+ create mode 100644 STATUS_2026-12-04.md
+
+diff --git a/BUILDING.md b/BUILDING.md
+index 4b54e020c..4ef94a8f5 100644
+--- a/BUILDING.md
++++ b/BUILDING.md
+@@ -222,6 +222,17 @@ You should see output ending with:
+ > headers this node was developed against (other v27 releases differ). Keep the headers and
+ > the library from the same release.
+ 
++> **macOS:** use `wgpu-macos-<arch>-release.zip` from the same v27.0.4.0 release.
++> `Engine/CMakeLists.txt` links `libwgpu_native.dylib` (its install name is
++> `@rpath/libwgpu_native.dylib`), adds an `@loader_path` rpath, and the App /
++> Renderer CMakeLists copy the dylib next to `Natron` and `NatronRenderer` after
++> linking, so nothing has to be deployed by hand. Point `-DNATRON_WGPU_DIR` at the
++> extracted zip (it contains `include/webgpu/{webgpu,wgpu}.h` and
++> `lib/libwgpu_native.dylib`). Verified 2026-12-05 on x86_64 macOS 26.7 with
++> `ReadSplats -> SplatRender -> Write` (Metal backend, 932k splats, 1080p in ~3 s).
++> `opensubdiv`/OpenPGL are unrelated; OpenVDB comes from Cycles when
++> `NATRON_CYCLES=ON`, otherwise the block links the system `openvdb`.
++>
+ > **Linux:** `Engine/CMakeLists.txt` links the release's **static** `libwgpu_native.a`
+ > instead of the DLL (the release's `libwgpu_native.so` has no SONAME, so linking it would
+ > bake the build path into Natron). wgpu is then compiled into Natron — nothing extra to
+diff --git a/STATUS_2026-12-04.md b/STATUS_2026-12-04.md
+new file mode 100644
+index 000000000..d641e80b9
+--- /dev/null
++++ b/STATUS_2026-12-04.md
+@@ -0,0 +1,318 @@
++# Natron 3D on macOS VM — session status (2026-12-04)
++
++Handoff for the next session. Deep technical details live in the skill
++`~/.agents/skills/natron-mac-port/SKILL.md`; this file is the project status.
++
++## Environment
++
++| Item | Value |
++|---|---|
++| Host | Windows, WSM v0.2.3, QEMU/Reims vGPU |
++| Guest | macOS 26.7.3, x86_64, 4 vCPU / 5 GB |
++| SSH | `ssh -p 2222 wsm@127.0.0.1` (key `C:\Users\Alejandro\.ssh\wsm_ed25519`) |
++| Guest user | `wsm` / `Xh2sEYSPsgMsbH25cWwz` (local VM only) |
++| Natron source | `~/natron` @ `RB-2.6` `8b19f59` |
++| Build dir | `~/natron/build-mac` (Ninja, RelWithDebInfo) |
++| Conda env | `~/miniforge3/envs/natron` |
++| OFX I/O | `~/openfx-io/build/Plugins/IO.ofx.bundle` |
++| Cycles | `~/cycles/build` (Niik-l `feature/cycles-deep`, CPU) |
++| OCIO config | `~/natron/build-mac/Resources/OpenColorIO-Configs/natron/config.ocio` |
++| Models | `~/Models` |
++
++## Achieved today
++
++### Render engine
++- **2D headless validation**: built-in `Read → Write` renders a 1920×1080 PNG.
++- **3D ScanlineRender validation**: `Cube3D + Light3D → Scene3D → ScanlineRender ← Camera3D → Write`
++  renders a shaded cube.
++- **Cycles built and validated**: Niik-l `feature/cycles-deep` standalone, CPU;
++  `Cube3D → Scene3D → CyclesRender ← Camera3D` renders a path-traced cube.
++  Needed: `WITH_CYCLES_DEVICE_METAL=OFF`, `WITH_CYCLES_OPENSUBDIV=OFF`,
++  NanoVDB `size()→bufferSize()` patch, conda `nanovdb-dev`/`tbb-devel`,
++  `App/CMakeLists.txt` TBB/optional-lib fixes, AUTOMOC cache clear.
++
++### GUI viewers on macOS core profile
++macOS has no compatibility profile above 2.1; all GL had to move to a 4.1 core
++context and a fixed-function emulation layer.
++
++- **`Gui/GLCompat.{h,cpp}`**: emulates matrices, immediate mode (incl. `GL_QUADS`
++  and **`GL_POLYGON`**), client arrays/VBOs, textures, alpha test, line stipple;
++  state and GL objects are **per `QOpenGLContext`** (each QOpenGLWidget gets an
++  unshared context).
++- **3D viewport** (`Gui/Viewport3D.cpp`): per-widget core QSurfaceFormat, ported
++  mesh/particle shaders, `GLCompat::reset()`, repaint on `resizeGL`/`showEvent`.
++- **2D viewer** (`Gui/ViewerGL.cpp` **and** `Gui/ViewerGLPrivate.cpp`):
++  `GLCompat` in both files, `vertRGB`/`fragRGB`/`blackFrag` ported to
++  `#version 410 core`, OCIO shader switched to `GPU_LANGUAGE_GLSL_4_0`,
++  PBO ARB calls aliased to core, queued `renderCurrentFrame()` after the core
++  context is created.
++- **Global `QSurfaceFormat` core 4.1** in `App/NatronApp_main.cpp` before
++  `QApplication`: without it Qt could not share/composite the 3D FBO
++  (`Could not create NSOpenGLContext with shared context`) and the viewport was
++  black on screen even though its FBO rendered.
++- **Startup GL check** (`Engine/AppManagerPrivate.cpp`) treats GL ≥ 3.2 core as
++  satisfying the legacy ARB VBO/PBO/FBO/VAO/texture-float requirements.
++
++Verified with Windows-side screen captures: 3D viewport shows the glTF village;
++2D viewer shows an 8-bit PNG, a float EXR, and the user's Cycles render.
++
++### Host/VM usability
++- **WSM window keyboard focus fixed**: the QEMU window is created with
++  `WS_EX_NOACTIVATE`/`WS_EX_TRANSPARENT`; `fix-vm-focus.ps1` clears them.
++  Must be re-run after the VM window is recreated.
++- **Dock** auto-hide turned off.
++- **Command key**: Caps Lock and Right Ctrl mapped to Command (HID level,
++  LaunchAgent).
++- **Launching**: env vars set for the GUI session via `launchctl setenv`; Natron
++  added to the Dock.
++- **Model transfer**: `send-to-mac.ps1` (SCP) and a WinSCP `.ppk`.
++- **Password** recovered from `E:\WSM\WSM\runtime\config\guest\password`.
++
++### Skill
++`natron-mac-port` updated and pushed:
++`62cbd3c` 2D+3D render validation, `e4534a7` Cycles, `68682ad` 3D viewport,
++`b337a23` WSM focus/keys, `69994dc` 2D viewer core profile.
++
++## Outstanding / next steps
++
++1. **Cycles scene output is overexposed/white** in the user's `test.ntp`
++   because Camera3D1 sits at `Z=-0.2`, `rotateX 180` (inside/behind the model).
++   Fix the camera/lighting; this is content, not a renderer failure.
++2. **Histogram panel**: `Gui/Shaders.cpp` `histogram*` shaders are still GLSL 1.20;
++   port them to `#version 410 core` if the Histogram is used.
++3. **SplatRender/FastVolumeRender** (and GPU LensDefocus) remain off: gated by
++   `NATRON_FASTVOLUME`, which needs **wgpu-native** (v27.0.4.0 has a
++   `wgpu-macos-x86_64-release.zip`; the VM reports Metal 3). Requires a macOS
++   branch in `Engine/CMakeLists.txt`. ReadSplats → ScanlineRender already gives
++   a point preview.
++4. **Viewport framing**: the orbit camera starts inside large models (village
++   fills the view). Add a "frame all / fit scene" action or auto-fit on load.
++5. **File dialog**: default changed from `/` to home to avoid `QFileSystemModel`
++   root churn; confirm the flicker is gone.
++6. **WSM focus**: optionally install a logon watcher running
++   `fix-vm-focus.ps1 -Watch`.
++7. **Diagnostics to trim**: `[VP3D]`/`[GLCOMPAT]`/`[VGL]` prints (the latter two
++   gated by `NATRON_DEBUG_GLCOMPAT`) and the `NATRON_OPEN_3D_VIEWPORT` test hook
++   in `Gui.cpp` (adds test nodes, closes 2D viewers, grabs FBO). Dormant in
++   normal launches; remove before shipping.
++8. **Cycles depth**: AOVs, deep EXR, denoise, motion blur, DOF not exercised.
++9. **Packaging**: bare `.app`, env vars required; no self-contained bundle yet.
++10. **Phase B (arm64)**: not started (GitHub Actions `macos-14/15` or rented
++    Apple Silicon).
++
++## How to resume
++
++- Quit Natron, click the **Natron icon in the Dock** (env already set in the GUI
++  session), or double-click `~/Natron-Dev.command`.
++- If the VM window was restarted: on Windows run
++  `& "$env:USERPROFILE\fix-vm-focus.ps1"`.
++- Send models: `& "$env:USERPROFILE\send-to-mac.ps1" "C:\path\to\model.glb"`.
++- Headless render test (guest):
++  ```sh
++  E=$HOME/miniforge3/envs/natron
++  export OFX_PLUGIN_PATH=$HOME/openfx-io/build/Plugins
++  export NATRON_PLUGIN_PATH=$HOME/natron/build-mac/Plugins
++  export DYLD_LIBRARY_PATH=$E/lib
++  export OCIO=$HOME/natron/build-mac/Resources/OpenColorIO-Configs/natron/config.ocio
++  $HOME/natron/build-mac/Renderer/NatronRenderer -t /tmp/t3d_cam2.py
++  ```
++
++## Modified files (guest working tree, uncommitted)
++
++`Gui/GLCompat.{h,cpp}`, `Gui/Viewport3D.cpp`, `Gui/Viewport3DTab.{h,cpp}`,
++`Gui/ViewerGL.cpp`, `Gui/ViewerGLPrivate.cpp`, `Gui/Shaders.cpp`,
++`Gui/Gui.cpp` (hook), `Gui/SequenceFileDialog.cpp`,
++`Engine/AppManagerPrivate.cpp`, `Engine/GPUContextPool.cpp`,
++`Engine/OSGLContext_mac.cpp`, `Engine/Settings.cpp`, `Engine/OfxEffectInstance.cpp`
++(debug prints later removed), `Engine/Dev/Scene3D/ScanlineRender.cpp` (debug
++prints later removed), `App/CMakeLists.txt`, `App/NatronApp_main.cpp`,
++Cycles/Alembic guards in `Engine/Dev/{Cycles,Scene3D}/*`.
++
++## 2026-12-05 — SplatRender (3DGS) on macOS
++
++`SplatRender` now builds and renders on macOS via wgpu-native's Metal backend.
++
++- **wgpu-native v27.0.4.0** (`wgpu-macos-x86_64-release.zip`) in `~/wgpu`
++  (`webgpu.h`, `wgpu.h`, `lib/libwgpu_native.{dylib,a}`).
++- **CMake**: `Engine/CMakeLists.txt` gained an `elseif(APPLE)` branch (link the
++  dylib + `-rpath,@loader_path`), include dirs accept the release layout;
++  `App/` and `Renderer/` copy the dylib next to the executables POST_BUILD.
++  Configure: `-DNATRON_FASTVOLUME=ON -DNATRON_WGPU_DIR=$HOME/wgpu`.
++  No changes needed in `Engine/Dev/FastVolume/*` or `DefocusGpu.cpp`.
++- **Auto-frame fix** in `Engine/Dev/FastVolume/SplatRender.cpp`: the no-camera
++  branch stood at `1.5 * radius` from the bbox centre, putting the eye inside the
++  cloud; now it fits the bounding sphere
++  (`tz = c.z + radius * (1 + 1/tan(min(hFov,vFov)/2))`).
++- **Verified** headless: `ReadSplats → SplatRender → Write`, `racoonfamily.spz`
++  (932,560 splats, SH 3), 1920×1080 in ~3 s. `FastVolumeRender` also builds and
++  registers (render untested); `DEFOCUS_HAVE_WGPU` is on.
++- Renderer Python NOTE: `-t` scripts have globals `app`/`app1`
++  (`NatronEngine.App`); `NatronEngine.natron` has no `createNode`. ReadSplats'
++  file knob is `filePath`.
++
++## 2026-12-05 (later) — Histogram panel, FastVolumeRender, VR
++
++### Histogram panel (core profile)
++- All `histogram*` shaders in `Gui/Shaders.cpp` ported to `#version 410 core`
++  (`layout(location=0) in`, `texture()` on `sampler2DRect`, `out vec4 fragColor`);
++  new `histogramMaximum_vert` (attribute-less full-screen quad from
++  `gl_VertexID`). The max-reduction program previously had only a fragment stage
++  and was fed by `glBegin(GL_POLYGON)`.
++- `Gui/Histogram.cpp` includes `Gui/GLCompat.h` (with the real-API `#undef`s) and
++  calls `GLCompat::reset()` in `initializeGL`; `GLCompat` gained glVertex2d/2i,
++  glColor3d, glTexCoord2i.
++- **Bug fixed:** `GLProtectMatrix` uses the real `glMatrixMode` (no-op in core),
++  so `glOrtho` landed on the modelview and the panel drew in the top-right
++  quarter. Now `paintGL` selects the stacks explicitly.
++- NB: CMake does not define `NATRON_HISTOGRAM_USING_OPENGL`, so the panel uses
++  the CPU histogram; the shaders are ported for the GPU path but unused today.
++- Verification hook: `NATRON_GRAB_HISTOGRAM=1` in `Gui/Gui.cpp` opens a histogram
++  tab, loads an image and saves `grabFramebuffer()` to `/tmp/hist_N.png`.
++
++### FastVolumeRender
++Renders on macOS (wgpu/Metal):
++`Volume3D (or ReadVDB) + Light3D -> Scene3D -> FastVolumeRender <- Camera3D -> Write`.
++Needs a Light3D in the scene (zero lights = unlit black by design). Watch the
++scale: a 40-voxel VDB sphere is 80 units across (camera z=6 is inside it), and
++Volume3D needs ~z=8..12 with a 50 mm gate.
++
++### VR nodes
++Never compiled out: `VRBlur`, `VRSharpen`, `VRGlow`, `VRViewer` are registered and
++render. Headless test (size 25 / amount 3) produced three distinct images.
++VR lenses were therefore never a "maybe".
++
++## 2026-12-05 (evening) — openfx-misc, histogram, VRViewer, wgpu limits
++
++### "Missing" basic nodes = openfx-misc
++Grade/Merge/Blur/ColorCorrect/Transform are NOT Natron built-ins; they are the
++openfx-misc OFX bundle. Built it on the guest (pinned `0abd46b`):
++- `-DCMAKE_POLICY_VERSION_MINIMUM=3.5`, `-DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=TRUE`
++- CMakeLists.txt: `-exported_symbols_list` -> `-Wl,-exported_symbols_list`;
++  drop `-bundle` on the CImg target (conflicts with CMake's `-dynamiclib`)
++- wrap as `Misc.ofx.bundle` / `CImg.ofx.bundle` (Contents/MacOS + Info.plist)
++Result: plugin IDs 120 -> 288, `net.sf.openfx.GradePlugin` + `MergePlugin` load,
++`Read -> Grade -> Write` renders. `~/Natron-Dev.command` exports both plugin dirs.
++
++### Histogram only shows the grid
++Root cause: with GPU rendering on, `ViewerGL::getLastRenderedImageByMipmapLevel`
++returns null (CPU tiles are never stored), so the histogram has no image.
++Workaround (verified): Settings > GPU > OpenGL Rendering = Disabled.
++CMake does not define NATRON_HISTOGRAM_USING_OPENGL, so the GL shaders are unused.
++
++### VRViewer
++Ported `Gui/ViewportVR.cpp` to core profile (410, aPos quad via GLCompat,
++texture(), reset(), matrix modes, glViewport). Shader compiles, slot texture
++uploads, but the pano still draws as the clear colour (a constant-red fragment
++test draws nothing either). Open.
++
++### wgpu limits
++SplatRender at 1080p/932k splats logs "needs larger GPU buffers than this GPU
++allows; rendered on the CPU" (conservative default limits) — correct picture,
++CPU fallback.
++
++### LensDefocus
++`device=1` = GPU, but the SplatRender-depth test gave byte-identical GPU/CPU
++output and no wgpu init, so the scatter path was not exercised.
++
++## 2026-12-05 (night) — histogram + VRViewer FIXED, plugins in the default path
++
++### Root cause of both blank widgets: GLCompat was missing scalar entry points
++`Gui/GLCompat.h` lacked `glVertex2d`, `glVertex2i`, `glColor3d`, `glTexCoord2i`.
++The histogram's scale/bars (24x `glVertex2d`) and the VR pano quad used them, so
++those calls hit the real GL function (no-op in core) while only `glVertex2f`
++calls (grid, missing-image X) drew. Symptom: `GLCompat::end()` logged
++`mode=0x7 verts=0` for the VR quad. Added the wrappers + macros.
++Verified: histogram draws the real bars (image=0x7fae…), VRViewer shows the pano.
++
++### Histogram + GPU rendering
++`Settings::isOpenGLRenderingEnabled()` on macOS now returns true only for an
++explicit "Enabled"; the default "Disabled If Background" acts as Disabled (as it
++already did on Windows, where the knob is secret). That gives the histogram its
++CPU image out of the box. Opting into GPU rendering blanks the histogram again.
++
++### openfx-misc in the default OFX path
++`/Library/OFX/Plugins` now symlinks IO.ofx.bundle, Misc.ofx.bundle,
++CImg.ofx.bundle, so every launch (Dock, Finder, launcher) sees 288 plugins -
++`net.sf.openfx.GradePlugin` etc. No env var needed.
++
++## 2026-12-05 (late) — file-dialog hang fixed, Read-splat message, GUI plugin count
++
++### The "crash" was a hang in the Read file dialog
++macOS hang report `Natron_2026-12-05-052620_iMac.hang`:
++`NodeGraph::keyPressEvent -> createNode -> Node::load -> ReadNode::onEffectCreated
++-> openImageFileDialog -> SequenceFileDialog::~SequenceFileDialog ->
++FileSystemModel::~FileSystemModel -> FileGathererThread::~FileGathererThread ->
++quitGatherer -> abortGathering -> QWaitCondition::wait` (46 s unresponsive).
++The gatherer only checks for abort between directory entries, so a big/slow
++directory keeps `abortGathering()` waiting forever while the dialog is being
++destroyed. Fixed in `Engine/FileSystemModel.cpp`: both waits are now bounded
++(5 s, `QDeadlineTimer`), and `quitGatherer()` terminates the thread after the
++timeout instead of blocking the GUI.
++
++### Read on an .spz
++`fr.inria.built-in.Read` has no decoder for splat files (ReadSplats is the node).
++The error is correct; the message now adds "This is a 3D Gaussian splat scene:
++use the ReadSplats node (Image/3D menu or the Node Graph tab menu), not Read."
++
++### GUI plugin list
++Hook-dumped from the running GUI: **290 plugin IDs, Grade registered** (with the
++bundles in `/Library/OFX/Plugins`, no env vars). Grade lives under
++**Image -> Color -> Grade** (or the All Nodes tab).
++
++## 2026-12-05 (night) — Cycles deep verified on macOS
++
++Wiring: `Cube3D + Light3D -> Scene3D -> CyclesRender(1) <- Camera3D(2)`,
++`deepOutput` on, max samples 8, layers 1.
++
++```
++[CyclesDeep] published 506944 deep samples (960x540)
++[CyclesDeep] deep EXR written: /tmp/cycles_deep.exr (506944 samples)
++```
++
++- oiiotool: 1920x1080, 6 channel, deep half openexr, R G B A Z ZBack, zips.
++- `DeepRead -> DeepFlatten -> Write` reproduces the beauty exactly.
++- **CyclesRender inputs are 0=bg, 1=obj/scn, 2=cam** (not scene/camera) — with the
++  scene on input 0 you get a white frame and 0 deep samples. That was the whole
++  "0 samples" mystery, not the kernel.
++- Headless deep write: `deepExrPath` + trigger `deepWriteExr`; `app.render()` only
++  accepts image writers (DeepWrite gives "Invalid write node").
++- Added `film->device_update()` after setting the deep flags in CyclesRenderer so
++  the kernel film block definitely sees `use_deep_output = true`.
++- `NATRON_DEEP_DEBUG=1` prints `[DEEPC]/[DEEPD]` from the cycles deep driver.
++- deepLayers 2 on a lone cube: 0 hidden-layer samples (nothing behind it) — correct.
++
++## 2026-12-05 (late) — Cycles OpenSubdiv + OpenPGL verified
++
++- OpenSubdiv 3.7 from conda (`libopensubdiv`): libosdCPU/libosdGPU + CMake config.
++  Cycles reconfigured with `-DWITH_CYCLES_OPENSUBDIV=ON`; Natron's App/CMakeLists
++  now finds and links osdCPU/osdGPU.
++- OpenPGL v0.7.0 built from source into `~/openpgl-install` (TBB from the env,
++  `-DCMAKE_POLICY_VERSION_MINIMUM=3.5`), config at
++  `lib/cmake/openpgl-0.7.0/` -> `-Dopenpgl_DIR=...`. Dylibs symlinked into the
++  conda env lib so Natron's find_library + rpath work.
++- Path guiding default is OFF in Cycles; `CyclesRenderer` now calls
++  `scene->integrator->set_use_guiding(true)`.
++- Kernel defines: WITH_OPENSUBDIV, WITH_PATH_GUIDING, PATH_GUIDING_LEVEL=5.
++- otool -L: libosdCPU.3.7.0.dylib, libosdGPU.3.7.0.dylib, libopenpgl.0.dylib.
++- NATRON_GUIDING_DEBUG=1 prints "[GUIDE] use_guiding=1 (guiding lib compiled in)".
++- Subdivision check: Cube3D subdivide + Catmull-Clark + dicing 1 + level 6 renders
++  a rounded cube (339 KB vs 289 KB flat).
++
++## 2026-12-05 (late) — distribution requirements + Cycles GPU re-scoped
++
++### Distribution (.app) — not started, checklist added to the skill
++- Deployment target must match on Natron / Cycles / OpenPGL / openfx-io /
++  openfx-misc. Current stamps: NatronRenderer 26.0, libopenpgl 26.0 (SDK default),
++  Cycles + openfx-io 14.0, conda osdCPU/TBB 11.0. A 26.0 dylib inside a bundle
++  claiming 14.0 dies at launch on macOS 14-25 ("built for newer macOS version").
++- Ship the OFX bundles inside `Contents/PlugIns/OFX` instead of `/Library/OFX/Plugins`.
++- Ship Resources/OCIO/fonts and set the env from `@executable_path`.
++- Copy conda dylibs (osdCPU/osdGPU/openpgl/tbb/OIIO/OCIO) to `Contents/Frameworks`,
++  rewrite install names to `@rpath`.
++- Sign every nested dylib + notarize/stable.
++
++### Cycles GPU re-scoped
++Natron's CyclesRenderer only selects `ccl::DEVICE_MASK_CUDA` — there is no
++Metal/HIP/oneAPI path, so "Cycles Metal" was never a macOS feature to restore.
++Windows can build WITH_CUDA (documented in win-build). Author is not confident GPU
++Cycles works on Windows/Linux either, so the item is "unverified platform-wide".
+-- 
+2.48.1.windows.1
+

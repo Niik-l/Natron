@@ -1,0 +1,38 @@
+From afd0f83dcd46844d3f736379c49e58c350259955 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 05:54:14 -0800
+Subject: [PATCH 20/47] fix: folder navigation in the sequence file dialog on
+ Qt6
+
+QComboBox::activated(const QString&) was removed in Qt6, so the connect in
+SequenceFileDialog always failed:
+
+  QObject::connect: No such signal Natron::FileDialogComboBox::activated(QString)
+
+Choosing a folder in the "Look in" combo therefore only changed the label: the
+listing kept showing the previous directory and the path field disagreed with
+it.  That desync is the likely trigger for the crash seen when changing folders
+in a Read node.  Connect textActivated(QString) instead, which is the Qt 6
+replacement; the slot already re-reads the combo index, so no other change is
+needed.
+---
+ Gui/SequenceFileDialog.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/Gui/SequenceFileDialog.cpp b/Gui/SequenceFileDialog.cpp
+index ce0031674..43252abe1 100644
+--- a/Gui/SequenceFileDialog.cpp
++++ b/Gui/SequenceFileDialog.cpp
+@@ -238,7 +238,8 @@ SequenceFileDialog::SequenceFileDialog( QWidget* parent, // necessary to transmi
+     _lookInCombobox = new FileDialogComboBox(this, _buttonsWidget);
+     _lookInCombobox->setMinimumWidth(200);
+     _buttonsLayout->addWidget(_lookInCombobox);
+-    QObject::connect( _lookInCombobox, SIGNAL(activated(QString)), this, SLOT(onLookingComboboxChanged(QString)) );
++    // Qt 6 removed QComboBox::activated(const QString&); textActivated is its replacement.
++    QObject::connect( _lookInCombobox, SIGNAL(textActivated(QString)), this, SLOT(onLookingComboboxChanged(QString)) );
+     _lookInCombobox->setInsertPolicy(QComboBox::NoInsert);
+     _lookInCombobox->setDuplicatesEnabled(false);
+ 
+-- 
+2.48.1.windows.1
+

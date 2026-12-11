@@ -1,0 +1,125 @@
+From 3d692e75ba9f911e63a55f25631e0df541bee9c1 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Sat, 5 Dec 2026 06:37:01 -0800
+Subject: [PATCH 03/47] macos: wgpu-native Metal (SplatRender/FastVolume),
+ Cycles deep + guiding
+
+- Engine/CMakeLists: Apple branch links libwgpu_native.dylib with an
+  @loader_path rpath; App/Renderer copy the dylib next to the binaries.
+- SplatRender: camera-less auto-frame fits the bounding sphere instead of
+  standing 1.5 radii away (it used to be inside the cloud).
+- CyclesRenderer: refresh the film block after enabling deep output so the
+  kernel sees use_deep_output; enable path guiding (Cycles defaults it off).
+- DefocusGpu: NATRON_DEFOCUS_DEBUG adapter report.
+---
+ Engine/Dev/Cycles/CyclesRenderer.cpp  | 21 +++++++++++++++++++++
+ Engine/Dev/FastVolume/SplatRender.cpp |  7 ++++++-
+ Engine/Dev/PostFX/DefocusGpu.cpp      |  5 +++++
+ Renderer/CMakeLists.txt               |  7 +++++++
+ 4 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/Engine/Dev/Cycles/CyclesRenderer.cpp b/Engine/Dev/Cycles/CyclesRenderer.cpp
+index 817a2b7f8..509f269fc 100644
+--- a/Engine/Dev/Cycles/CyclesRenderer.cpp
++++ b/Engine/Dev/Cycles/CyclesRenderer.cpp
+@@ -2130,6 +2130,11 @@ CyclesRenderer::syncSceneWithCamera(const SceneGraph& sg,
+     if (!getenv("NATRON_CYCLES_NOTREE"))
+         scene->integrator->set_use_light_tree(true);
+ 
++    // Path guiding (OpenPGL). Compiled into these Cycles libs when
++    // WITH_CYCLES_PATH_GUIDING is on; Cycles keeps it off by default, so turn it
++    // on here or the library is linked but never used. GPU devices ignore it.
++    scene->integrator->set_use_guiding(true);
++
+     // Motion blur
+     if (motionBlur && motionBlur->enabled) {
+         scene->integrator->set_motion_blur(true);
+@@ -3809,6 +3814,14 @@ CyclesRenderer::renderToBufferWithCamera(const SceneGraph& sg,
+         _impl->session->scene->film->set_deep_peel(_impl->deepPeel);
+         _impl->session->scene->film->set_deep_merge_threshold(deepMergeThreshold);
+         _impl->session->scene->film->tag_modified();
++        // The scene has already been synced above, so the kernel-side
++        // dscene.data.film still says use_deep_output = false and the kernel
++        // never writes a sample ("Deep Output produced 0 samples"). Refresh just
++        // the film so sync_deep_output_buffers() copies a true flag into the
++        // kernel data. Cheap: this updates the film block only.
++        _impl->session->scene->film->device_update(_impl->session->device.get(),
++                                                   &_impl->session->scene->dscene,
++                                                   _impl->session->scene.get());
+         if (_impl->deepPeel > 0) {
+             // a hidden layer's alpha must be its coverage, not the background's
+             _impl->session->scene->background->set_transparent(true);
+@@ -4033,6 +4046,14 @@ CyclesRenderer::renderToBufferWithCameraMultiPass(const SceneGraph& sg,
+         _impl->session->scene->film->set_deep_peel(_impl->deepPeel);
+         _impl->session->scene->film->set_deep_merge_threshold(deepMergeThreshold);
+         _impl->session->scene->film->tag_modified();
++        // The scene has already been synced above, so the kernel-side
++        // dscene.data.film still says use_deep_output = false and the kernel
++        // never writes a sample ("Deep Output produced 0 samples"). Refresh just
++        // the film so sync_deep_output_buffers() copies a true flag into the
++        // kernel data. Cheap: this updates the film block only.
++        _impl->session->scene->film->device_update(_impl->session->device.get(),
++                                                   &_impl->session->scene->dscene,
++                                                   _impl->session->scene.get());
+         if (_impl->deepPeel > 0) {
+             // a hidden layer's alpha must be its coverage, not the background's
+             _impl->session->scene->background->set_transparent(true);
+diff --git a/Engine/Dev/FastVolume/SplatRender.cpp b/Engine/Dev/FastVolume/SplatRender.cpp
+index 3564d8168..779fced42 100644
+--- a/Engine/Dev/FastVolume/SplatRender.cpp
++++ b/Engine/Dev/FastVolume/SplatRender.cpp
+@@ -931,11 +931,16 @@ SplatRender::render(const RenderActionArgs& args)
+                                                    - model[4] * (model[1] * model[10] - model[9] * model[2])
+                                                    + model[8] * (model[1] * model[6] - model[5] * model[2]) ) );
+             const float radius = sc * std::sqrt(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
+-            tx = wc[0]; ty = wc[1]; tz = wc[2] + 1.5 * radius;
+             cs.nearClip = std::max(1e-4f, radius * 1e-3f);
+             // keep the picture's own shape: there is no camera gate to respect
+             const double aspect = (double)std::max( 1, args.roi.height() ) / (double)std::max( 1, args.roi.width() );
+             vAp = hAp * aspect;
++            // Frame the whole bounding sphere: the old 1.5*radius put the eye
++            // inside the cloud (the sphere subtends ~2.7 frames at 50mm), so
++            // the node's documented "framed from the front" showed giant blobs.
++            const double tanHalf = std::min( hAp / (2.0 * cs.focal), vAp / (2.0 * cs.focal) );
++            tx = wc[0]; ty = wc[1];
++            tz = wc[2] + (float)( radius * ( 1.0 + 1.0 / std::max( 1e-6, tanHalf ) ) );
+         }
+         buildView(tx, ty, tz, rx, ry, rz, cs.view);
+         float proj[16];
+diff --git a/Engine/Dev/PostFX/DefocusGpu.cpp b/Engine/Dev/PostFX/DefocusGpu.cpp
+index 7bc860ef5..0dbe48511 100644
+--- a/Engine/Dev/PostFX/DefocusGpu.cpp
++++ b/Engine/Dev/PostFX/DefocusGpu.cpp
+@@ -808,6 +808,11 @@ bool available(std::string* why)
+     if (why) {
+         *why = g.device ? g.adapterName : g.initError;
+     }
++    if (getenv("NATRON_DEFOCUS_DEBUG")) {
++        std::fprintf(stderr, "[DEFOCUS] available=%d adapter='%s' err='%s'\n",
++                     g.device != nullptr, g.adapterName.c_str(), g.initError.c_str());
++        std::fflush(stderr);
++    }
+     return g.device != nullptr;
+ }
+ 
+diff --git a/Renderer/CMakeLists.txt b/Renderer/CMakeLists.txt
+index 0b29c2d84..174191fff 100644
+--- a/Renderer/CMakeLists.txt
++++ b/Renderer/CMakeLists.txt
+@@ -22,6 +22,13 @@ if(WIN32)
+     list(APPEND NatronRenderer_SOURCES ../Natron.rc)
+ endif()
+ add_executable(NatronRenderer ${NatronRenderer_SOURCES})
++if(NATRON_FASTVOLUME AND APPLE)
++    add_custom_command(TARGET NatronRenderer POST_BUILD
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different
++            "${NATRON_WGPU_DIR}/lib/libwgpu_native.dylib"
++            "$<TARGET_FILE_DIR:NatronRenderer>"
++        COMMENT "Copying libwgpu_native.dylib next to NatronRenderer")
++endif()
+ target_link_libraries(NatronRenderer
+     PRIVATE
+         NatronEngine
+-- 
+2.48.1.windows.1
+

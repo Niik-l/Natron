@@ -1,0 +1,298 @@
+From 702b81a1def8f5bc5c71f27e7c02284a1ed67b49 Mon Sep 17 00:00:00 2001
+From: alejandroua <oleksandr.shcherbyna@gmail.com>
+Date: Wed, 9 Dec 2026 13:18:36 +0200
+Subject: [PATCH 40/47] engine: stop the abort watchdog reporting idle threads
+ as stalled
+
+Scrubbing the timeline kept popping "A Render is not responding anymore"
+(CyclesRender1, OfxImageEffectActionEndSequenceRender) - several times per
+scrub - although nothing was actually stuck: a gdb attach while the dialog
+was up showed the reported thread IDLE in the viewer scheduler's wait.
+
+Two lifetime holes behind it:
+
+1. REPORT_CURRENT_THREAD_ACTION only *set* the thread's action and never
+   cleared it, so an idle thread kept the action it ran last.  It is now an
+   RAII scope (AbortableThreadActionScope) that clears it on exit, so the
+   watchdog can only name a thread that is really inside an action.
+2. The viewer path registered the thread with the request's
+   AbortableRenderInfo and never unregistered it - unlike the node/writer
+   paths, which call cleanupTLSForThread().  renderCurrentFrame now clears
+   it when the frame ends, and AbortableThread::setAbortInfo() unregisters
+   from the previous request's info, so a superseded request cannot keep
+   reporting a thread it no longer owns.
+
+With the action accurate, Natron's own guard (skip the dialog when no
+thread is in a node action) works as intended.  Diagnostics stay behind
+NATRON_RENDER_TIMING=1: [RTIMER] logs every registered thread with its
+action and whether the dialog was shown, [ACTTIM] logs action wrappers
+(recursion, reporter, TLS) that take over 50 ms.
+
+Verified on animorph.ntp, Cycles viewer, 6 forward+backward sweeps
+(564 timeline clicks): 0 dialogs, 0 slow actions, app responsive; the
+watchdog timer still expires 6 times but now logs dialog=0 instead of
+asking.
+---
+ Engine/AbortableRenderInfo.cpp | 15 ++++++++++
+ Engine/EffectInstance.cpp      | 54 +++++++++++++++++++++++++++++++++-
+ Engine/ThreadPool.cpp          | 22 ++++++++++++++
+ Engine/ThreadPool.h            | 45 +++++++++++++++++++++++-----
+ Engine/ViewerInstance.cpp      |  9 ++++++
+ 5 files changed, 137 insertions(+), 8 deletions(-)
+
+diff --git a/Engine/AbortableRenderInfo.cpp b/Engine/AbortableRenderInfo.cpp
+index 2660c85bc..dcaae22df 100644
+--- a/Engine/AbortableRenderInfo.cpp
++++ b/Engine/AbortableRenderInfo.cpp
+@@ -253,6 +253,21 @@ AbortableRenderInfo::onAbortTimerTimeout()
+     }
+     ss << std::endl;
+ 
++    if (std::getenv("NATRON_RENDER_TIMING")) {
++        std::fprintf(stderr, "[RTIMER] abort watchdog: %d registered thread(s), dialog=%d\n",
++                     (int)threads.size(), hasAtLeastOneThreadInNodeAction ? 1 : 0);
++        for (ThreadSet::const_iterator it = threads.begin(); it != threads.end(); ++it) {
++            std::string actionName;
++            NodePtr node;
++            (*it)->getCurrentActionInfos(&actionName, &node);
++            std::fprintf(stderr, "[RTIMER]   thread=%s node=%s action=%s\n",
++                         (*it)->getThreadName().c_str(),
++                         node ? node->getFullyQualifiedName().c_str() : "-",
++                         actionName.c_str());
++        }
++        std::fflush(stderr);
++    }
++
+     if (!hasAtLeastOneThreadInNodeAction) {
+         return;
+     } else {
+diff --git a/Engine/EffectInstance.cpp b/Engine/EffectInstance.cpp
+index c2137edc1..b32cdd25e 100644
+--- a/Engine/EffectInstance.cpp
++++ b/Engine/EffectInstance.cpp
+@@ -27,6 +27,8 @@
+ #include "EffectInstancePrivate.h"
+ 
+ #include <map>
++#include <chrono>
++#include <cstdio>
+ #include <sstream> // stringstream
+ #include <algorithm> // min, max
+ #include <fstream>
+@@ -41,6 +43,26 @@
+ #include <QtConcurrentMap> // QtCore on Qt4, QtConcurrent on Qt5
+ #include <QtConcurrentRun> // QtCore on Qt4, QtConcurrent on Qt5
+ 
++// NATRON_RENDER_TIMING=1: report action entries that took absurdly long.  The
++// abort watchdog ("A Render is not responding anymore") names the action a
++// render thread is stuck in, but the interesting part is WHERE inside the
++// action wrapper it sat: the node's own code is usually trivial there, the
++// time goes into the wrappers (recursion bookkeeping, the action reporter,
++// the per-thread TLS lookup).
++static bool
++natronActionTimingEnabled()
++{
++    static const bool on = (std::getenv("NATRON_RENDER_TIMING") != NULL);
++    return on;
++}
++
++static double
++natronActionMs(const std::chrono::steady_clock::time_point& t0)
++{
++    return std::chrono::duration<double, std::milli>(
++               std::chrono::steady_clock::now() - t0).count();
++}
++
+ #include "Global/QtCompat.h"
+ 
+ #include "Engine/AbortableRenderInfo.h"
+@@ -4006,9 +4028,23 @@ EffectInstance::beginSequenceRender_public(double first,
+                                            bool isOpenGLRender,
+                                            const EffectInstance::OpenGLContextEffectDataPtr& glContextData)
+ {
++    const bool actTiming = natronActionTimingEnabled();
++    std::chrono::steady_clock::time_point actT = std::chrono::steady_clock::now();
++    double actRec = 0, actRep = 0, actTls = 0;
+     NON_RECURSIVE_ACTION();
++    if (actTiming) { actRec = natronActionMs(actT); actT = std::chrono::steady_clock::now(); }
+     REPORT_CURRENT_THREAD_ACTION( kOfxImageEffectActionBeginSequenceRender, getNode() );
++    if (actTiming) { actRep = natronActionMs(actT); actT = std::chrono::steady_clock::now(); }
+     EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
++    if (actTiming) {
++        actTls = natronActionMs(actT);
++        if (actRec + actRep + actTls > 50.0) {
++            std::fprintf(stderr, "[ACTTIM] beginSeq node=%s rec=%.1f rep=%.1f tls=%.1f (thread %p)\n",
++                         getNode() ? getNode()->getScriptName_mt_safe().c_str() : "?",
++                         actRec, actRep, actTls, (void*)QThread::currentThreadId());
++            std::fflush(stderr);
++        }
++    }
+     assert(tls);
+     ++tls->beginEndRenderCount;
+ 
+@@ -4029,14 +4065,30 @@ EffectInstance::endSequenceRender_public(double first,
+                                          bool isOpenGLRender,
+                                          const EffectInstance::OpenGLContextEffectDataPtr& glContextData)
+ {
++    const bool actTiming = natronActionTimingEnabled();
++    std::chrono::steady_clock::time_point actT = std::chrono::steady_clock::now();
++    double actRec = 0, actRep = 0, actTls = 0;
+     NON_RECURSIVE_ACTION();
++    if (actTiming) { actRec = natronActionMs(actT); actT = std::chrono::steady_clock::now(); }
+     REPORT_CURRENT_THREAD_ACTION( kOfxImageEffectActionEndSequenceRender, getNode() );
++    if (actTiming) { actRep = natronActionMs(actT); actT = std::chrono::steady_clock::now(); }
+     EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
++    if (actTiming) { actTls = natronActionMs(actT); actT = std::chrono::steady_clock::now(); }
+     assert(tls);
+     --tls->beginEndRenderCount;
+     assert(tls->beginEndRenderCount >= 0);
+ 
+-    return endSequenceRender(first, last, step, interactive, scale, isSequentialRender, isRenderResponseToUserInteraction, draftMode, view, isOpenGLRender, glContextData);
++    const StatusEnum actRet = endSequenceRender(first, last, step, interactive, scale, isSequentialRender, isRenderResponseToUserInteraction, draftMode, view, isOpenGLRender, glContextData);
++    if (actTiming) {
++        const double actCall = natronActionMs(actT);
++        if (actRec + actRep + actTls + actCall > 50.0) {
++            std::fprintf(stderr, "[ACTTIM] endSeq node=%s rec=%.1f rep=%.1f tls=%.1f call=%.1f (thread %p)\n",
++                         getNode() ? getNode()->getScriptName_mt_safe().c_str() : "?",
++                         actRec, actRep, actTls, actCall, (void*)QThread::currentThreadId());
++            std::fflush(stderr);
++        }
++    }
++    return actRet;
+ }
+ 
+ EffectInstancePtr
+diff --git a/Engine/ThreadPool.cpp b/Engine/ThreadPool.cpp
+index 02f27989e..eab290caa 100644
+--- a/Engine/ThreadPool.cpp
++++ b/Engine/ThreadPool.cpp
+@@ -111,6 +111,15 @@ AbortableThread::getCurrentActionInfos(std::string* actionName,
+     *node = _imp->currentActionNode.lock();
+ }
+ 
++void
++AbortableThread::clearCurrentActionInfos()
++{
++    QMutexLocker k(&_imp->abortInfoMutex);
++
++    _imp->currentActionName.clear();
++    _imp->currentActionNode.reset();
++}
++
+ void
+ AbortableThread::killThread()
+ {
+@@ -128,13 +137,26 @@ AbortableThread::setAbortInfo(bool isRenderResponseToUserInteraction,
+                               const AbortableRenderInfoPtr& abortInfo,
+                               const EffectInstancePtr& treeRoot)
+ {
++    AbortableRenderInfoPtr previous;
+     {
+         QMutexLocker k(&_imp->abortInfoMutex);
++        previous = _imp->abortInfo.lock();
+         _imp->isRenderResponseToUserInteraction = isRenderResponseToUserInteraction;
+         _imp->abortInfo = abortInfo;
+         _imp->treeRoot = treeRoot;
+         _imp->abortInfoValid = true;
+     }
++    // A thread renders one request at a time, so stop being listed as a render
++    // thread of the previous one.  Nothing did this before: the previous
++    // AbortableRenderInfo kept the thread in threadsForThisRender for ever, so
++    // once that request was superseded (and aborted) its 5 s timer fired and
++    // reported a thread that had long finished - parked in the scheduler loop,
++    // last action still "endSequenceRender" - as "not responding".  That is the
++    // "A Render is not responding anymore" dialog that came back on every
++    // scrubbed frame, even though nothing was stalled.
++    if (previous && previous != abortInfo) {
++        previous->unregisterThreadForRender(this);
++    }
+     if (abortInfo) {
+         abortInfo->registerThreadForRender(this);
+     }
+diff --git a/Engine/ThreadPool.h b/Engine/ThreadPool.h
+index 6a7b4ae4d..b101fa037 100644
+--- a/Engine/ThreadPool.h
++++ b/Engine/ThreadPool.h
+@@ -93,6 +93,15 @@ public:
+      **/
+     void killThread();
+ 
++    /**
++     * @brief Forget the action this thread was executing.
++     * REPORT_CURRENT_THREAD_ACTION does this on scope exit: an idle thread that
++     * kept the *last* action it ran made AbortableRenderInfo's abort watchdog
++     * report it as "stalled in <old action>", which is the
++     * "A Render is not responding anymore" dialog users saw while scrubbing.
++     **/
++    void clearCurrentActionInfos();
++
+     QThread* getThread() const;
+ 
+     virtual bool isThreadPoolThread() const { return false; }
+@@ -102,14 +111,36 @@ private:
+     std::unique_ptr<AbortableThreadPrivate> _imp;
+ };
+ 
++/** Scope of one node action: records the action for the abort watchdog while
++ *  it runs and clears it on exit, so only threads that are really inside an
++ *  action can be reported as stalled. */
++class AbortableThreadActionScope
++{
++public:
++    AbortableThreadActionScope(const char* actionName, const NodePtr& node)
++        : _thread(dynamic_cast<AbortableThread*>(QThread::currentThread()))
++    {
++        if (_thread) {
++            _thread->setCurrentActionInfos(actionName, node);
++        }
++    }
++
++    ~AbortableThreadActionScope()
++    {
++        if (_thread) {
++            _thread->clearCurrentActionInfos();
++        }
++    }
++
++    AbortableThreadActionScope(const AbortableThreadActionScope&) = delete;
++    AbortableThreadActionScope& operator=(const AbortableThreadActionScope&) = delete;
++
++private:
++    AbortableThread* _thread;
++};
++
+ #define REPORT_CURRENT_THREAD_ACTION(actionName, node) \
+-    { \
+-        QThread* thread = QThread::currentThread(); \
+-        AbortableThread* isAbortable = dynamic_cast<AbortableThread*>(thread); \
+-        if (isAbortable) {  \
+-            isAbortable->setCurrentActionInfos(actionName, node); \
+-        } \
+-    } \
++    AbortableThreadActionScope _natronCurrentActionScope(actionName, node)
+ 
+ // We patched Qt to be able to derive QThreadPool to control the threads that are spawned to improve performances
+ // of the EffectInstance::aborted() function. This is done by enabling QThreadPoolThread* to derive AbortableThread.
+diff --git a/Engine/ViewerInstance.cpp b/Engine/ViewerInstance.cpp
+index 0e8223ddf..edf57e5d6 100644
+--- a/Engine/ViewerInstance.cpp
++++ b/Engine/ViewerInstance.cpp
+@@ -1380,6 +1380,15 @@ ViewerInstance::renderViewer_internal(ViewIdx view,
+     if (isAbortable) {
+         isAbortable->setAbortInfo( !isSequentialRender, inArgs.params->abortInfo, getNode()->getEffectInstance() );
+     }
++    // ...and stop being a render thread of this request as soon as the frame
++    // ends (normal completion, cache hit or abort).  The viewer path never
++    // called cleanupTLSForThread() - unlike the node/writer paths - so an idle
++    // scheduler thread stayed registered with the request it had just
++    // finished, and that request's abort timer reported it as stalled.
++    struct ViewerAbortInfoGuard {
++        AbortableThread* thread;
++        ~ViewerAbortInfoGuard() { if (thread) { thread->clearAbortInfo(); } }
++    } abortInfoGuard = { isAbortable };
+ 
+ 
+     assert( !inArgs.params->nbCachedTile || inArgs.params->nbCachedTile < (int)inArgs.params->tiles.size() );
+-- 
+2.48.1.windows.1
+

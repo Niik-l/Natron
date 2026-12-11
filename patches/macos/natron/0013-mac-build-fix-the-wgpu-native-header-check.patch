@@ -1,0 +1,42 @@
+From d196ad3de12c83f557d539dbb2767ad77d3488d4 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 01:32:42 -0800
+Subject: [PATCH 13/47] mac-build: fix the wgpu-native header check
+
+The v27 macOS zip unpacks include/webgpu/{wgpu,webgpu}.h, not flat headers;
+Engine/CMakeLists already puts include/webgpu on the include path, so the build
+was fine and only the verification was wrong. Caught by the clean-tree run.
+---
+ tools/mac-build/01-sources.sh | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/tools/mac-build/01-sources.sh b/tools/mac-build/01-sources.sh
+index 6b1f6adfb..c08cb01e5 100755
+--- a/tools/mac-build/01-sources.sh
++++ b/tools/mac-build/01-sources.sh
+@@ -16,8 +16,10 @@ for d in "$OPENFX_MISC_DIR" "$OPENFX_IO_DIR"; do
+ done
+ 
+ # wgpu-native v27 — SplatRender, FastVolumeRender and the LensDefocus GPU
+-# scatter link the release dylib.  The zip unpacks with webgpu.h/wgpu.h at the
+-# top and lib/libwgpu_native.dylib, which is what Engine/CMakeLists expects.
++# scatter link the release dylib.  The zip unpacks to
++# include/webgpu/{wgpu,webgpu}.h + lib/libwgpu_native.dylib; Engine/CMakeLists
++# adds $NATRON_WGPU_DIR/include/webgpu to the include path, which is what the
++# sources' #include "wgpu.h" resolves against.
+ if [ ! -f "$WGPU_DIR/lib/libwgpu_native.dylib" ]; then
+   case "$(uname -m)" in
+     x86_64)  ASSET="wgpu-macos-x86_64-release.zip" ;;
+@@ -33,6 +35,8 @@ else
+   ok "wgpu-native already unpacked"
+ fi
+ [ -f "$WGPU_DIR/lib/libwgpu_native.dylib" ] || die "wgpu-native dylib missing after unzip"
+-[ -f "$WGPU_DIR/webgpu.h" ] || die "wgpu-native headers missing after unzip"
++if [ ! -f "$WGPU_DIR/include/webgpu/wgpu.h" ] && [ ! -f "$WGPU_DIR/wgpu.h" ]; then
++  die "wgpu-native headers missing after unzip (expected include/webgpu/wgpu.h)"
++fi
+ 
+ ok "Phase 01 (sources) complete"
+-- 
+2.48.1.windows.1
+

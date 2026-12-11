@@ -1,0 +1,35 @@
+From b1dd7977764eed9d8e1a99210573daa4f7e60fb8 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 01:37:26 -0800
+Subject: [PATCH 15/47] docs: clone with --recursive (Natron vendors its OFX
+ host support as submodules)
+
+---
+ INSTALL_MACOS.md | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/INSTALL_MACOS.md b/INSTALL_MACOS.md
+index 21b1beeaa..dbddc219a 100644
+--- a/INSTALL_MACOS.md
++++ b/INSTALL_MACOS.md
+@@ -12,12 +12,16 @@ needs no Homebrew, no `/Library/OFX` and no environment variables.
+ ## Quick start
+ 
+ ```sh
+-git clone -b mac-port https://github.com/Niik-l/Natron.git
++git clone --recursive -b mac-port https://github.com/Niik-l/Natron.git
+ cd Natron
+ tools/mac-build/build-all.sh
+ # -> dist/Natron.app  +  dist/Natron.dmg
+ ```
+ 
++`--recursive` matters: `libs/OpenFX`, `libs/SequenceParsing` and `libs/google-breakpad`
++are submodules, and CMake fails on missing HostSupport sources without them.
++`01-sources.sh` initialises them too, so a plain clone also works.
++
+ `build-all.sh` is idempotent: re-running it re-fetches the pinned sources and
+ rebuilds only what changed.  Each phase also runs standalone
+ (`tools/mac-build/03-cycles.sh`, ...) — see
+-- 
+2.48.1.windows.1
+

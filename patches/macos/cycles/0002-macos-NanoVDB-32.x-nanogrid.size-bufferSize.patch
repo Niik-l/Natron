@@ -1,0 +1,34 @@
+From 5e561fff0086fa72ec637dd22e7689be6262c9a3 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Sat, 5 Dec 2026 06:37:25 -0800
+Subject: [PATCH 2/2] macos: NanoVDB 32.x nanogrid.size() -> bufferSize()
+
+---
+ src/scene/image_vdb.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/scene/image_vdb.cpp b/src/scene/image_vdb.cpp
+index 477a10f..2968757 100644
+--- a/src/scene/image_vdb.cpp
++++ b/src/scene/image_vdb.cpp
+@@ -91,7 +91,7 @@ bool VDBImageLoader::load_metadata(const ImageDeviceFeatures &features, ImageMet
+     return false;
+   }
+ 
+-  metadata.byte_size = nanogrid.size();
++  metadata.byte_size = nanogrid.bufferSize();
+ 
+   /* Set transform from object space to voxel index. */
+   openvdb::math::Mat4f grid_matrix = grid->transform().baseMap()->getAffineMap()->getMat4();
+@@ -126,7 +126,7 @@ bool VDBImageLoader::load_pixels(const ImageMetaData &metadata,
+     return true;
+   }
+   if (nanogrid) {
+-    memcpy(pixels, nanogrid.data(), nanogrid.size());
++    memcpy(pixels, nanogrid.data(), nanogrid.bufferSize());
+     return true;
+   }
+ #else
+-- 
+2.50.1 (Apple Git-155)
+

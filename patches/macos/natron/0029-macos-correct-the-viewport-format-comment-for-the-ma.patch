@@ -1,0 +1,37 @@
+From c44ad851c1774a66cb238cf1ad4e49568ad046ce Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 16:19:30 -0800
+Subject: [PATCH 29/47] macos: correct the viewport format comment for the
+ macOS-only core gate
+
+0196c83 wrapped the per-widget 4.1 core request in `#ifdef __NATRON_OSX__` but
+left the comment above it claiming the request applies to this widget
+everywhere.  Say what actually happens on each platform.
+---
+ Gui/Viewport3D.cpp | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/Gui/Viewport3D.cpp b/Gui/Viewport3D.cpp
+index 64bdb71cd..9fdd5888d 100644
+--- a/Gui/Viewport3D.cpp
++++ b/Gui/Viewport3D.cpp
+@@ -1028,10 +1028,12 @@ Viewport3D::Viewport3D(Gui* gui,
+ {
+     Q_UNUSED(shareWidget);
+ 
+-    // macOS has no compatibility profile above OpenGL 2.1, but the viewport
+-    // needs shaders (GLSL 330/410) and the fixed-function API is emulated by
+-    // GLCompat on top of a core context.  Request 4.1 core for this widget
+-    // only: the 2D viewers stay on Qt's default (legacy) context.
++    // macOS caps OpenGL at 4.1 and has no compatibility profile, so this widget
++    // asks for a 4.1 core context; the fixed-function calls it makes are
++    // emulated by GLCompat on top of it.  The request is per-widget so the 2D
++    // viewers keep the application default format.  Windows/Linux keep Qt's
++    // compatibility default here and run the same GLSL 410 shaders through
++    // GLCompat, which needs no core profile of its own.
+ #ifdef __NATRON_OSX__
+     {
+         QSurfaceFormat fmt = format();
+-- 
+2.48.1.windows.1
+

@@ -1,0 +1,143 @@
+From 7913a91495ae98ca67fff162f6b639e169deac3e Mon Sep 17 00:00:00 2001
+From: alejandroua <oleksandr.shcherbyna@gmail.com>
+Date: Fri, 11 Dec 2026 16:13:48 +0200
+Subject: [PATCH 47/47] gui: recreate the project's 3D viewports without
+ workspace restore
+
+A project's 3D viewport tabs vanished when it was opened on a machine where
+Preferences > UI > "Load workspace embedded within projects" is off - which is
+the knob's default (Settings.cpp:1747).  The tabs are recreated by
+ProjectGui::load, but that whole block sits inside `if (loadWorkspace)`, unlike
+viewer tabs and histograms, which are created unconditionally.
+
+Worse than cosmetic: <Viewport3Ds> is written from the live tabs
+(ProjectGuiSerialization.cpp:145), so opening and re-saving such a project
+drops its 3D viewports for good.
+
+Create the viewports before the branch instead.  With workspace restore on,
+restoreLayout relocates them exactly as before; with it off they stay in the
+anchor viewer pane, like histograms do.  Add NATRON_LAYOUT_DEBUG logging of the
+project's viewport list and of each restored pane's tab count and current index
+- the absence of any such line is what proved the restore never ran.
+
+Verified on the macOS VM (branch mac-port, build-mac + dist bundle) with
+raccoon.ntp, whose <Viewport3Ds> lists viewport3d1:
+
+ - pref off: "[LAYOUT] ... workspace restore off", viewport3d1 created; the tab
+   appears next to Viewer1 in the viewer pane and the 932 560 splats paint
+   ([VPT] laps, live grab 215 KB);
+ - pref on:  pane 'pane1' restores 2 tab(s) with current index 1, unchanged.
+
+The macOS machine never had the preference set (absent from
+~/Library/Preferences/com.inria.Natron.plist, so it read the false default),
+while the Windows machine has loadProjectWorkspace=true in
+HKCU\Software\INRIA\Natron.  Both are true now.
+---
+ Gui/Gui10.cpp      | 10 ++++++++++
+ Gui/ProjectGui.cpp | 45 +++++++++++++++++++++++++++++++--------------
+ 2 files changed, 41 insertions(+), 14 deletions(-)
+
+diff --git a/Gui/Gui10.cpp b/Gui/Gui10.cpp
+index 56985927e..62a5abfb6 100644
+--- a/Gui/Gui10.cpp
++++ b/Gui/Gui10.cpp
+@@ -27,6 +27,7 @@
+ #include "GuiPrivate.h"
+ 
+ #include <cassert>
++#include <cstdio>
+ #include <fstream>
+ #include <algorithm> // min, max
+ #include <stdexcept>
+@@ -127,14 +128,23 @@ restoreTabWidget(TabWidget* pane,
+     pane->setObjectName_mt_safe(availableName);
+     pane->setAsAnchor(serialization.isAnchor);
+     const RegisteredTabs & tabs = pane->getGui()->getRegisteredTabs();
++    const bool layoutDebug = qEnvironmentVariableIsSet("NATRON_LAYOUT_DEBUG");
+     for (std::list<std::string>::const_iterator it = serialization.tabs.begin(); it != serialization.tabs.end(); ++it) {
+         RegisteredTabs::const_iterator found = tabs.find(*it);
+ 
+         ///If the tab exists in the current project, move it
+         if ( found != tabs.end() ) {
+             TabWidget::moveTab(found->second.first, found->second.second, pane);
++        } else if (layoutDebug) {
++            std::fprintf(stderr, "[LAYOUT] pane '%s': tab '%s' is not registered\n",
++                         pane->objectName_mt_safe().toStdString().c_str(), it->c_str());
+         }
+     }
++    if (layoutDebug) {
++        std::fprintf(stderr, "[LAYOUT] pane '%s': %d tab(s) restored, current index %d\n",
++                     pane->objectName_mt_safe().toStdString().c_str(), pane->count(), serialization.currentIndex);
++        std::fflush(stderr);
++    }
+     pane->makeCurrentTab(serialization.currentIndex);
+ }
+ 
+diff --git a/Gui/ProjectGui.cpp b/Gui/ProjectGui.cpp
+index 15a8d7219..ade43b6be 100644
+--- a/Gui/ProjectGui.cpp
++++ b/Gui/ProjectGui.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include "ProjectGui.h"
+ 
++#include <cstdio>
+ #include <fstream>
+ #include <stdexcept>
+ 
+@@ -587,22 +588,38 @@ ProjectGui::load<boost::archive::xml_iarchive>(bool isAutosave,  boost::archive:
+ 
+     // For auto-saves, always load the workspace
+     bool loadWorkspace = isAutosave || appPTR->getCurrentSettings()->getLoadProjectWorkspce();
+-    if (loadWorkspace) {
+-        ///Recreate the 3D viewports BEFORE restoring the layout. Like viewer tabs,
+-        ///they must already exist and be registered so restoreLayout's tab lookup can
+-        ///relocate each viewport3d{N} tab into its saved split pane (wipeLayout conserves
+-        ///registered tabs rather than deleting them). Without this, the saved layout
+-        ///references a viewport3d tab that doesn't exist and the split is dropped.
+-        ///NOTE: the VR viewports do NOT need this — a VRViewer node opens its bound
+-        ///pane through the createNodeGui hook while the project's nodes are loaded.
+-        const std::list<std::string> & viewport3Ds = obj.getViewport3Ds();
+-        for (std::list<std::string>::const_iterator it = viewport3Ds.begin(); it != viewport3Ds.end(); ++it) {
+-            Viewport3DTab* v = _gui->addNewViewport3D();
+-            v->setScriptName(*it);
+-            ///append to the anchor pane so it gets registered; restoreLayout relocates it next.
+-            _gui->appendTabToDefaultViewerPane(v, v);
++
++    ///Recreate the 3D viewports BEFORE restoring the layout. Like viewer tabs,
++    ///they must already exist and be registered so restoreLayout's tab lookup can
++    ///relocate each viewport3d{N} tab into its saved split pane (wipeLayout conserves
++    ///registered tabs rather than deleting them). Without this, the saved layout
++    ///references a viewport3d tab that doesn't exist and the split is dropped.
++    ///NOTES: they are created even when the project's workspace is not loaded, because
++    ///"Load workspace embedded within projects" is off by default and a 3D viewport is
++    ///project content, not just workspace: <Viewport3Ds> lists it, and it is written
++    ///back from the live tabs, so skipping it here would silently drop the project's
++    ///3D viewports and lose them for good on the next save. When the workspace is not
++    ///restored they simply stay in the anchor viewer pane, like histograms do.
++    ///The VR viewports do NOT need this — a VRViewer node opens its bound
++    ///pane through the createNodeGui hook while the project's nodes are loaded.
++    const std::list<std::string> & viewport3Ds = obj.getViewport3Ds();
++    const bool layoutDebug = qEnvironmentVariableIsSet("NATRON_LAYOUT_DEBUG");
++    if (layoutDebug) {
++        std::fprintf(stderr, "[LAYOUT] project version %d, %d 3D viewport(s), workspace restore %s\n",
++                     obj.getVersion(), (int)viewport3Ds.size(), loadWorkspace ? "on" : "off");
++    }
++    for (std::list<std::string>::const_iterator it = viewport3Ds.begin(); it != viewport3Ds.end(); ++it) {
++        Viewport3DTab* v = _gui->addNewViewport3D();
++        v->setScriptName(*it);
++        ///append to the anchor pane so it gets registered; restoreLayout relocates it next.
++        _gui->appendTabToDefaultViewerPane(v, v);
++        if (layoutDebug) {
++            std::fprintf(stderr, "[LAYOUT] created %s, registered as '%s'\n",
++                         it->c_str(), v->getScriptName().c_str());
+         }
++    }
+ 
++    if (loadWorkspace) {
+         _gui->restoreLayout( true, obj.getVersion() < PROJECT_GUI_SERIALIZATION_MAJOR_OVERHAUL, obj.getGuiLayout() );
+     }
+ 
+-- 
+2.48.1.windows.1
+

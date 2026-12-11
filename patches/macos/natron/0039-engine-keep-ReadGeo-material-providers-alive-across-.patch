@@ -1,0 +1,163 @@
+From 9e28e7e577d065d84e7e24a74d53ed5a17e57735 Mon Sep 17 00:00:00 2001
+From: alejandroua <oleksandr.shcherbyna@gmail.com>
+Date: Wed, 9 Dec 2026 12:07:00 +0200
+Subject: [PATCH 39/47] engine: keep ReadGeo material providers alive across
+ rebuilds
+
+Scrubbing the timeline for ~10 s on animorph.ntp (AnimatedMorphCube.glb, one
+merged mesh, Cycles viewer) killed Natron: 0xc0000005 at CyclesRenderer.cpp
+createMaterialShader -> addr2line 0xcb4a3e = mat->getMaterialNormalMapFile(),
+i.e. a dangling MaterialProvider*.
+
+Lifetime: getMergedMaterialProvider() handed out a raw pointer to an adapter
+whose only owner was _imp->mergedMaterialAdapters, and buildSceneMesh cleared
+that vector on EVERY build - one per frame while scrubbing. A Cycles render
+thread that resolved a provider a few milliseconds earlier (or the GL
+viewport, which keeps them across paints) then read freed memory.
+
+Now the adapters are cached by MATERIAL index in a map that survives rebuilds
+(the per-build slot list is only ints), so a given file material always yields
+the same live object. Reloads replace rt.data.materials wholesale, so they
+retire the old map into a bounded deque (a few generations) instead of
+freeing it - an in-flight render keeps valid pointers, and the next lookups
+build fresh adapters from the new file. entryMaterials (multi-emit path) is
+retired the same way.
+
+Verified: the same scrub that crashed within ~10 s (120 clicks) now survives
+6 sweeps x 84 clicks at 45 ms spacing (504 clicks), no dialog, no crash event,
+materials still resolve (the CYCMAT dump keeps running per render).
+---
+ Engine/Dev/Scene3D/ReadGeo.cpp | 57 +++++++++++++++++++++++++---------
+ 1 file changed, 43 insertions(+), 14 deletions(-)
+
+diff --git a/Engine/Dev/Scene3D/ReadGeo.cpp b/Engine/Dev/Scene3D/ReadGeo.cpp
+index 30955a194..de0fac5a3 100644
+--- a/Engine/Dev/Scene3D/ReadGeo.cpp
++++ b/Engine/Dev/Scene3D/ReadGeo.cpp
+@@ -36,6 +36,7 @@
+ #include <cstdint>
+ #include <cstdlib> // strtol
+ #include <cstring>
++#include <deque>
+ #include <fstream>
+ #include <map>
+ #include <memory>
+@@ -651,8 +652,25 @@ struct ReadGeoPrivate
+     // getMergedMaterialProvider's index space) + the cached provider
+     // adapters. Guarded by _meshMutex (written in buildSceneMesh / loaders).
+     std::vector<int> mergedMaterialList;
+-    mutable std::vector<std::shared_ptr<MaterialProvider>>
+-        mergedMaterialAdapters;
++    // Keyed by MATERIAL index (not slot) so a provider object survives the
++    // per-build rebuild of the slot list: consumers hold the raw pointer for a
++    // whole render and cannot be handed a freed object.
++    mutable std::map<int, std::shared_ptr<RGMergedSlotMaterialAdapter>>
++        mergedAdaptersByMat;
++
++    // Providers are handed out as RAW pointers and consumers keep them for a
++    // whole render (Cycles resolves one per object, the GL viewport keeps them
++    // across paints). A reload must therefore not free them: the old maps are
++    // retired into this deque (a few generations) instead of being cleared.
++    // Clearing them on every merged build - the previous behaviour - freed the
++    // objects a render thread was still using: access violation in
++    // CyclesRenderer::createMaterialShader (mat->getMaterialNormalMapFile())
++    // after ~10 s of timeline scrubbing on a per-frame-rebuilt animated file.
++    struct RetiredMaterialAdapters {
++        std::map<int, std::shared_ptr<RGEntryMaterialAdapter>> entries;
++        std::map<int, std::shared_ptr<RGMergedSlotMaterialAdapter>> merged;
++    };
++    std::deque<RetiredMaterialAdapters> retiredMaterialAdapters;
+ 
+     // Transform
+     KnobDoubleWPtr translateX, translateY, translateZ;
+@@ -786,6 +804,20 @@ struct ReadGeoPrivate
+ };
+ 
+ 
++// Retire the current generation of material providers (keep them alive for
++// renders that still hold these pointers) and start a fresh set.
++static void
++rgRetireMaterialAdapters(ReadGeoPrivate* imp)
++{
++    ReadGeoPrivate::RetiredMaterialAdapters retired;
++    retired.entries.swap(imp->entryMaterials);
++    retired.merged.swap(imp->mergedAdaptersByMat);
++    imp->retiredMaterialAdapters.push_back(std::move(retired));
++    while (imp->retiredMaterialAdapters.size() > 4) {
++        imp->retiredMaterialAdapters.pop_front();
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Construction / Description
+ // ---------------------------------------------------------------------------
+@@ -1360,9 +1392,8 @@ ReadGeo::knobChanged(KnobI* k, ValueChangedReasonEnum /*reason*/,
+             _imp->frameCache.clear();
+             _imp->seq = GeoSequenceInfo();
+             _imp->visible.clear();
+-            _imp->entryMaterials.clear();
++            rgRetireMaterialAdapters(_imp.get());
+             _imp->mergedMaterialList.clear();
+-            _imp->mergedMaterialAdapters.clear();
+             _imp->seqRt.clear();
+             _imp->rt.clear();
+             _imp->abcEntries.clear();
+@@ -1518,9 +1549,8 @@ ReadGeo::loadGeoFromFile(const std::string& path)
+     _imp->seq = GeoSequenceInfo();
+     _imp->frameCache.clear();
+     _imp->visible.clear();
+-    _imp->entryMaterials.clear();
++    rgRetireMaterialAdapters(_imp.get());
+     _imp->mergedMaterialList.clear();
+-    _imp->mergedMaterialAdapters.clear();
+     _imp->seqRt.clear();
+     _imp->rt.clear();
+     _imp->abcEntries.clear();
+@@ -3442,7 +3472,7 @@ ReadGeo::loadSceneGeo(const std::string& path)
+     _imp->partLabels.clear();
+     _imp->builtCache.clear();
+     _imp->mergedMaterialList.clear();
+-    _imp->mergedMaterialAdapters.clear();
++    rgRetireMaterialAdapters(_imp.get());
+     _imp->rt.clear();
+ 
+     const bool reverse = _imp->reverseNormals.lock() && _imp->reverseNormals.lock()->getValue();
+@@ -3654,7 +3684,6 @@ ReadGeo::buildSceneMesh(double time) const
+     // space (face values on MeshData are position+1). Empty when the file
+     // carries no materials or a single part is selected.
+     imp->mergedMaterialList.clear();
+-    imp->mergedMaterialAdapters.clear();
+     if (chosenIdx == 0 && mesh) {
+         imp->mergedMaterialList = usedMats;
+     }
+@@ -5010,10 +5039,6 @@ ReadGeo::getMergedMaterialProvider(int i) const
+         i < 0 || i >= (int)_imp->mergedMaterialList.size()) {
+         return nullptr;
+     }
+-    if (i < (int)_imp->mergedMaterialAdapters.size() &&
+-        _imp->mergedMaterialAdapters[i]) {
+-        return _imp->mergedMaterialAdapters[i].get();
+-    }
+     const int matIdx = _imp->mergedMaterialList[i];
+     if (matIdx < 0 || matIdx >= (int)_imp->rt.data.materials.size() ||
+         !_imp->rt.data.materials[matIdx].present) {
+@@ -5024,10 +5049,14 @@ ReadGeo::getMergedMaterialProvider(int i) const
+     // in one-mesh mode — RGMergedSlotMaterialAdapter); the cached adapter
+     // re-evaluates the divergence at every getter call, so knob drags show
+     // up without a reload.
++    std::map<int, std::shared_ptr<RGMergedSlotMaterialAdapter>>::const_iterator it =
++        _imp->mergedAdaptersByMat.find(matIdx);
++    if (it != _imp->mergedAdaptersByMat.end() && it->second) {
++        return it->second.get();
++    }
+     std::shared_ptr<RGMergedSlotMaterialAdapter> adapter =
+         std::make_shared<RGMergedSlotMaterialAdapter>(_imp->rt.data.materials[matIdx], this);
+-    _imp->mergedMaterialAdapters.resize(i + 1);
+-    _imp->mergedMaterialAdapters[i] = adapter;
++    _imp->mergedAdaptersByMat[matIdx] = adapter;
+     return adapter.get();
+ }
+ 
+-- 
+2.48.1.windows.1
+

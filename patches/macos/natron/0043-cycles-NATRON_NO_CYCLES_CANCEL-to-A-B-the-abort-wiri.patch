@@ -1,0 +1,37 @@
+From 5f26f78c60345da28b320ce4bc0d01424e0961ef Mon Sep 17 00:00:00 2001
+From: alejandroua <oleksandr.shcherbyna@gmail.com>
+Date: Wed, 9 Dec 2026 14:14:10 +0200
+Subject: [PATCH 43/47] cycles: NATRON_NO_CYCLES_CANCEL to A/B the abort wiring
+
+The cancel watcher is the only behavioural difference in the abort path, so
+give measurements a control: with the variable set the watcher is skipped and
+a render runs to completion like before.
+
+Used to check the memory growth seen while scrubbing (animorph.ntp, Cycles
+viewer, 70 clicks per round): 646 -> 871 -> 1296 -> 1582 MB with cancellation
+OFF vs 646 -> 902 -> 1332 -> 1584 MB with it ON.  Identical, i.e. the growth
+is the Cycles render path itself, not this wiring - tracked separately.
+---
+ Engine/Dev/Cycles/CyclesRender.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/Engine/Dev/Cycles/CyclesRender.cpp b/Engine/Dev/Cycles/CyclesRender.cpp
+index 13f93df1f..7022e7e12 100644
+--- a/Engine/Dev/Cycles/CyclesRender.cpp
++++ b/Engine/Dev/Cycles/CyclesRender.cpp
+@@ -1466,6 +1466,12 @@ CyclesRender::render(const RenderActionArgs& args)
+                          wAbortInfo ? 1 : 0, dynamic_cast<AbortableThread*>(QThread::currentThread()) ? 1 : 0);
+             std::fflush(stderr);
+         }
++        // NATRON_NO_CYCLES_CANCEL=1 turns the watcher off, so the abort path can
++        // be A/B measured (it is the only behavioural difference of the cancel
++        // wiring: a cancelled render leaves through the eStatusFailed path).
++        if (std::getenv("NATRON_NO_CYCLES_CANCEL")) {
++            wAbortInfo.reset();
++        }
+         if (wAbortInfo) {
+             wWatcher = std::thread([&wDone, wAbortInfo, wTarget]() {
+                 while (!wDone.load()) {
+-- 
+2.48.1.windows.1
+

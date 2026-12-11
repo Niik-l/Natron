@@ -1,0 +1,41 @@
+From 7e1e8031c1f670320a33df8b91b84a25ceb50766 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 10:14:54 -0800
+Subject: [PATCH 24/47] fix: guard the watched-directory index before
+ beginRemoveRows
+
+onWatchedDirectoryChanged() assert()ed that the item's index was valid and then
+passed it (via idx.parent()) to beginRemoveRows().  Release builds define NDEBUG,
+so the check disappeared: when the model was repopulated while the watcher
+callback was queued, Qt received an invalid parent index and the model/view state
+was corrupted - the flicker and the SIGSEGV on changing folders in the sequence
+file dialog.
+
+Return early instead.  cleanAndRefreshItem() already guards its index the same
+way.
+---
+ Engine/FileSystemModel.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/Engine/FileSystemModel.cpp b/Engine/FileSystemModel.cpp
+index 05620670d..e3dda6885 100644
+--- a/Engine/FileSystemModel.cpp
++++ b/Engine/FileSystemModel.cpp
+@@ -1402,7 +1402,13 @@ FileSystemModel::onWatchedDirectoryChanged(const QString& directory)
+             FileSystemItemPtr parent = item->getParentItem();
+             if (parent) {
+                 QModelIndex idx = index( item.get() );
+-                assert( idx.isValid() );
++                // The index can be gone if the model was repopulated while this
++                // watcher callback was queued; passing an invalid index to
++                // beginRemoveRows() corrupts the model (it used to be an assert,
++                // compiled out in release builds).
++                if ( !idx.isValid() ) {
++                    return;
++                }
+                 int count = parent->childCount();
+                 if (count > 0) {
+                     beginRemoveRows(idx.parent(), 0, count - 1);
+-- 
+2.48.1.windows.1
+

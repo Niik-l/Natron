@@ -1,0 +1,48 @@
+From fd1e4e7a6b7df63380df2d9c912858198853e642 Mon Sep 17 00:00:00 2001
+From: alejandroua <oleksandr.shcherbyna@gmail.com>
+Date: Wed, 9 Dec 2026 14:04:48 +0200
+Subject: [PATCH 42/47] gui: guard the viewer display texture before reading it
+
+ViewerGL::checkIfViewPortRoIValidOrRenderForInput() dereferenced
+_imp->displayTextures[texIndex].texture unconditionally, but that texture is
+created lazily (with the image format of that input) and is null for an input
+that has not been rendered yet.  Playback hits it: the frame loop asks both
+inputs for their RoI while a renderer is being cancelled and restarted, and
+the null read is an access violation at the closestPo2 compare
+(WER 0xc0000005, Natron.exe+0xbefd4 = `cmp %edx,0x48(%r10)`,
+r10 = displayTextures[i].texture = 0; dump Natron.exe.122460.dmp).
+
+No texture means "not valid" - the caller then requests a render, which is
+exactly what it does for a stale RoI.
+
+Verified: 10 s of playback on animorph.ntp (Cycles viewer + 3D viewport), no
+crash, no dialog, no WER entry.
+---
+ Gui/ViewerGL.cpp | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/Gui/ViewerGL.cpp b/Gui/ViewerGL.cpp
+index 124d48c92..1a21ac024 100644
+--- a/Gui/ViewerGL.cpp
++++ b/Gui/ViewerGL.cpp
+@@ -2772,7 +2772,16 @@ ViewerGL::setParametricParamsPickerColor(const OfxRGBAColourD& color, bool setCo
+ bool
+ ViewerGL::checkIfViewPortRoIValidOrRenderForInput(int texIndex)
+ {
+-
++    // A display texture only exists once this input has been rendered at least
++    // once (it is created lazily with the image format).  During playback -
++    // especially with a renderer that gets cancelled and restarted per frame,
++    // like Cycles - this runs while input B has no texture yet, and
++    // texture->getTextureRect() below dereferenced null (WER 0xc0000005,
++    // Natron.exe+0xbefd4 = the closestPo2 compare).  No texture means "not
++    // valid": the caller then requests a render.
++    if (!_imp->displayTextures[texIndex].texture) {
++        return false;
++    }
+     unsigned int mipmapLevel = std::max(getInternalNode()->getMipmapLevelFromZoomFactor(), getInternalNode()->getMipmapLevel());
+     int closestPo2 = 1 << mipmapLevel;
+     if (closestPo2 != _imp->displayTextures[texIndex].texture->getTextureRect().closestPo2) {
+-- 
+2.48.1.windows.1
+

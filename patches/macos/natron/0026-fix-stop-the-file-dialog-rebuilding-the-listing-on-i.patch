@@ -1,0 +1,60 @@
+From 30c1c27af6296163b7c166ee5b702bf699f6a900 Mon Sep 17 00:00:00 2001
+From: WSM <wsm@localhost>
+Date: Mon, 7 Dec 2026 12:48:19 -0800
+Subject: [PATCH 26/47] fix: stop the file dialog rebuilding the listing on its
+ own scans
+
+The debounce in the previous commit stopped the cascading refresh but not its
+cause: macOS still delivered a directoryChanged for every access the refresh
+performed, so the listing was rebuilt several times a second and the view jumped
+back to the top while the user scrolled.
+
+A directory's mtime changes only when its entries change, never when it is read.
+Remember the watched root's mtime and ignore notifications that do not change it.
+After this, one folder change produces exactly one refresh (measured with a
+counter), the listing stays put, and real external changes still reach the view.
+---
+ Engine/FileSystemModel.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/Engine/FileSystemModel.cpp b/Engine/FileSystemModel.cpp
+index 3f49b562c..b7f010699 100644
+--- a/Engine/FileSystemModel.cpp
++++ b/Engine/FileSystemModel.cpp
+@@ -190,6 +190,7 @@ struct FileSystemModelPrivate
+     std::unique_ptr<QFileSystemWatcher> watcher;
+     QTimer* watchDebounce = nullptr;
+     QString pendingWatchDir;
++    QDateTime lastWatchMtime;
+ 
+     ///The root of the file-system: "MyComputer" for Windows or '/' for Unix
+     FileSystemItemPtr rootItem;
+@@ -1348,6 +1349,7 @@ FileSystemModel::setRootPath(const QString& path)
+         if ( !previousRootPath.isEmpty() ) {
+             _imp->watcher->removePath(previousRootPath);
+         }
++        _imp->lastWatchMtime = QFileInfo( item->absoluteFilePath() ).lastModified();
+         _imp->watcher->removePath( QDir::rootPath() );
+         const QStringList watched = _imp->watcher->directories();
+         if ( !watched.contains( item->absoluteFilePath() ) ) {
+@@ -1434,6 +1436,17 @@ FileSystemModel::onWatchedDirectoryChanged(const QString& directory)
+ void
+ FileSystemModel::onWatchedDirectoryChangedNow(const QString& directory)
+ {
++    // A directory's modification time only changes when its entries change;
++    // reading it (which the refresh itself does) does not.  Ignoring events with
++    // an unchanged mtime breaks the refresh -> event -> refresh loop and keeps a
++    // real external change reaching the view.
++    if (directory == _imp->currentRootPath) {
++        const QDateTime mtime = QFileInfo(directory).lastModified();
++        if (mtime.isValid() && mtime == _imp->lastWatchMtime) {
++            return;
++        }
++        _imp->lastWatchMtime = mtime;
++    }
+     FileSystemItemPtr item = _imp->getItemFromPath(directory);
+ 
+     if (item) {
+-- 
+2.48.1.windows.1
+

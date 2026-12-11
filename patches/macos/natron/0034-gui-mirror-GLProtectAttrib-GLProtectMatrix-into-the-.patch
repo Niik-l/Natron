@@ -1,0 +1,239 @@
+From aa151588c82889108a64f211453de9f0713c507d Mon Sep 17 00:00:00 2001
+From: alejandroua <oleksandr.shcherbyna@gmail.com>
+Date: Tue, 8 Dec 2026 22:19:05 +0200
+Subject: [PATCH 34/47] gui: mirror GLProtectAttrib/GLProtectMatrix into the
+ compat layer
+
+GLProtectAttrib and GLProtectMatrix (Global/GLIncludes.h) only call the real
+fixed-function glPushAttrib/glPopAttrib/glPushMatrix/glPopMatrix.  The compat
+layer the ported widgets run through keeps its own attribute and matrix state,
+which those helpers never touched, so any protected scope that enabled a
+tracked capability or transformed the matrix left the emulation unbalanced for
+every later draw in the same context.
+
+The visible damage was the timeline (in a viewer pane and in a 3D viewport
+pane): Gui/TextRenderer enables GL_TEXTURE_2D inside a GLProtectAttrib scope
+and translates the matrix per glyph inside GLProtectMatrix(GL_MODELVIEW).  The
+leaked texture flag made every later untextured draw sample the font atlas at
+texture coordinate (0,0), so the background band, ruler line and ticks were
+drawn transparent; the unbalanced modelview made each frame label start further
+to the right (gaps 52, 103, 150, 197, ...), so only 0..60 fitted in the pane.
+
+- new Global/GLCompatHooks.h: inline function pointers, null by default;
+- GLProtectAttrib/GLProtectMatrix call them alongside the real push/pop;
+- Gui/GLCompat.cpp installs them at load time (attribute stack plus the
+  projection/modelview stacks).
+A platform with a real compatibility profile, where the emulation never runs,
+keeps the pointers null and pays nothing.
+
+TimeLineGui::resizeGL also handed glViewport the logical widget size while its
+FBO is the device-pixel size; it now scales by devicePixelRatioF(), like the 3D
+viewport does.
+
+Verified on Windows at 125% against Natron-release (same project, same pane
+geometry): before, the strip was black with only the labels 0..60 in growing
+steps; after, it matches the reference - background band across the full width,
+ruler, ticks, labels 0..250, playhead and range markers - in a viewer pane and
+in a 3D-viewport pane.  The 2D viewer image, the 3D viewport render and the
+curve editor's grid are unchanged.
+---
+ Global/GLCompatHooks.h | 51 ++++++++++++++++++++++++++++++++++++++++++
+ Global/GLIncludes.h    | 25 +++++++++++++++++++--
+ Gui/GLCompat.cpp       | 47 ++++++++++++++++++++++++++++++++++++++
+ Gui/TimeLineGui.cpp    |  7 +++++-
+ 4 files changed, 127 insertions(+), 3 deletions(-)
+ create mode 100644 Global/GLCompatHooks.h
+
+diff --git a/Global/GLCompatHooks.h b/Global/GLCompatHooks.h
+new file mode 100644
+index 000000000..e70dc39c2
+--- /dev/null
++++ b/Global/GLCompatHooks.h
+@@ -0,0 +1,51 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * This file is part of Natron <https://natrongithub.github.io/>,
++ * (C) 2018-2023 The Natron developers
++ * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
++ *
++ * Natron is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * Natron is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with Natron.  If not, see <http://www.gnu.org/licenses/gpl-2.0.html>
++ * ***** END LICENSE BLOCK ***** */
++
++#ifndef NATRON_GLOBAL_GLCOMPAT_HOOKS_H
++#define NATRON_GLOBAL_GLCOMPAT_HOOKS_H
++
++#include "Global/Macros.h"
++
++/**
++ * @brief Hooks into the fixed-function emulation of Gui/GLCompat.*.
++ *
++ * GLProtectAttrib/GLProtectMatrix only know the real fixed-function entry
++ * points. On a core profile - and on every platform since the compat layer is
++ * compiled in everywhere - the emulation keeps its own attribute and matrix
++ * state, which those two helpers therefore never restore: a protected scope
++ * that enables a tracked capability (GL_TEXTURE_2D, GL_ALPHA_TEST,
++ * GL_LINE_STIPPLE) or transforms the matrix left the emulation unbalanced for
++ * every later draw in the same context (the timeline's ruler and the GL text
++ * were the visible victims).
++ *
++ * Gui/GLCompat.cpp installs these pointers on its first use, so a platform
++ * with a real compatibility profile - where the emulation never runs - keeps
++ * them null and pays nothing.
++ */
++typedef void (*GLCompatAttribPushFn)(GLbitfield mask);
++typedef void (*GLCompatAttribPopFn)();
++typedef void (*GLCompatMatrixPushFn)(GLenum mode);
++typedef void (*GLCompatMatrixPopFn)(GLenum mode);
++
++inline GLCompatAttribPushFn glCompatAttribPush = nullptr;
++inline GLCompatAttribPopFn glCompatAttribPop = nullptr;
++inline GLCompatMatrixPushFn glCompatMatrixPush = nullptr;
++inline GLCompatMatrixPopFn glCompatMatrixPop = nullptr;
++
++#endif // NATRON_GLOBAL_GLCOMPAT_HOOKS_H
+diff --git a/Global/GLIncludes.h b/Global/GLIncludes.h
+index 852ec85d8..366fd21c0 100644
+--- a/Global/GLIncludes.h
++++ b/Global/GLIncludes.h
+@@ -63,6 +63,8 @@
+ 
+ #include "Global/Macros.h"
+ 
++#include "Global/GLCompatHooks.h"
++
+ #include <cassert>
+ 
+ #ifdef DEBUG
+@@ -293,12 +295,21 @@ public:
+         }
+ #endif
+         glPushAttrib(mask);
++        if (glCompatAttribPush) {
++            glCompatAttribPush(mask);
++        }
+ #ifdef DEBUG
+         glCheckError();
+ #endif
+     }
+ 
+-    ~GLProtectAttrib() { glPopAttrib(); }
++    ~GLProtectAttrib()
++    {
++        if (glCompatAttribPop) {
++            glCompatAttribPop();
++        }
++        glPopAttrib();
++    }
+ 
+ private:
+ #ifdef DEBUG
+@@ -343,9 +354,19 @@ public:
+ #endif
+         glMatrixMode(_mode);
+         glPushMatrix();
++        if (glCompatMatrixPush) {
++            glCompatMatrixPush(_mode);
++        }
+     }
+ 
+-    ~GLProtectMatrix() { glMatrixMode(_mode); glPopMatrix(); }
++    ~GLProtectMatrix()
++    {
++        glMatrixMode(_mode);
++        glPopMatrix();
++        if (glCompatMatrixPop) {
++            glCompatMatrixPop(_mode);
++        }
++    }
+ 
+ private:
+     GLenum _mode;
+diff --git a/Gui/GLCompat.cpp b/Gui/GLCompat.cpp
+index ffcab0952..eb87ad267 100644
+--- a/Gui/GLCompat.cpp
++++ b/Gui/GLCompat.cpp
+@@ -258,6 +258,53 @@ ctx()
+     return *p;
+ }
+ 
++namespace {
++
++// GLProtectMatrix(GL_PROJECTION) / (GL_MODELVIEW) must move the emulation's
++// own stack, not just the driver's (see Global/GLCompatHooks.h).
++void
++protectMatrixPush(GLenum mode)
++{
++    if (mode == GL_PROJECTION) {
++        ctx().state.projStack.push_back(ctx().state.projection);
++    } else {
++        ctx().state.mvStack.push_back(ctx().state.modelview);
++    }
++}
++
++void
++protectMatrixPop(GLenum mode)
++{
++    if (mode == GL_PROJECTION) {
++        if (!ctx().state.projStack.empty()) {
++            ctx().state.projection = ctx().state.projStack.back();
++            ctx().state.projStack.pop_back();
++        }
++    } else {
++        if (!ctx().state.mvStack.empty()) {
++            ctx().state.modelview = ctx().state.mvStack.back();
++            ctx().state.mvStack.pop_back();
++        }
++    }
++}
++
++// Installed at load time so that even the first GLProtectAttrib/GLProtectMatrix
++// scope in a process is mirrored into the emulation.
++struct ProtectHooksInstaller
++{
++    ProtectHooksInstaller()
++    {
++        glCompatAttribPush = &pushAttrib;
++        glCompatAttribPop = &popAttrib;
++        glCompatMatrixPush = &protectMatrixPush;
++        glCompatMatrixPop = &protectMatrixPop;
++    }
++};
++
++ProtectHooksInstaller gProtectHooksInstaller;
++
++} // anonymous namespace
++
+ // --------------------------------------------------------------------------
+ // Shaders
+ // --------------------------------------------------------------------------
+diff --git a/Gui/TimeLineGui.cpp b/Gui/TimeLineGui.cpp
+index a8d72032e..1c1eff61d 100644
+--- a/Gui/TimeLineGui.cpp
++++ b/Gui/TimeLineGui.cpp
+@@ -308,7 +308,12 @@ TimeLineGui::resizeGL(int width,
+     if (height == 0) {
+         height = 1;
+     }
+-    glViewport (0, 0, width, height);
++    // The widget's FBO is at the device-pixel size while Qt hands resizeGL the
++    // device-independent size: scale the viewport, or the whole timeline is
++    // drawn into the lower-left 1/dpr of the pane on a HiDPI screen (the ruler
++    // and ticks then stop short of the right edge).
++    const double dpr = devicePixelRatioF();
++    glViewport(0, 0, (GLsizei)((double)width * dpr + 0.5), (GLsizei)((double)height * dpr + 0.5));
+ }
+ 
+ void
+-- 
+2.48.1.windows.1
+
