@@ -100,7 +100,25 @@ def main():
         sys.exit("no %s - build first" % app_src)
 
     if os.path.isdir(args.out):
-        shutil.rmtree(args.out)
+        # Finder and Spotlight recreate .DS_Store inside the tree as fast as
+        # rmtree deletes it, so its final rmdir dies with ENOTEMPTY ("Directory
+        # not empty") before anything is bundled. Retry, clearing whatever came
+        # back, and fail with a readable message instead of a traceback.
+        for _ in range(3):
+            shutil.rmtree(args.out, ignore_errors=True)
+            if not os.path.isdir(args.out):
+                break
+            for name in os.listdir(args.out):
+                try:
+                    os.remove(os.path.join(args.out, name))
+                except OSError:
+                    pass
+            try:
+                os.rmdir(args.out)
+            except OSError:
+                pass
+        if os.path.isdir(args.out):
+            sys.exit("cannot clear %s - something keeps writing into it" % args.out)
     os.makedirs(args.out)
     copy_tree(app_src, app)
     # stale intermediate binary from older builds (the real one is Natron)
