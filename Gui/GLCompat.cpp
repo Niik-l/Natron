@@ -1100,10 +1100,22 @@ enable(GLenum cap)
         case GL_LIGHTING:
         case GL_POINT_SMOOTH:
         case GL_LINE_SMOOTH:
-        case GL_POINT_SPRITE:
         case GL_COLOR_MATERIAL:
         case GL_NORMALIZE:
             return; // no fixed-function lighting / smoothing in core
+        case GL_POINT_SPRITE:
+            // Not fixed-function decoration: in a compatibility context this is
+            // what defines gl_PointCoord. The particle/splat preview shaders
+            // sample it to cut their soft disc and discard the corners, so
+            // swallowing the enable made every fragment discard - the preview
+            // points were invisible (reported as "black"). A core profile always
+            // defines gl_PointCoord, and has no such enum to enable.
+#if defined(__APPLE__)
+            return;
+#else
+            ::glEnable(cap);
+            return;
+#endif
         default:
             break;
     }
@@ -1120,10 +1132,16 @@ disable(GLenum cap)
         case GL_LIGHTING:
         case GL_POINT_SMOOTH:
         case GL_LINE_SMOOTH:
-        case GL_POINT_SPRITE:
         case GL_COLOR_MATERIAL:
         case GL_NORMALIZE:
             return;
+        case GL_POINT_SPRITE:
+#if defined(__APPLE__)
+            return;
+#else
+            ::glDisable(cap);
+            return;
+#endif
         default:
             break;
     }

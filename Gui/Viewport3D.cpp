@@ -1294,6 +1294,15 @@ Viewport3D::initializeGL()
 
     // Compile particle point-sprite shader. Also a per-context GL resource, so
     // drop any program from a previous context before rebuilding.
+    //
+    // Attribute locations are fixed by Gui/GLCompat.h's contract: GLCompat binds
+    // the application's legacy client arrays to locations 0 (position) .. 3
+    // (normal) inside its draw call, and feeds anything else from the arrays the
+    // application registered with glVertexAttribPointer (recorded per location,
+    // re-applied at draw time). So aColor MUST be location 1, where the legacy
+    // colour array lands - declaring it at 5 left the shader sampling the
+    // default (0,0,0,1) and every point came out black. "psize" is not part of
+    // that range, hence location 4 and an explicit glVertexAttribPointer.
     {
         if (_imp->particleShaderProgram) {
             glDeleteProgram(_imp->particleShaderProgram);
@@ -6321,18 +6330,45 @@ Viewport3D::drawSplatsNode(const SceneNode& sn) const
     glEnableClientState(GL_COLOR_ARRAY);
     glVertexPointer(3, GL_FLOAT, Viewport3DSplatCache::kStride, (void*)0);
     glColorPointer(4, GL_UNSIGNED_BYTE, Viewport3DSplatCache::kStride, (void*)(size_t)Viewport3DSplatCache::kColorOffset);
-    // Fixed-size discs through the compat program, not the per-point particle
-    // shader: that shader's colour (a vertex attribute at location 1) never
-    // reaches an application program through the compat layer - the legacy
-    // array only feeds the layer's own shader - so every preview point came
-    // out black on the dark background, i.e. invisible. A flat-red debug
-    // fragment shader rendered the whole cloud, which proved positions, u_mvp
-    // and the point size were fine. The preview only needs coloured coverage;
-    // SplatRender is what carries the per-splat size and softness.
-    const float previewSize = 1.25f * splats->getPreviewPointScale(time);
-    glPointSize(std::max(1.0f, std::min(12.0f, previewSize)));
-    glDrawArrays(GL_POINTS, 0, E->count);
-    glPointSize(1.0f);
+
+    if (_imp->particleShaderReady) {
+        // Per-splat preview through the particle shader: a soft disc sized from
+        // the splat's own diameter, which is what the release build showed at
+        // preview scale. The colour comes from the legacy colour array (the
+        // compat layer binds it to location 1, the shader's aColor) and the
+        // diameter from the "psize" attribute at location 4, which the layer
+        // records and re-binds inside its draw call. gl_PointCoord, used by the
+        // fragment shader to cut the disc, needs GL_POINT_SPRITE in a
+        // compatibility context - GLCompat forwards that enable for us.
+        glUseProgram(_imp->particleShaderProgram);
+        GLint vp[4] = {0, 0, 0, 0};
+        glGetIntegerv(GL_VIEWPORT, vp);
+        // Stored diameters are in the file's units: world size = diameter * the
+        // node's Uniform Scale * Point Scale. Projection [1][1] is 1/tan(fov/2).
+        const float pxPerUnit = _imp->cameraProjection[5] * 0.5f * (float)std::max(1, (int)vp[3])
+                                * splats->getSplatWorldScale(time) * splats->getPreviewPointScale(time);
+        glUniform1f(glGetUniformLocation(_imp->particleShaderProgram, "u_pxPerUnit"), pxPerUnit);
+        glUniform1f(glGetUniformLocation(_imp->particleShaderProgram, "u_maxPx"), 96.0f);
+        glEnable(GL_PROGRAM_POINT_SIZE);
+        glEnable(GL_POINT_SPRITE);
+        const GLint psizeLoc = glGetAttribLocation(_imp->particleShaderProgram, "psize");
+        if (psizeLoc >= 0) {
+            glEnableVertexAttribArray(psizeLoc);
+            glVertexAttribPointer(psizeLoc, 1, GL_FLOAT, GL_FALSE, Viewport3DSplatCache::kStride,
+                                  (void*)(size_t)Viewport3DSplatCache::kSizeOffset);
+        }
+        glDrawArrays(GL_POINTS, 0, E->count);
+        if (psizeLoc >= 0) glDisableVertexAttribArray(psizeLoc);
+        glDisable(GL_POINT_SPRITE);
+        glDisable(GL_PROGRAM_POINT_SIZE);
+        glUseProgram(0);
+    } else {
+        // No shader (context init failed): fixed-size square points.
+        const float previewSize = 0.75f * splats->getPreviewPointScale(time);
+        glPointSize(std::max(1.0f, std::min(4.0f, previewSize)));
+        glDrawArrays(GL_POINTS, 0, E->count);
+        glPointSize(1.0f);
+    }
 
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisableClientState(GL_COLOR_ARRAY);
