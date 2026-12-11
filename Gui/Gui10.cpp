@@ -27,6 +27,7 @@
 #include "GuiPrivate.h"
 
 #include <cassert>
+#include <cstdio>
 #include <fstream>
 #include <algorithm> // min, max
 #include <stdexcept>
@@ -127,13 +128,22 @@ restoreTabWidget(TabWidget* pane,
     pane->setObjectName_mt_safe(availableName);
     pane->setAsAnchor(serialization.isAnchor);
     const RegisteredTabs & tabs = pane->getGui()->getRegisteredTabs();
+    const bool layoutDebug = qEnvironmentVariableIsSet("NATRON_LAYOUT_DEBUG");
     for (std::list<std::string>::const_iterator it = serialization.tabs.begin(); it != serialization.tabs.end(); ++it) {
         RegisteredTabs::const_iterator found = tabs.find(*it);
 
         ///If the tab exists in the current project, move it
         if ( found != tabs.end() ) {
             TabWidget::moveTab(found->second.first, found->second.second, pane);
+        } else if (layoutDebug) {
+            std::fprintf(stderr, "[LAYOUT] pane '%s': tab '%s' is not registered\n",
+                         pane->objectName_mt_safe().toStdString().c_str(), it->c_str());
         }
+    }
+    if (layoutDebug) {
+        std::fprintf(stderr, "[LAYOUT] pane '%s': %d tab(s) restored, current index %d\n",
+                     pane->objectName_mt_safe().toStdString().c_str(), pane->count(), serialization.currentIndex);
+        std::fflush(stderr);
     }
     pane->makeCurrentTab(serialization.currentIndex);
 }
